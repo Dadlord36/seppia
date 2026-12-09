@@ -513,14 +513,13 @@ SpecStats Qwen4Runtime::run_spec_decode(
         stats.generated_tokens += emit_n;
 
         const std::span<const int32_t> emit_span(committed.data(), static_cast<std::size_t>(emit_n));
-        bool hit_cancel = cancel.is_requested();
-        if (on_tokens && !emit_span.empty() && !on_tokens(emit_span)) {
-            hit_cancel = true;
-        }
         const bool hit_len = stats.generated_tokens >= max_new_tokens;
         const bool hit_ctx = (round_pos + emit_n) >= state_->max_ctx;
-        const bool terminal = hit_cancel || hit_stop || hit_len || hit_ctx;
-        const int keep_acc = terminal ? std::max(0, emit_n - 1) : accepted;
+        const bool pre_terminal = cancel.is_requested() || hit_stop || hit_len || hit_ctx;
+        // keep_acc is invariant to the on_tokens result: a callback cancel truncates at
+        // emit_n-1 == accepted when no stop/len truncation already applied, so rollback
+        // can launch before the callback and overlap its host time.
+        const int keep_acc = pre_terminal ? std::max(0, emit_n - 1) : accepted;
 
         if (keep_acc < k_draft) {
             const auto rollback_t0 = PhaseClock::now();
@@ -537,6 +536,11 @@ SpecStats Qwen4Runtime::run_spec_decode(
                 phases.rollback_ms += phase_ms(rollback_t0, PhaseClock::now());
             }
         }
+        bool hit_cancel = cancel.is_requested();
+        if (on_tokens && !emit_span.empty() && !on_tokens(emit_span)) {
+            hit_cancel = true;
+        }
+        const bool terminal = pre_terminal || hit_cancel;
         for (int i = 0; i <= keep_acc; ++i) {
             state_->token_history.push_back(batch_tokens[static_cast<std::size_t>(i)]);
         }
