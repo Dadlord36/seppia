@@ -1384,8 +1384,9 @@ void Qwen4Runtime::run_moe_and_combine(nn::Ctx& c, const LayerWeights& lw,
     run_shared();
 
     auto moe_bf16 = c.alloc<__nv_bfloat16>(tokens, hidden);
-    const nn::MoE moe{lw.moe.experts, lw.moe.router_w, nullptr, &cfg_.facts,
-                      &cfg_.profile.precision.paths, shape};
+    nn::MoE moe{lw.moe.experts, lw.moe.router_w, nullptr, &cfg_.facts,
+                &cfg_.profile.precision.paths, shape};
+    moe.aux_stream = state_->aux_stream.get();
     moe.prefill(c, x, nullptr, moe_bf16, {}, cache.is_backed() ? &cache : nullptr, true);
 
     if (!c.is_measuring()) {
