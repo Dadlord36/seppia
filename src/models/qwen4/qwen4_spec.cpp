@@ -54,6 +54,36 @@ struct PhaseReporter {
     }
 };
 
+// AIMD width control: EMA acceptance ratio >= 0.75 widens (mult x0.9), <= 0.5 narrows
+// (x1.1); mid-band follows the (accepted+1)/verify_ms EMA trend (x0.95 up, x1.05 down).
+struct WidthAimd {
+    float mult = 1.0f;
+    float ema_ratio = -1.0f;
+    float ema_eff = -1.0f;
+
+    void on_round(int proposed, int accepted, double verify_round_ms) noexcept {
+        if (proposed <= 0) return;
+        const float prev_eff = ema_eff;
+        const float ratio = static_cast<float>(std::clamp(accepted, 0, proposed)) /
+                            static_cast<float>(proposed);
+        ema_ratio = ema_ratio < 0.0f ? ratio : 0.8f * ema_ratio + 0.2f * ratio;
+        if (verify_round_ms > 0.0) {
+            const float eff =
+                static_cast<float>(accepted + 1) / static_cast<float>(verify_round_ms);
+            ema_eff = ema_eff < 0.0f ? eff : 0.8f * ema_eff + 0.2f * eff;
+        }
+        if (ema_ratio >= 0.75f) {
+            mult = std::max(0.5f, mult * 0.9f);
+        } else if (ema_ratio <= 0.5f) {
+            mult = std::min(2.0f, mult * 1.1f);
+        } else if (prev_eff >= 0.0f && ema_eff > prev_eff) {
+            mult = std::max(0.5f, mult * 0.95f);
+        } else if (prev_eff >= 0.0f && ema_eff < prev_eff) {
+            mult = std::min(2.0f, mult * 1.05f);
+        }
+    }
+};
+
 }
 
 void Qwen4Runtime::set_inputs(std::span<const int32_t> tokens, int position) {
@@ -341,6 +371,9 @@ SpecStats Qwen4Runtime::run_spec_decode(
                                  (wide_chunk_cap > k_max_decode_m);
     const bool need_dflash_taps = drafter.has_taps() && num_taps_ > 0;
 
+    WidthAimd width_aimd{};
+    const bool aimd_on = drafter.adaptive_width_enabled();
+    if (aimd_on) drafter.set_step_cost_ratio(1.0f);
     drafter.set_sampling(sampler.params.top_k, sampler.params.top_p);
     draft::Proposal prop = drafter.propose(anchor, pos, sampler.params.temperature,
                                            next_draft_seed(), stream_.get());
@@ -385,6 +418,7 @@ SpecStats Qwen4Runtime::run_spec_decode(
         int32_t next_tok = 0;
         const uint16_t* round_taps_ptr = taps_dev;
         PhaseClock::time_point accept_t1{};
+        double round_verify_ms = 0.0;
 
         if (is_wide) {
             k_draft = wide_k;
@@ -485,7 +519,8 @@ SpecStats Qwen4Runtime::run_spec_decode(
                                        stream_.get()));
             cuda::sync_download(stream_.get());
             accept_t1 = PhaseClock::now();
-            phases.verify_ms += phase_ms(verify_t0, accept_t1);
+            round_verify_ms = phase_ms(verify_t0, accept_t1);
+            phases.verify_ms += round_verify_ms;
             phases.width_hist[m - 1] += 1;
 
             accepted = std::clamp(state_->host_accept_pinned->accepted, 0, k_draft);
@@ -566,6 +601,10 @@ SpecStats Qwen4Runtime::run_spec_decode(
             stream_.get());
         anchor = next_tok;
         phases.host_gap_ms += phase_ms(accept_t1, PhaseClock::now());
+        if (aimd_on && !is_wide) {
+            width_aimd.on_round(k_draft, accepted, round_verify_ms);
+            drafter.set_step_cost_ratio(width_aimd.mult);
+        }
         prop = drafter.advance(
             std::span<const int32_t>(committed.data(), static_cast<std::size_t>(round_len)),
             nullptr, round_taps_ptr, round_pos + 1, sampler.params.temperature, next_draft_seed(),

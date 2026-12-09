@@ -53,7 +53,6 @@ struct DraftView {
     int map_strips = 0;
     int max_tokens = 0;
     float min_confidence = 0.0f;
-    float step_cost_ratio = 0.0f;
     float c0_ratio = 0.0f;
     nn::Embedding embed{};
     nn::LmHead lm_head{};
@@ -461,7 +460,7 @@ void run_draft_graph(const DraftView& v, nn::Ctx& c) {
                                &v.params->draft_count, v.params->draft_confidences,
                                v.min_confidence, c.stream, &v.params->top_k, &v.params->top_p,
                                &v.params->seed, v.params->sparse_ids, v.params->sparse_probs,
-                               v.step_cost_ratio, v.c0_ratio);
+                               &v.params->step_cost_ratio, v.c0_ratio);
     }
 }
 
@@ -654,6 +653,14 @@ class HybridDFlash2 final : public models::SuffixHybridMixin<DFlash2> {
         inner_.set_sampling(top_k, top_p);
     }
 
+    void set_step_cost_ratio(float multiplier) noexcept override {
+        inner_.set_step_cost_ratio(multiplier);
+    }
+
+    bool adaptive_width_enabled() const noexcept override {
+        return inner_.adaptive_width_enabled();
+    }
+
     std::optional<draft::SuffixMatch> lookup_override(float temperature) const noexcept {
         if (temperature <= 0.0f) return strong_suffix_match(0.0f);
         const draft::SuffixMatch m =
@@ -799,6 +806,7 @@ DFlash2::DFlash2(const draft::Settings& settings, const gpu::Facts& facts, bool 
                                   ? 0.0f
                                   : k_default_step_cost_ratio)),
       c0_ratio_(k_default_c0_ratio),
+      adaptive_width_(settings.adaptive_width),
       last_stream_(stream) {
     const std::filesystem::path dir = resolve_dflash2_path(settings, model_path);
     cfg_ = load_config(dir);
@@ -1374,7 +1382,6 @@ void DFlash2::run_draft_pass(nn::Ctx& c, int tier_idx) const {
     dv.map_strips = st.map_strips;
     dv.max_tokens = max_tokens_;
     dv.min_confidence = min_confidence_;
-    dv.step_cost_ratio = step_cost_ratio_;
     dv.c0_ratio = c0_ratio_;
     dv.embed = {shared_.embed, shared_.embed_norm_dev, &paths_, cfg_.rms_norm_eps};
     dv.lm_head = {shared_.unembed, &facts_, &paths_, k_blas_ws_bytes};
@@ -1411,7 +1418,7 @@ void DFlash2::ensure_graph(Stream stream) {
                                     sizeof(__nv_bfloat16);
     CUDA_CHECK(cudaMemsetAsync(commit_taps_stage_dev_, 0, stage_bytes, stream));
     kernels::set_advance_params(params_dev_, 0, nullptr, cfg_.mask_token_id, cfg_.block_size, 0, 0,
-                                0.0f, stream);
+                                0.0f, stream, 0, 1.0f, 0ULL, effective_step_cost_ratio());
     for (int r = 1; r <= cfg_.block_size; ++r) {
         nn::Ctx warm = nn::Ctx::over(scratch_base_, scratch_bytes_, stream);
         run_commit_chunk(warm, commit_taps_stage_dev_, r, &params_dev_->commit_start_pos, 0);
@@ -1491,7 +1498,7 @@ void DFlash2::launch_draft(int32_t anchor_token, const int32_t* anchor_dev, int 
     sync_active_shortlist(stream);
     kernels::set_params(params_dev_, anchor_token, anchor_dev, cfg_.mask_token_id, cfg_.block_size,
                         static_cast<int64_t>(token_pos), eff_temp, stream, sampling_top_k_,
-                        sampling_top_p_, seed);
+                        sampling_top_p_, seed, effective_step_cost_ratio());
     if (use_cuda_graphs_ && graph_ready_) {
         draft_graphs_[static_cast<std::size_t>(active_tier_)].launch(stream);
     } else {
@@ -1593,7 +1600,8 @@ draft::Proposal DFlash2::advance(std::span<const int32_t> verified_tokens,
                                         cfg_.mask_token_id, cfg_.block_size,
                                         static_cast<int64_t>(commit_start),
                                         static_cast<int64_t>(next_pos), eff_temp, stream,
-                                        sampling_top_k_, sampling_top_p_, seed);
+                                        sampling_top_k_, sampling_top_p_, seed,
+                                        effective_step_cost_ratio());
         } else {
             const int32_t safe_anchor = draft::sanitize_token_id(verified_tokens.back(), cfg_.mask_token_id);
             SEPPIA_CHECK(safe_anchor >= 0 && safe_anchor < cfg_.vocab_size,
@@ -1609,7 +1617,8 @@ draft::Proposal DFlash2::advance(std::span<const int32_t> verified_tokens,
             kernels::set_advance_params(params_dev_, safe_anchor, nullptr, cfg_.mask_token_id,
                                         cfg_.block_size, static_cast<int64_t>(commit_start),
                                         static_cast<int64_t>(next_pos), eff_temp, stream,
-                                        sampling_top_k_, sampling_top_p_, seed);
+                                        sampling_top_k_, sampling_top_p_, seed,
+                                        effective_step_cost_ratio());
         }
         sync_active_shortlist(stream);
         commit_graphs_[static_cast<std::size_t>(commit_rows - 1)].launch(stream);
@@ -1654,6 +1663,15 @@ draft::Proposal DFlash2::override_proposal(std::span<const int32_t> tokens, Stre
 void DFlash2::set_sampling(int32_t top_k, float top_p) noexcept {
     sampling_top_k_ = top_k;
     sampling_top_p_ = top_p;
+}
+
+void DFlash2::set_step_cost_ratio(float multiplier) noexcept {
+    adaptive_mult_ = std::clamp(multiplier, 0.5f, 2.0f);
+}
+
+float DFlash2::effective_step_cost_ratio() const noexcept {
+    return adaptive_width_ ? std::clamp(step_cost_ratio_ * adaptive_mult_, 0.03f, 0.5f)
+                           : step_cost_ratio_;
 }
 
 void DFlash2::save_checkpoint(Stream stream) {

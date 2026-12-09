@@ -45,6 +45,9 @@ struct Settings {
     // DFlash2 adaptive-width step cost. -1 = auto (legacy default rule); >= 0 = explicit
     // cost ratio (0 = cost-free, widest proposals). Ignored by non-DFlash2 drafters.
     float step_cost_ratio = -1.0f;
+    // Opt-in AIMD controller adjusting the effective step-cost multiplier per round
+    // (Qwen4 spec loop). Ignored by non-DFlash2 drafters.
+    bool adaptive_width = false;
     std::optional<std::filesystem::path> weights_path;
     std::optional<std::filesystem::path> shortlist_path;
     std::optional<std::filesystem::path> suffix_corpus_path;
@@ -89,6 +92,9 @@ class Drafter {
     virtual Proposal proposal_buffers() const noexcept = 0;
 
     virtual void set_sampling(int32_t /*top_k*/, float /*top_p*/) noexcept {}
+    // Sets the adaptive-width step-cost multiplier (1.0 = configured base ratio).
+    virtual void set_step_cost_ratio(float /*multiplier*/) noexcept {}
+    virtual bool adaptive_width_enabled() const noexcept { return false; }
     virtual void reset(Stream stream) = 0;
 
     virtual void note_prompt(std::span<const int32_t> tokens, const uint16_t* taps_bf16_dev,

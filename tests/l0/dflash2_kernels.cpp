@@ -596,12 +596,13 @@ void test_selector_walk(GpuContext& ctx) {
         DeviceArray<int32_t> tk_dev(std::vector<int32_t>{top_k});
         DeviceArray<float> tp_dev(std::vector<float>{0.95f});
         DeviceArray<uint64_t> sd_dev(std::vector<uint64_t>{12345ULL});
+        DeviceArray<float> scr_dev(std::vector<float>{step_cost});
         dflash2::kernels::selector_walk(
             cand_dev.get(), u_dev.get(), reinterpret_cast<const __nv_bfloat16*>(zero_h_dev.get()),
             pred_bf16, succ_bf16, nullptr, anchor, t_dev.get(), temp, slots, top_k, rank, 0.0f,
             out_toks.get(), out_cnt.get(), out_conf.get(), 0.0f, ctx.stream.get(),
             tk_dev.get(), tp_dev.get(), sd_dev.get(), sparse_ids_dev.get(), sparse_probs_dev.get(),
-            step_cost, c0);
+            scr_dev.get(), c0);
         ctx.sync();
         return out_cnt.download()[0];
     };

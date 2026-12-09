@@ -195,6 +195,9 @@ Options options_from_env(Options base) {
     if (const std::string v = env::str("SEPPIA_STEP_COST_RATIO"); !v.empty()) {
         base.drafter.step_cost_ratio = parse::number<float>("SEPPIA_STEP_COST_RATIO", v, v);
     }
+    if (!env::str("SEPPIA_ADAPTIVE_WIDTH").empty()) {
+        base.drafter.adaptive_width = parse_env_bool("SEPPIA_ADAPTIVE_WIDTH");
+    }
     if (const std::string v = env::str("SEPPIA_DRAFT_TOKENS"); !v.empty()) {
         base.drafter.max_tokens = parse::number<int>("SEPPIA_DRAFT_TOKENS", v, v);
         base.drafter.max_tokens_explicit = true;

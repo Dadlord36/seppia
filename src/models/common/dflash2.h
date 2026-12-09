@@ -140,6 +140,7 @@ struct DeviceParams {
     int32_t sparse_ids[k_max_block_size * k_max_top_k];
     float sparse_probs[k_max_block_size * k_max_top_k];
     int32_t draft_count;
+    float step_cost_ratio;
 };
 
 static_assert(std::is_trivially_copyable_v<DeviceParams>);
@@ -149,15 +150,15 @@ namespace kernels {
 
 void set_params(DeviceParams* params_dev, int32_t anchor_token, const int32_t* anchor_dev,
                 int32_t mask_token_id, int block_size, int64_t prefix_len, float temperature,
-                Stream stream, int32_t top_k = 0, float top_p = 1.0f, uint64_t seed = 0ULL);
+                Stream stream, int32_t top_k, float top_p, uint64_t seed, float step_cost_ratio);
 
 void set_commit_pos(DeviceParams* params_dev, int64_t commit_start_pos, Stream stream);
 
 void set_advance_params(DeviceParams* params_dev, int32_t anchor_token,
                         const int32_t* anchor_dev, int32_t mask_token_id, int block_size,
                         int64_t commit_start_pos, int64_t prefix_len, float temperature,
-                        Stream stream, int32_t top_k = 0, float top_p = 1.0f,
-                        uint64_t seed = 0ULL);
+                        Stream stream, int32_t top_k, float top_p, uint64_t seed,
+                        float step_cost_ratio);
 
 bool supports_int4_gemv(const weights::Dense& w, int m) noexcept;
 
@@ -226,8 +227,8 @@ void selector_walk(const int32_t* cand_ids, const float* unary_logits, const __n
                    float* draft_confidences_out, float conf_threshold, Stream stream,
                    const int32_t* top_k_dev = nullptr, const float* top_p_dev = nullptr,
                    const uint64_t* seed_dev = nullptr, int32_t* sparse_ids_out = nullptr,
-                   float* sparse_probs_out = nullptr, float step_cost_ratio = 0.0f,
-                   float c0_ratio = 0.0f);
+                   float* sparse_probs_out = nullptr,
+                   const float* step_cost_ratio_dev = nullptr, float c0_ratio = 0.0f);
 
 }
 
@@ -286,6 +287,8 @@ class DFlash2 final : public draft::Drafter {
     void commit_taps_only(const uint16_t* taps_bf16_dev, int rows, int start_pos, Stream stream);
     draft::Proposal override_proposal(std::span<const int32_t> tokens, Stream stream);
     void set_sampling(int32_t top_k, float top_p) noexcept override;
+    void set_step_cost_ratio(float multiplier) noexcept override;
+    bool adaptive_width_enabled() const noexcept override { return adaptive_width_; }
 
   private:
     struct ShortlistTier {
@@ -301,6 +304,7 @@ class DFlash2 final : public draft::Drafter {
     void init_shortlist(Stream stream);
     void observe_tokens(std::span<const int32_t> tokens) noexcept;
     void sync_active_shortlist(Stream stream);
+    float effective_step_cost_ratio() const noexcept;
     void run_draft_pass(nn::Ctx& c, int tier_idx) const;
     void run_commit_chunk(nn::Ctx& c, const __nv_bfloat16* taps_bf16_dev, int rows,
                           const int64_t* start_pos_dev, int64_t start_pos) const;
@@ -317,6 +321,8 @@ class DFlash2 final : public draft::Drafter {
     float min_confidence_ = 0.0f;
     float step_cost_ratio_ = 0.0f;
     float c0_ratio_ = 0.0f;
+    bool adaptive_width_ = false;
+    float adaptive_mult_ = 1.0f;
     int ring_slots_ = 0;
     int max_tokens_ = 0;
     int valid_vocab_ = 0;

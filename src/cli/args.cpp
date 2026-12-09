@@ -513,6 +513,9 @@ void add_engine_flags(ArgParser& ap, EngineFlags& f) {
     ap.advanced_option("--step-cost-ratio", "F",
                        "DFlash2 adaptive width step-cost ratio [0, 2] (default: auto, 0.15)",
                        &f.step_cost_ratio);
+    ap.advanced_flag("--adaptive-width",
+                     "DFlash2 AIMD adaptive verify width from rolling acceptance (default: off)",
+                     &f.adaptive_width);
     ap.advanced_option("--draft-tokens", "N",
                        "maximum speculative draft tokens per round [1, 16] "
                        "(clamped per drafter: <=7 for dspark/mtp/suffix, <=block_size-1 for dflash2)",
@@ -596,6 +599,7 @@ Options build_engine_options(const ArgParser& ap, const EngineFlags& f, bool def
     if (ap.given("--step-cost-ratio")) {
         opt.drafter.step_cost_ratio = static_cast<float>(f.step_cost_ratio);
     }
+    if (f.adaptive_width) opt.drafter.adaptive_width = true;
     if (ap.given("--draft-tokens")) {
         opt.drafter.max_tokens = f.draft_tokens;
         opt.drafter.max_tokens_explicit = true;
