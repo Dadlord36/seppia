@@ -7,6 +7,7 @@
 #include "core/host/log.h"
 #include "core/host/bump.h"
 #include "core/host/math.h"
+#include "core/host/os.h"
 #include "models/common/weight_helpers.h"
 #include "core/host/perf.h"
 #include "models/common/registry.h"
@@ -179,6 +180,9 @@ Qwen4Runtime::Qwen4Runtime(const RuntimeConfig& cfg, edit::Plan edit_plan)
     state_->num_full = num_full_layers(model_);
     state_->num_gdn = num_gdn_layers(model_);
     verify_widths_ = {1, 2, 3, 4, 5, 6, 7, 8};
+    if (const std::string route_log = env::str("SEPPIA_ROUTE_LOG"); !route_log.empty()) {
+        route_recorder_ = make_route_recorder(route_log, model_.num_layers);
+    }
     tap_slot_.assign(static_cast<std::size_t>(model_.num_layers), -1);
 
     weights_ = load_weights(cfg_, model_, stream_.get());

@@ -522,6 +522,22 @@ void stage_batch(int experts, const TileDesc* miss_tiles, const int32_t* miss_n,
     CUDA_CHECK(cudaGetLastError());
 }
 
+__global__ void route_hit_mask_kernel(const int32_t* __restrict__ expert_slot,
+                                      const int32_t* __restrict__ idx, int n, uint8_t* __restrict__ out) {
+    const int i = static_cast<int>(blockIdx.x) * static_cast<int>(blockDim.x) +
+                  static_cast<int>(threadIdx.x);
+    if (i < n) out[i] = expert_slot[idx[i]] >= 0 ? uint8_t{1} : uint8_t{0};
+}
+
+void route_hit_mask(const Table& t, const int32_t* idx, int n, uint8_t* out_mask,
+                    cudaStream_t stream) {
+    SEPPIA_CHECK(idx != nullptr && out_mask != nullptr && t.expert_slot != nullptr && n >= 0,
+                 "moe::cache::route_hit_mask: invalid input");
+    if (n == 0) return;
+    route_hit_mask_kernel<<<(n + 255) / 256, 256, 0, stream>>>(t.expert_slot, idx, n, out_mask);
+    CUDA_CHECK(cudaGetLastError());
+}
+
 void fill(const Table& t, int sms, cudaStream_t stream) {
     const unsigned grid = static_cast<unsigned>(
         (sms > 0 && sms < k_fill_max_blocks) ? sms : k_fill_max_blocks);

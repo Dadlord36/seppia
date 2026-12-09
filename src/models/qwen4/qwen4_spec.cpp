@@ -12,6 +12,7 @@
 #include <array>
 #include <chrono>
 #include <cstring>
+#include <fstream>
 #include <vector>
 
 namespace seppia::models::qwen4 {
@@ -54,6 +55,14 @@ struct PhaseReporter {
     }
 };
 
+struct RouteDrain {
+    RouteRecorder* recorder = nullptr;
+    cudaStream_t stream = nullptr;
+    ~RouteDrain() {
+        if (recorder != nullptr) recorder->drain(stream);
+    }
+};
+
 // AIMD width control: EMA acceptance ratio >= 0.75 widens (mult x0.9), <= 0.5 narrows
 // (x1.1); mid-band follows the (accepted+1)/verify_ms EMA trend (x0.95 up, x1.05 down).
 struct WidthAimd {
@@ -84,6 +93,76 @@ struct WidthAimd {
     }
 };
 
+}
+
+std::unique_ptr<RouteRecorder> make_route_recorder(const std::string& path, int layers) {
+    constexpr int k_cap_rounds = 1024;
+    constexpr int k_pairs = k_max_decode_m * k_top_k;
+    const std::size_t top_bytes = static_cast<std::size_t>(k_cap_rounds) *
+                                  static_cast<std::size_t>(layers) * k_pairs * sizeof(int32_t);
+    const std::size_t mask_bytes = static_cast<std::size_t>(k_cap_rounds) *
+                                   static_cast<std::size_t>(layers) * k_pairs;
+    auto pinned = cuda::try_map(top_bytes + mask_bytes);
+    if (!pinned) {
+        perf::state().note("route_recorder_off", "qwen4: route recorder mapped alloc failed");
+        return nullptr;
+    }
+    auto rec = std::make_unique<RouteRecorder>();
+    rec->pinned = std::move(*pinned);
+    rec->top_ring = reinterpret_cast<int32_t*>(rec->pinned.data());
+    rec->mask_ring = reinterpret_cast<uint8_t*>(rec->pinned.data()) + top_bytes;
+    rec->mask_offset_bytes = top_bytes;
+    rec->cap_rounds = k_cap_rounds;
+    rec->layers = layers;
+    rec->pairs = k_pairs;
+    rec->path = path;
+    std::memset(rec->pinned.data(), 0, top_bytes + mask_bytes);
+    return rec;
+}
+
+void RouteRecorder::record(cudaStream_t stream, int layer_idx, const int32_t* top_idx, int pairs_n,
+                           const kernels::moe::cache::Table& cache) {
+    const std::size_t slot = meta.size();
+    if (slot >= static_cast<std::size_t>(cap_rounds) || layer_idx < 0 || layer_idx >= layers) {
+        return;
+    }
+    const int n = std::min(pairs_n, pairs);
+    auto* top_dst = top_ring + (slot * static_cast<std::size_t>(layers) + layer_idx) * pairs;
+    auto* mask_dst = reinterpret_cast<uint8_t*>(pinned.device_ptr()) + mask_offset_bytes +
+                     (slot * static_cast<std::size_t>(layers) + layer_idx) * pairs;
+    kernels::moe::cache::route_hit_mask(cache, top_idx, n, mask_dst, stream);
+    CUDA_CHECK(cudaMemcpyAsync(top_dst, top_idx, static_cast<std::size_t>(n) * sizeof(int32_t),
+                               cudaMemcpyDeviceToHost, stream));
+}
+
+void RouteRecorder::drain(cudaStream_t stream) {
+    if (meta.empty()) return;
+    cuda::sync_download(stream);
+    std::ofstream out(path, std::ios::binary | std::ios::app);
+    if (out) {
+        const int32_t header[5] = {0x514f5254, request_id, static_cast<int32_t>(meta.size()), layers,
+                                   pairs};
+        out.write(reinterpret_cast<const char*>(header), sizeof(header));
+        const std::size_t layer_pairs = static_cast<std::size_t>(layers) * pairs;
+        const std::vector<int32_t> zero_top(layer_pairs, 0);
+        const std::vector<uint8_t> zero_mask(layer_pairs, 0);
+        for (std::size_t r = 0; r < meta.size(); ++r) {
+            const RoundMeta& m = meta[r];
+            const int32_t rec[15] = {m.request_id, m.pos, m.width, m.k_draft, m.accepted, m.next_tok,
+                                     m.wide,     m.anchor, m.draft[0], m.draft[1], m.draft[2],
+                                     m.draft[3], m.draft[4], m.draft[5], m.draft[6]};
+            out.write(reinterpret_cast<const char*>(rec), sizeof(rec));
+            const bool have_ring = r < static_cast<std::size_t>(cap_rounds);
+            out.write(reinterpret_cast<const char*>(have_ring ? top_ring + r * layer_pairs
+                                                              : zero_top.data()),
+                      layer_pairs * sizeof(int32_t));
+            out.write(reinterpret_cast<const char*>(have_ring ? mask_ring + r * layer_pairs
+                                                              : zero_mask.data()),
+                      layer_pairs);
+        }
+    }
+    meta.clear();
+    ++request_id;
 }
 
 void Qwen4Runtime::set_inputs(std::span<const int32_t> tokens, int position) {
@@ -241,6 +320,7 @@ SpecStats Qwen4Runtime::run_plain_decode(
     TokenConstraint* constraint = sampling.constraint.get();
     perf::RoundPhases phases{};
     const PhaseReporter phase_reporter{phases};
+    const RouteDrain route_drain{route_recorder_.get(), stream_.get()};
     auto select_token = [&](const float* logits_dev, int gen_idx) -> int32_t {
         if (static_cast<std::size_t>(gen_idx) < sampling.forced.size()) {
             return sampling.forced[static_cast<std::size_t>(gen_idx)];
@@ -289,6 +369,14 @@ SpecStats Qwen4Runtime::run_plain_decode(
             break;
         }
         logits = decode_logits(tok, pos);
+        if (route_recorder_ != nullptr) {
+            RouteRecorder::RoundMeta rm{};
+            rm.request_id = route_recorder_->request_id;
+            rm.pos = pos;
+            rm.width = 1;
+            rm.anchor = tok;
+            route_recorder_->meta.push_back(rm);
+        }
         ++pos;
         phases.host_gap_ms += phase_ms(sample_t1, PhaseClock::now());
     }
@@ -325,6 +413,7 @@ SpecStats Qwen4Runtime::run_spec_decode(
     TokenConstraint* constraint = sampling.constraint.get();
     perf::RoundPhases phases{};
     const PhaseReporter phase_reporter{phases};
+    const RouteDrain route_drain{route_recorder_.get(), stream_.get()};
     const auto anchor_t0 = PhaseClock::now();
     int32_t anchor =
         sample_token_host(*state_, model_.vocab_size, stream_.get(), sampler, rng, hws,
@@ -458,6 +547,15 @@ SpecStats Qwen4Runtime::run_spec_decode(
                 const auto fb_t1 = PhaseClock::now();
                 phases.verify_ms += phase_ms(fb_t0, fb_t1);
                 phases.width_hist[0] += 1;
+                if (route_recorder_ != nullptr) {
+                    RouteRecorder::RoundMeta rm{};
+                    rm.request_id = route_recorder_->request_id;
+                    rm.pos = round_pos;
+                    rm.width = 1;
+                    rm.anchor = anchor;
+                    rm.next_tok = single_tok;
+                    route_recorder_->meta.push_back(rm);
+                }
                 if (constraint != nullptr) constraint->accept(single_tok);
                 modifier.commit(std::span<const int32_t>(&single_tok, 1), stream_.get());
                 ++stats.generated_tokens;
@@ -576,6 +674,21 @@ SpecStats Qwen4Runtime::run_spec_decode(
             hit_cancel = true;
         }
         const bool terminal = pre_terminal || hit_cancel;
+        if (route_recorder_ != nullptr) {
+            RouteRecorder::RoundMeta rm{};
+            rm.request_id = route_recorder_->request_id;
+            rm.pos = round_pos;
+            rm.width = is_wide ? 0 : k_draft + 1;
+            rm.k_draft = k_draft;
+            rm.accepted = accepted;
+            rm.next_tok = next_tok;
+            rm.wide = is_wide ? 1 : 0;
+            rm.anchor = anchor;
+            for (int i = 0; i < std::min(k_draft, k_max_decode_m - 1); ++i) {
+                rm.draft[i] = batch_tokens[static_cast<std::size_t>(i + 1)];
+            }
+            route_recorder_->meta.push_back(rm);
+        }
         for (int i = 0; i <= keep_acc; ++i) {
             state_->token_history.push_back(batch_tokens[static_cast<std::size_t>(i)]);
         }

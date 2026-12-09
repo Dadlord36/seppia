@@ -1319,6 +1319,10 @@ void Qwen4Runtime::run_moe_and_combine(nn::Ctx& c, const LayerWeights& lw,
             }
             if (fork_shared) state_->fork_event.record(main_stream);
             kernels::dense::router(rcall, cfg_.facts, cfg_.profile.precision.paths, c.stream);
+            if (route_recorder_ != nullptr && !graphs_enabled_ && cache.is_backed()) {
+                route_recorder_->record(c.stream, lw.idx, top_idx.data, tokens * shape.top_k,
+                                        cache);
+            }
             if (cache.active()) {
                 kernels::moe::cache::remap(cache, top_idx.data, tokens * shape.top_k,
                                            slot_idx.data, c.stream);

@@ -315,6 +315,37 @@ struct State {
     std::array<int32_t, k_max_decode_m> last_set_tokens{};
 };
 
+struct RouteRecorder {
+    struct RoundMeta {
+        int32_t request_id = 0;
+        int32_t pos = 0;
+        int32_t width = 0;
+        int32_t k_draft = 0;
+        int32_t accepted = 0;
+        int32_t next_tok = 0;
+        int32_t wide = 0;
+        int32_t anchor = 0;
+        int32_t draft[k_max_decode_m - 1]{};
+    };
+
+    cuda::MappedHost pinned;
+    int32_t* top_ring = nullptr;
+    uint8_t* mask_ring = nullptr;
+    std::size_t mask_offset_bytes = 0;
+    int cap_rounds = 0;
+    int layers = 0;
+    int pairs = 0;
+    int request_id = 0;
+    std::filesystem::path path;
+    std::vector<RoundMeta> meta;
+
+    void record(cudaStream_t stream, int layer_idx, const int32_t* top_idx, int pairs_n,
+                const kernels::moe::cache::Table& cache);
+    void drain(cudaStream_t stream);
+};
+
+std::unique_ptr<RouteRecorder> make_route_recorder(const std::string& path, int layers);
+
 std::unique_ptr<Weights> load_weights(const RuntimeConfig& cfg, const ModelConfig& model,
                                       Stream stream);
 
@@ -495,6 +526,7 @@ class Qwen4Runtime final : public ModelRuntime {
     std::unique_ptr<Weights> weights_;
     std::unique_ptr<State> state_;
     std::unique_ptr<VisionEncoder> vision_;
+    std::unique_ptr<RouteRecorder> route_recorder_;
     draft::Drafter* drafter_ = nullptr;
     std::vector<int> tap_slot_;
     int num_taps_ = 0;
