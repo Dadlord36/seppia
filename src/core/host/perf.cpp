@@ -2,6 +2,7 @@
 
 #include <atomic>
 #include <cstdio>
+#include <cstring>
 #include <mutex>
 #include <string>
 
@@ -29,6 +30,7 @@ State& state() {
 
 void State::reset() {
     decode_graph = spec_graph = l2_hints = prefill_gemm_pin = sliding_l2_split = moe_mma = {};
+    qwen4_pending = {};
     std::lock_guard<std::mutex> lk(notes_mu);
     notes.clear();
 }
@@ -72,7 +74,7 @@ void State::emit(const Summary& s) const {
     const double total_s = s.prefill_s + s.decode_s;
     const char* kv_ptr = s.kv_format.empty() ? "" : s.kv_format.data();
     const char* reuse_ptr = s.reuse_mode.empty() ? "" : s.reuse_mode.data();
-    char buf[512];
+    char buf[1024];
     std::snprintf(
         buf, sizeof(buf),
         "[seppia:perf] decode_graph=%s spec_graph=%s l2_hints=%s prefill_gemm_pin=%s sliding_l2_split=%s "
@@ -85,6 +87,21 @@ void State::emit(const Summary& s) const {
         static_cast<int>(s.reuse_mode.size()), reuse_ptr,
         s.reused_tokens, s.prompt_tokens - s.reused_tokens,
         s.generated_tokens, accept, s.prefill_s, s.decode_s, s.ttft_s, total_s);
+    const RoundPhases& qp = s.qwen4.any() ? s.qwen4 : qwen4_pending;
+    if (qp.any()) {
+        const std::size_t used = std::strlen(buf);
+        if (used < sizeof(buf)) {
+            std::snprintf(buf + used, sizeof(buf) - used,
+                          " q4[draft=%.3f verify=%.3f rollback=%.3f replay=%.3f gap=%.3f sample=%.3f "
+                          "w=%d,%d,%d,%d,%d,%d,%d,%d wide=%d/%d replay=%d/%d plain=%d]",
+                          qp.draft_ms, qp.verify_ms, qp.rollback_ms, qp.replay_ms, qp.host_gap_ms,
+                          qp.sample_ms, qp.width_hist[0], qp.width_hist[1], qp.width_hist[2],
+                          qp.width_hist[3], qp.width_hist[4], qp.width_hist[5], qp.width_hist[6],
+                          qp.width_hist[7], qp.wide_rounds, qp.wide_proposed_tokens, qp.replay_rounds,
+                          qp.replay_tokens, qp.plain_steps);
+        }
+        qwen4_pending = {};
+    }
     write_stderr(buf);
 
     std::string warns;

@@ -1,5 +1,6 @@
 #pragma once
 
+#include "core/host/perf.h"
 #include "seppia/draft.h"
 #include "seppia/edit.h"
 #include "seppia/engine.h"
@@ -92,6 +93,7 @@ struct SpecStats {
     int rounds = 0;
     int accepted_tokens = 0;
     FinishReason finish = FinishReason::stop;
+    perf::RoundPhases round_phases{};
 };
 
 class ModelRuntime {

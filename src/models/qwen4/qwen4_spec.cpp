@@ -2,6 +2,7 @@
 
 #include "core/cuda/check.h"
 #include "core/host/check.h"
+#include "core/host/perf.h"
 #include "models/common/spec_helpers.h"
 #include "models/qwen4/qwen4_kernels.h"
 
@@ -9,6 +10,7 @@
 
 #include <algorithm>
 #include <array>
+#include <chrono>
 #include <cstring>
 #include <vector>
 
@@ -38,6 +40,19 @@ int32_t sample_token_host(State& st, int vocab_size, Stream stream, const nn::Sa
     cuda::sync_download(stream);
     return *st.host_out_token_pinned;
 }
+
+using PhaseClock = std::chrono::steady_clock;
+
+double phase_ms(PhaseClock::time_point from, PhaseClock::time_point to) noexcept {
+    return std::chrono::duration<double, std::milli>(to - from).count();
+}
+
+struct PhaseReporter {
+    perf::RoundPhases& phases;
+    ~PhaseReporter() noexcept {
+        if (phases.any()) perf::state().set_qwen4_phases(phases);
+    }
+};
 
 }
 
@@ -194,6 +209,8 @@ SpecStats Qwen4Runtime::run_plain_decode(
     modifier.begin(state_->penalty_buf, sampling, prompt_ids, stream_.get());
 
     TokenConstraint* constraint = sampling.constraint.get();
+    perf::RoundPhases phases{};
+    const PhaseReporter phase_reporter{phases};
     auto select_token = [&](const float* logits_dev, int gen_idx) -> int32_t {
         if (static_cast<std::size_t>(gen_idx) < sampling.forced.size()) {
             return sampling.forced[static_cast<std::size_t>(gen_idx)];
@@ -211,7 +228,12 @@ SpecStats Qwen4Runtime::run_plain_decode(
             stats.finish = FinishReason::cancelled;
             break;
         }
+        const auto sample_t0 = PhaseClock::now();
         const int32_t tok = select_token(logits, step);
+        const auto sample_t1 = PhaseClock::now();
+        phases.sample_ms += phase_ms(sample_t0, sample_t1);
+        phases.plain_steps += 1;
+        phases.width_hist[0] += 1;
         if (constraint != nullptr) constraint->accept(tok);
         modifier.commit(std::span<const int32_t>(&tok, 1), stream_.get());
         ++stats.generated_tokens;
@@ -238,8 +260,10 @@ SpecStats Qwen4Runtime::run_plain_decode(
         }
         logits = decode_logits(tok, pos);
         ++pos;
+        phases.host_gap_ms += phase_ms(sample_t1, PhaseClock::now());
     }
 
+    stats.round_phases = phases;
     return stats;
 }
 
@@ -269,9 +293,13 @@ SpecStats Qwen4Runtime::run_spec_decode(
                                            nullptr};
 
     TokenConstraint* constraint = sampling.constraint.get();
+    perf::RoundPhases phases{};
+    const PhaseReporter phase_reporter{phases};
+    const auto anchor_t0 = PhaseClock::now();
     int32_t anchor =
         sample_token_host(*state_, model_.vocab_size, stream_.get(), sampler, rng, hws,
                           first_logits_dev, modifier, constraint);
+    phases.sample_ms += phase_ms(anchor_t0, PhaseClock::now());
     if (constraint != nullptr) constraint->accept(anchor);
     modifier.commit(std::span<const int32_t>(&anchor, 1), stream_.get());
     ++stats.generated_tokens;
@@ -279,21 +307,25 @@ SpecStats Qwen4Runtime::run_spec_decode(
         const std::array<int32_t, 1> emitted{anchor};
         if (!on_tokens(emitted)) {
             stats.finish = FinishReason::cancelled;
+            stats.round_phases = phases;
             return stats;
         }
     }
     if (is_stop_token(anchor, stop_ids)) {
         stats.finish = FinishReason::stop;
+        stats.round_phases = phases;
         return stats;
     }
     if (stats.generated_tokens >= max_new_tokens) {
         stats.finish = FinishReason::length;
+        stats.round_phases = phases;
         return stats;
     }
 
     int pos = start_pos;
     if (pos >= state_->max_ctx) {
         stats.finish = FinishReason::ctx_limit;
+        stats.round_phases = phases;
         return stats;
     }
 
@@ -331,6 +363,7 @@ SpecStats Qwen4Runtime::run_spec_decode(
 
         int wide_k = 0;
         if (can_wide_verify) {
+            const auto wide_t0 = PhaseClock::now();
             const int wide_cap = std::min({draft::k_suffix_wide_max_tokens, wide_chunk_cap - 1,
                                            rem_ctx - 1, rem_gen - 1});
             if (wide_cap >= k_max_decode_m) {
@@ -343,6 +376,7 @@ SpecStats Qwen4Runtime::run_spec_decode(
                                                              static_cast<std::size_t>(wide_k)));
                 }
             }
+            phases.draft_ms += phase_ms(wide_t0, PhaseClock::now());
         }
 
         const bool is_wide = wide_k >= k_max_decode_m;
@@ -350,19 +384,26 @@ SpecStats Qwen4Runtime::run_spec_decode(
         int accepted = 0;
         int32_t next_tok = 0;
         const uint16_t* round_taps_ptr = taps_dev;
+        PhaseClock::time_point accept_t1{};
 
         if (is_wide) {
             k_draft = wide_k;
             batch_tokens[0] = anchor;
+            const auto verify_t0 = PhaseClock::now();
             const WideVerifyOut wv = verify_wide_round(
                 std::span<const int32_t>(batch_tokens.data(), static_cast<std::size_t>(k_draft + 1)),
                 round_pos, need_dflash_taps, sampler, hws, modifier, constraint, drafter);
+            accept_t1 = PhaseClock::now();
+            phases.verify_ms += phase_ms(verify_t0, accept_t1);
+            phases.wide_rounds += 1;
+            phases.wide_proposed_tokens += wide_k;
             accepted = wv.accepted;
             next_tok = wv.next_tok;
             round_taps_ptr = wv.taps_ptr;
         } else {
             const int max_k =
                 std::min({prop.max_tokens, k_max_decode_m - 1, rem_ctx - 1, rem_gen - 1});
+            const auto draft_t0 = PhaseClock::now();
             k_draft = download_draft_tokens(prop, max_k, state_->host_draft_count_pinned,
                                             state_->host_draft_tokens_pinned, stream_.get());
 
@@ -371,13 +412,18 @@ SpecStats Qwen4Runtime::run_spec_decode(
                     constraint, std::span<const int32_t>(state_->host_draft_tokens_pinned,
                                                          static_cast<std::size_t>(k_draft)));
             }
+            phases.draft_ms += phase_ms(draft_t0, PhaseClock::now());
 
             if (k_draft == 0) {
+                const auto fb_t0 = PhaseClock::now();
                 const float* logits = decode_logits(anchor, round_pos);
                 pos = round_pos + 1;
                 const int32_t single_tok =
                     sample_token_host(*state_, model_.vocab_size, stream_.get(), sampler, rng, hws,
                                       logits, modifier, constraint);
+                const auto fb_t1 = PhaseClock::now();
+                phases.verify_ms += phase_ms(fb_t0, fb_t1);
+                phases.width_hist[0] += 1;
                 if (constraint != nullptr) constraint->accept(single_tok);
                 modifier.commit(std::span<const int32_t>(&single_tok, 1), stream_.get());
                 ++stats.generated_tokens;
@@ -398,6 +444,7 @@ SpecStats Qwen4Runtime::run_spec_decode(
                 }
                 const std::array<int32_t, 1> verified{single_tok};
                 anchor = single_tok;
+                phases.host_gap_ms += phase_ms(fb_t1, PhaseClock::now());
                 prop = drafter.advance(verified, nullptr, taps_dev, round_pos + 1,
                                        sampler.params.temperature, next_draft_seed(),
                                        stream_.get());
@@ -411,6 +458,7 @@ SpecStats Qwen4Runtime::run_spec_decode(
                     state_->host_draft_tokens_pinned[i];
             }
 
+            const auto verify_t0 = PhaseClock::now();
             set_inputs(std::span<const int32_t>(batch_tokens.data(), static_cast<std::size_t>(m)),
                        round_pos);
             const float* logits = run_decode_impl(m, true, true);
@@ -436,6 +484,9 @@ SpecStats Qwen4Runtime::run_spec_decode(
                                        sizeof(kernels::head::AcceptResult), cudaMemcpyDeviceToHost,
                                        stream_.get()));
             cuda::sync_download(stream_.get());
+            accept_t1 = PhaseClock::now();
+            phases.verify_ms += phase_ms(verify_t0, accept_t1);
+            phases.width_hist[m - 1] += 1;
 
             accepted = std::clamp(state_->host_accept_pinned->accepted, 0, k_draft);
             next_tok = state_->host_accept_pinned->next;
@@ -472,13 +523,18 @@ SpecStats Qwen4Runtime::run_spec_decode(
         const int keep_acc = terminal ? std::max(0, emit_n - 1) : accepted;
 
         if (keep_acc < k_draft) {
+            const auto rollback_t0 = PhaseClock::now();
             if (is_wide) {
                 round_taps_ptr = replay_wide_accepted(
                     std::span<const int32_t>(batch_tokens.data(),
                                              static_cast<std::size_t>(keep_acc + 1)),
                     round_pos, need_dflash_taps, taps_dev);
+                phases.replay_ms += phase_ms(rollback_t0, PhaseClock::now());
+                phases.replay_rounds += 1;
+                phases.replay_tokens += keep_acc + 1;
             } else {
                 rollback_recurrent_to(keep_acc);
+                phases.rollback_ms += phase_ms(rollback_t0, PhaseClock::now());
             }
         }
         for (int i = 0; i <= keep_acc; ++i) {
@@ -488,6 +544,7 @@ SpecStats Qwen4Runtime::run_spec_decode(
         state_->cur_pos = pos;
 
         if (terminal) {
+            phases.host_gap_ms += phase_ms(accept_t1, PhaseClock::now());
             drafter.finish_round(
                 std::span<const int32_t>(committed.data(), static_cast<std::size_t>(keep_acc)),
                 nullptr, round_taps_ptr, round_pos + 1, stream_.get());
@@ -504,12 +561,14 @@ SpecStats Qwen4Runtime::run_spec_decode(
             std::span<const int32_t>(committed.data(), static_cast<std::size_t>(round_len)),
             stream_.get());
         anchor = next_tok;
+        phases.host_gap_ms += phase_ms(accept_t1, PhaseClock::now());
         prop = drafter.advance(
             std::span<const int32_t>(committed.data(), static_cast<std::size_t>(round_len)),
             nullptr, round_taps_ptr, round_pos + 1, sampler.params.temperature, next_draft_seed(),
             stream_.get());
     }
 
+    stats.round_phases = phases;
     return stats;
 }
 
