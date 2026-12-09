@@ -126,6 +126,7 @@ struct EngineFlags {
     std::string draft_shortlist;
     std::string suffix_corpus;
     double min_confidence = 0.8;
+    double step_cost_ratio = -1.0;
     int draft_tokens = 7;
     std::string embed_host;
     std::string kv_grow;

@@ -510,6 +510,9 @@ void add_engine_flags(ArgParser& ap, EngineFlags& f) {
     ap.advanced_option("--min-confidence", "F",
                        "minimum draft token probability threshold [0, 1] (0 disables adaptive cutoff)",
                        &f.min_confidence);
+    ap.advanced_option("--step-cost-ratio", "F",
+                       "DFlash2 adaptive width step-cost ratio [0, 2] (default: auto, legacy 0.095)",
+                       &f.step_cost_ratio);
     ap.advanced_option("--draft-tokens", "N",
                        "maximum speculative draft tokens per round [1, 16] "
                        "(clamped per drafter: <=7 for dspark/mtp/suffix, <=block_size-1 for dflash2)",
@@ -589,6 +592,9 @@ Options build_engine_options(const ArgParser& ap, const EngineFlags& f, bool def
     if (ap.given("--min-confidence")) {
         opt.drafter.min_confidence = static_cast<float>(f.min_confidence);
         opt.drafter.min_confidence_explicit = true;
+    }
+    if (ap.given("--step-cost-ratio")) {
+        opt.drafter.step_cost_ratio = static_cast<float>(f.step_cost_ratio);
     }
     if (ap.given("--draft-tokens")) {
         opt.drafter.max_tokens = f.draft_tokens;

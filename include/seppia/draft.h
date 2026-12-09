@@ -42,6 +42,9 @@ enum class Mode : uint8_t {
 struct Settings {
     float min_confidence = 0.8f;
     bool min_confidence_explicit = false;
+    // DFlash2 adaptive-width step cost. -1 = auto (legacy default rule); >= 0 = explicit
+    // cost ratio (0 = cost-free, widest proposals). Ignored by non-DFlash2 drafters.
+    float step_cost_ratio = -1.0f;
     std::optional<std::filesystem::path> weights_path;
     std::optional<std::filesystem::path> shortlist_path;
     std::optional<std::filesystem::path> suffix_corpus_path;
