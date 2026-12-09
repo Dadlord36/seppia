@@ -511,7 +511,7 @@ void add_engine_flags(ArgParser& ap, EngineFlags& f) {
                        "minimum draft token probability threshold [0, 1] (0 disables adaptive cutoff)",
                        &f.min_confidence);
     ap.advanced_option("--step-cost-ratio", "F",
-                       "DFlash2 adaptive width step-cost ratio [0, 2] (default: auto, legacy 0.095)",
+                       "DFlash2 adaptive width step-cost ratio [0, 2] (default: auto, 0.15)",
                        &f.step_cost_ratio);
     ap.advanced_option("--draft-tokens", "N",
                        "maximum speculative draft tokens per round [1, 16] "
