@@ -1322,21 +1322,27 @@ void Qwen4Runtime::run_moe_and_combine(nn::Ctx& c, const LayerWeights& lw,
                 route_recorder_->record(c.stream, lw.idx, top_idx.data, tokens * shape.top_k,
                                         cache);
             }
+            const int32_t* const exec_idx = cache.active() ? slot_idx.data : top_idx.data;
             if (fork_shared) {
                 state_->fork_event.record(main_stream);
                 state_->fork_event.wait(state_->aux_stream.get());
                 c.stream = state_->aux_stream.get();
-                run_shared();
+                if (cache.active()) {
+                    kernels::moe::cache::remap(cache, top_idx.data, tokens * shape.top_k,
+                                               slot_idx.data, c.stream);
+                    kernels::moe::cache::fill(cache, cfg_.facts.sms, c.stream);
+                }
                 state_->join_event.record(state_->aux_stream.get());
                 c.stream = main_stream;
+                run_shared();
+                state_->join_event.wait(main_stream);
+            } else {
+                if (cache.active()) {
+                    kernels::moe::cache::remap(cache, top_idx.data, tokens * shape.top_k,
+                                               slot_idx.data, c.stream);
+                    kernels::moe::cache::fill(cache, cfg_.facts.sms, c.stream);
+                }
             }
-            if (cache.active()) {
-                kernels::moe::cache::remap(cache, top_idx.data, tokens * shape.top_k,
-                                           slot_idx.data, c.stream);
-                kernels::moe::cache::fill(cache, cfg_.facts.sms, c.stream);
-            }
-
-            const int32_t* const exec_idx = cache.active() ? slot_idx.data : top_idx.data;
             const auto* x_u16 = reinterpret_cast<const uint16_t*>(x.data);
             const float* exl3_slots_f32 = nullptr;
             const kernels::moe::LaunchPolicy mpol =
@@ -1355,11 +1361,7 @@ void Qwen4Runtime::run_moe_and_combine(nn::Ctx& c, const LayerWeights& lw,
                 kernels::moe::down(act_u16, tokens, exec_idx, top_wts.data, lw.moe.experts, nullptr,
                                    nullptr, moe_acc.data, nullptr, mws, mpol, c.stream, shape);
             }
-            if (fork_shared) {
-                state_->join_event.wait(main_stream);
-            } else {
-                run_shared();
-            }
+            if (!fork_shared) run_shared();
             const bool emit_q8 = want_next_hc_q8 && next_norm_w != nullptr &&
                                  hc_norm_out.data != nullptr;
             const kernels::dense::Q8Scratch q8 =
