@@ -1317,11 +1317,18 @@ void Qwen4Runtime::run_moe_and_combine(nn::Ctx& c, const LayerWeights& lw,
                 rcall.extra_row_w_bf16 = lw.moe.shared_gate_inp.data;
                 rcall.extra_row_out_bf16 = shared_gate.data;
             }
-            if (fork_shared) state_->fork_event.record(main_stream);
             kernels::dense::router(rcall, cfg_.facts, cfg_.profile.precision.paths, c.stream);
             if (route_recorder_ != nullptr && !graphs_enabled_ && cache.is_backed()) {
                 route_recorder_->record(c.stream, lw.idx, top_idx.data, tokens * shape.top_k,
                                         cache);
+            }
+            if (fork_shared) {
+                state_->fork_event.record(main_stream);
+                state_->fork_event.wait(state_->aux_stream.get());
+                c.stream = state_->aux_stream.get();
+                run_shared();
+                state_->join_event.record(state_->aux_stream.get());
+                c.stream = main_stream;
             }
             if (cache.active()) {
                 kernels::moe::cache::remap(cache, top_idx.data, tokens * shape.top_k,
@@ -1349,14 +1356,9 @@ void Qwen4Runtime::run_moe_and_combine(nn::Ctx& c, const LayerWeights& lw,
                                    nullptr, moe_acc.data, nullptr, mws, mpol, c.stream, shape);
             }
             if (fork_shared) {
-                state_->fork_event.wait(state_->aux_stream.get());
-                c.stream = state_->aux_stream.get();
-            }
-            run_shared();
-            if (fork_shared) {
-                state_->join_event.record(state_->aux_stream.get());
-                c.stream = main_stream;
                 state_->join_event.wait(main_stream);
+            } else {
+                run_shared();
             }
             const bool emit_q8 = want_next_hc_q8 && next_norm_w != nullptr &&
                                  hc_norm_out.data != nullptr;
