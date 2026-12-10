@@ -1383,7 +1383,7 @@ void qsa_index_select(const QsaIndexSelect& args, Stream stream) {
                 static_cast<const uint16_t*>(args.q_idx), args.k_pool_fp8, args.m, args.q_heads,
                 args.compress_ratio, args.pos0, args.pos_dev, max_blocks, scores);
         } else if (args.m >= k_score_tc_min_m ||
-                   (args.m >= 3 && max_blocks > k_fused_part_min_blocks)) {
+                   max_blocks > k_fused_part_min_blocks) {
             const int grid_y = (args.m + k_score_tc_bm - 1) / k_score_tc_bm;
             const int raw_x = (grid_blocks + k_score_tc_bn - 1) / k_score_tc_bn;
             const int x_blocks =
