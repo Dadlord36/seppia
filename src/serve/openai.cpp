@@ -207,10 +207,52 @@ void expand_images(const std::vector<ImagePart>& parts, const ImageOptions& opti
         }
         total_image_tokens += decoded.back().tokens();
     }
-    if (total_image_tokens > options.max_total_tokens) {
-        throw BadRequest("the images of the request take " + std::to_string(total_image_tokens) +
-                             " tokens; at most " + std::to_string(options.max_total_tokens) + " are accepted",
-                         "messages");
+    constexpr int64_t k_image_token_floor = 64;
+    if (options.max_total_tokens <= 0) {
+        if (total_image_tokens > 0) {
+            throw BadRequest("the images of the request take " + std::to_string(total_image_tokens) +
+                                 " tokens; at most " + std::to_string(options.max_total_tokens) + " are accepted",
+                             "messages");
+        }
+    } else if (total_image_tokens > options.max_total_tokens) {
+        const int64_t cap = options.max_total_tokens;
+        const int64_t orig_total = total_image_tokens;
+        std::size_t downscaled = 0;
+        while (total_image_tokens > cap) {
+            std::size_t best = decoded.size();
+            int best_tokens = static_cast<int>(k_image_token_floor);
+            for (std::size_t i = 0; i < decoded.size(); ++i) {
+                const int t = decoded[i].tokens();
+                if (t > best_tokens) {
+                    best_tokens = t;
+                    best = i;
+                }
+            }
+            if (best == decoded.size()) break;
+            image::Image& img = decoded[best];
+            const int budget =
+                std::max<int64_t>(k_image_token_floor, best_tokens / 2);
+            const auto [out_h, out_w] = image::fit(img.height_px, img.width_px, budget, img.tile_px);
+            img.rgb = image::reduce(img.rgb, img.height_px, img.width_px, out_h, out_w);
+            img.height_px = out_h;
+            img.width_px = out_w;
+            img.hash = image::hash_pixels(img.width_px, img.height_px, img.rgb);
+            total_image_tokens -= best_tokens - img.tokens();
+            ++downscaled;
+        }
+        std::size_t dropped = 0;
+        std::size_t keep = decoded.size();
+        while (total_image_tokens > cap && keep > 0) {
+            --keep;
+            total_image_tokens -= decoded[keep].tokens();
+            decoded[keep] = image::Image{};
+            ++dropped;
+        }
+        log::warn("serve: request images take " + std::to_string(orig_total) +
+                  " tokens (max_total_tokens=" + std::to_string(cap) + "); downscaled " +
+                  std::to_string(downscaled) + " images to " +
+                  std::to_string(total_image_tokens) + " tokens and omitted " +
+                  std::to_string(dropped) + " extra");
     }
 
     std::vector<int32_t> expanded;
@@ -222,6 +264,7 @@ void expand_images(const std::vector<ImagePart>& parts, const ImageOptions& opti
             continue;
         }
         image::Image& img = decoded[next++];
+        if (img.tokens() == 0) continue;
         PromptImage entry;
         entry.token_pos = static_cast<int>(expanded.size());
         entry.height_px = img.height_px;
