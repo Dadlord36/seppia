@@ -206,6 +206,7 @@ struct ValidateFlags {
     int gen_tokens = 0;
     double temperature = 0.0;
     bool generate_mode = false;
+    bool capture_golden = false;
     int path_tokens = 0;
     double tie_margin = 0.5;
     double max_gap_rate = -1.0;

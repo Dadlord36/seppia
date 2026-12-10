@@ -332,6 +332,107 @@ void run_path(Options opt, const std::vector<nlohmann::json>& cases, int path_to
     }
 }
 
+nlohmann::ordered_json golden_stage_entry(const std::vector<float>& logits) {
+    constexpr int k_topk = 64;
+    const int arg = argmax_token(logits);
+    const double mx = static_cast<double>(logits[static_cast<std::size_t>(arg)]);
+    double sum_exp = 0.0;
+    for (const float v : logits) sum_exp += std::exp(static_cast<double>(v) - mx);
+    std::vector<int32_t> idx(logits.size());
+    for (std::size_t i = 0; i < idx.size(); ++i) idx[i] = static_cast<int32_t>(i);
+    const auto better = [&](int32_t a, int32_t b) {
+        const float la = logits[static_cast<std::size_t>(a)];
+        const float lb = logits[static_cast<std::size_t>(b)];
+        return la != lb ? la > lb : a < b;
+    };
+    const int keep = std::min<int>(k_topk, static_cast<int>(idx.size()));
+    std::nth_element(idx.begin(), idx.begin() + keep, idx.end(), better);
+    std::sort(idx.begin(), idx.begin() + keep, better);
+    nlohmann::ordered_json entry;
+    entry["logsumexp"] = mx + std::log(sum_exp);
+    entry["top_ids"] = nlohmann::ordered_json::array();
+    entry["top_logits"] = nlohmann::ordered_json::array();
+    for (int k = 0; k < keep; ++k) {
+        entry["top_ids"].push_back(idx[static_cast<std::size_t>(k)]);
+        entry["top_logits"].push_back(
+            static_cast<double>(logits[static_cast<std::size_t>(idx[static_cast<std::size_t>(k)])]));
+    }
+    return entry;
+}
+
+int run_capture_golden(const Options& opt, const std::filesystem::path& prompts_path,
+                       const std::filesystem::path& golden_dir, int decode_steps,
+                       const std::string& effort) {
+    if (!opt.overrides.kv.has_value() || !opt.overrides.dense.has_value()) {
+        throw std::invalid_argument(
+            "--capture-golden requires explicit --quant kv=<fmt> and --quant dense=<fmt>");
+    }
+    const nlohmann::json prompts = load_json(prompts_path);
+    const text::ChatFormat fmt = models::load_chat_format(opt.model_path);
+    validate::LogitsSession session(opt);
+    std::filesystem::create_directories(golden_dir);
+
+    nlohmann::ordered_json manifest_cases = nlohmann::ordered_json::array();
+    for (const auto& item : prompts) {
+        const std::string name = item.at("name").get<std::string>();
+        for (const char ch : name) {
+            if (!std::isalnum(static_cast<unsigned char>(ch)) && ch != '_' && ch != '-') {
+                throw std::invalid_argument("capture-golden: unsafe case name: " + name);
+            }
+        }
+        const text::RenderedPrompt rendered = render_prompt_item(fmt, item, effort);
+        nlohmann::ordered_json entry;
+        entry["name"] = name;
+        entry["prompt_ids"] = rendered.ids;
+        std::vector<float> logits = session.prefill_logits(rendered.ids);
+        entry["prefill"] = golden_stage_entry(logits);
+        entry["decode"] = nlohmann::ordered_json::array();
+        for (int s = 0; s < decode_steps; ++s) {
+            const int32_t tok = argmax_token(logits);
+            const int pos = static_cast<int>(rendered.ids.size()) + s;
+            logits = session.decode_logits(tok, pos);
+            nlohmann::ordered_json step = golden_stage_entry(logits);
+            step["input_token"] = tok;
+            step["pos"] = pos;
+            entry["decode"].push_back(std::move(step));
+        }
+        const std::string file_name = "case_" + name + ".json";
+        {
+            std::ofstream out(golden_dir / file_name, std::ios::binary);
+            if (!out) throw std::runtime_error("cannot write " + (golden_dir / file_name).string());
+            out << entry.dump() << "\n";
+        }
+        nlohmann::ordered_json mc;
+        mc["name"] = name;
+        mc["file"] = file_name;
+        mc["ablated"] = false;
+        mc["kv_format"] = std::string(kv::name_of(*opt.overrides.kv));
+        manifest_cases.push_back(std::move(mc));
+        std::printf("%-22s captured %zu prompt tok + %d decode steps\n", name.c_str(),
+                    rendered.ids.size(), decode_steps);
+    }
+
+    std::string dense_name;
+    for (const auto& [nm, fmtv] : weights::k_dense_names) {
+        if (fmtv == *opt.overrides.dense) dense_name = std::string(nm);
+    }
+    if (dense_name.empty()) {
+        throw std::invalid_argument("--capture-golden: dense format has no manifest name");
+    }
+    nlohmann::ordered_json manifest;
+    manifest["cases"] = std::move(manifest_cases);
+    manifest["dense_format"] = dense_name;
+    manifest["max_ctx"] = 8192;
+    manifest["prefill_chunk"] = 2048;
+    {
+        std::ofstream out(golden_dir / "manifest.json", std::ios::binary);
+        if (!out) throw std::runtime_error("cannot write manifest.json");
+        out << manifest.dump(1) << "\n";
+    }
+    std::printf("captured golden set into %s\n", golden_dir.string().c_str());
+    return 0;
+}
+
 int run_record_logits(const Options& opt, const std::filesystem::path& prompts_path,
                       const std::filesystem::path& out_path, int decode_steps,
                       const std::string& effort) {
@@ -622,6 +723,13 @@ int validate(int argc, char** argv) {
                 return 2;
             }
             return run_record_logits(base, f.prompts_path, f.record_logits_path, f.decode_steps, f.effort);
+        }
+        if (f.capture_golden) {
+            if (f.prompts_path.empty()) {
+                std::cerr << "seppia validate: --capture-golden requires --prompts FILE\n";
+                return 2;
+            }
+            return run_capture_golden(base, f.prompts_path, f.golden, f.decode_steps, f.effort);
         }
         if (!f.compare_logits_path.empty()) {
             return run_compare_logits(base, f.compare_logits_path, f.max_kl, f.max_mean_kl, f.min_top1,
