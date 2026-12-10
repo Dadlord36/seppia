@@ -115,6 +115,7 @@ class ModelRuntime {
     virtual int vision_tile_px() const noexcept { return 40; }
     virtual bool has_drafter() const noexcept = 0;
     virtual bool has_native_mtp() const noexcept { return false; }
+    virtual bool experts_are_iq() const noexcept { return false; }
     virtual bool has_width(int m) const noexcept = 0;
     virtual std::span<const int> verify_widths() const noexcept = 0;
 

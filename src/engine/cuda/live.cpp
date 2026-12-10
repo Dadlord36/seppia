@@ -109,6 +109,9 @@ class LiveEngine final : public Engine {
 
         const draft::SharedWeights shared_weights = runtime_->shared_drafter_weights();
         draft::Settings draft_settings = resolved.options.drafter;
+        if (draft_settings.step_cost_ratio < 0.0f && runtime_->experts_are_iq()) {
+            draft_settings.step_cost_ratio = 0.095f;
+        }
         const std::optional<draft::Kind> requested = resolved.options.overrides.drafter;
         const bool wants_dflash2 =
             !requested || *requested == draft::Kind::dflash2 || *requested == draft::Kind::hybrid;

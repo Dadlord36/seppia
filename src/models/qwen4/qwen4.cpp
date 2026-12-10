@@ -245,6 +245,24 @@ bool Qwen4Runtime::has_native_mtp() const noexcept {
     return weights_ != nullptr && weights_->has_mtp_tensors;
 }
 
+bool Qwen4Runtime::experts_are_iq() const noexcept {
+    if (weights_ == nullptr) return false;
+    for (const LayerWeights& lw : weights_->layers) {
+        switch (lw.moe.experts.w13_format) {
+            case kernels::ExpertFormat::iq1_m:
+            case kernels::ExpertFormat::iq2_xxs:
+            case kernels::ExpertFormat::iq2_xs:
+            case kernels::ExpertFormat::iq2_s:
+            case kernels::ExpertFormat::iq3_xxs:
+            case kernels::ExpertFormat::iq3_s:
+                return true;
+            default:
+                break;
+        }
+    }
+    return false;
+}
+
 std::unique_ptr<draft::Drafter> Qwen4Runtime::make_native_drafter(
     draft::Kind kind, const draft::Settings& settings, int max_ctx_tokens) {
     if (!has_native_mtp()) return nullptr;

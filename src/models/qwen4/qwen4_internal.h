@@ -371,6 +371,7 @@ class Qwen4Runtime final : public ModelRuntime {
     int vision_tile_px() const noexcept override { return vk::k_tile_px; }
     bool has_drafter() const noexcept override { return drafter_ != nullptr; }
     bool has_native_mtp() const noexcept override;
+    bool experts_are_iq() const noexcept override;
     bool has_width(int m) const noexcept override { return m >= 1 && m <= k_max_decode_m; }
     std::span<const int> verify_widths() const noexcept override { return verify_widths_; }
 
