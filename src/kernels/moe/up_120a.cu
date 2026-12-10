@@ -6,7 +6,8 @@
 
 #include "core/cuda/check.h"
 #include "core/host/check.h"
-#include "kernels/moe/moe_device.cuh"
+#include "kernels/moe/moe_common_device.cuh"
+#include "kernels/moe/moe_up_device.cuh"
 
 #include <cstdint>
 #include <type_traits>
