@@ -5,7 +5,7 @@
 namespace seppia::kernels {
 
 #if defined(__CUDACC__)
-__device__ static const int8_t k_iq2xxs_grid[256][8] = {
+static __device__ const int8_t k_iq2xxs_grid[256][8] = {
     {8, 8, 8, 8, 8, 8, 8, 8},
     {43, 8, 8, 8, 8, 8, 8, 8},
     {25, 25, 8, 8, 8, 8, 8, 8},
@@ -264,7 +264,7 @@ __device__ static const int8_t k_iq2xxs_grid[256][8] = {
     {8, 25, 8, 8, 25, 43, 43, 43},
 };
 
-__device__ static const int8_t k_iq2xs_grid[512][8] = {
+static __device__ const int8_t k_iq2xs_grid[512][8] = {
     {8, 8, 8, 8, 8, 8, 8, 8},
     {43, 8, 8, 8, 8, 8, 8, 8},
     {25, 25, 8, 8, 8, 8, 8, 8},
@@ -779,7 +779,7 @@ __device__ static const int8_t k_iq2xs_grid[512][8] = {
     {43, 43, 43, 43, 43, 43, 43, 43},
 };
 
-__device__ static const int8_t k_iq2s_grid[1024][8] = {
+static __device__ const int8_t k_iq2s_grid[1024][8] = {
     {8, 8, 8, 8, 8, 8, 8, 8},
     {43, 8, 8, 8, 8, 8, 8, 8},
     {25, 25, 8, 8, 8, 8, 8, 8},
@@ -1806,7 +1806,7 @@ __device__ static const int8_t k_iq2s_grid[1024][8] = {
     {43, 43, 43, 43, 43, 43, 43, 43},
 };
 
-__device__ static const int8_t k_iq1s_grid[2048][8] = {
+static __device__ const int8_t k_iq1s_grid[2048][8] = {
     {-1, -1, -1, -1, -1, -1, -1, -1},
     {1, -1, -1, -1, -1, -1, -1, -1},
     {0, 0, -1, -1, -1, -1, -1, -1},
@@ -3857,7 +3857,7 @@ __device__ static const int8_t k_iq1s_grid[2048][8] = {
     {1, 1, 1, 1, 1, 1, 1, 1},
 };
 
-__device__ static const int8_t k_iq3xxs_grid[256][4] = {
+static __device__ const int8_t k_iq3xxs_grid[256][4] = {
     {4, 4, 4, 4},
     {20, 4, 4, 4},
     {36, 4, 4, 4},
@@ -4116,7 +4116,7 @@ __device__ static const int8_t k_iq3xxs_grid[256][4] = {
     {4, 28, 52, 62},
 };
 
-__device__ static const uint8_t k_iq2xs_ksigns[128] = {
+static __device__ const uint8_t k_iq2xs_ksigns[128] = {
     0, 129, 130, 3, 132, 5, 6, 135, 136, 9, 10, 139, 12, 141, 142, 15,
     144, 17, 18, 147, 20, 149, 150, 23, 24, 153, 154, 27, 156, 29, 30, 159,
     160, 33, 34, 163, 36, 165, 166, 39, 40, 169, 170, 43, 172, 45, 46, 175,

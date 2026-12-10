@@ -5,7 +5,7 @@
 namespace seppia::kernels {
 
 #if defined(__CUDACC__)
-__device__ static const int8_t k_iq3s_grid[512][4] = {
+static __device__ const int8_t k_iq3s_grid[512][4] = {
     {1, 1, 1, 1},
     {3, 1, 1, 1},
     {5, 1, 1, 1},
