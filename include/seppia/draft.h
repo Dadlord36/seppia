@@ -48,6 +48,8 @@ struct Settings {
     // Opt-in AIMD controller adjusting the effective step-cost multiplier per round
     // (Qwen4 spec loop). Ignored by non-DFlash2 drafters.
     bool adaptive_width = false;
+    // Opt-in bandit verify-width controller (takes precedence over adaptive_width).
+    bool width_bandit = false;
     std::optional<std::filesystem::path> weights_path;
     std::optional<std::filesystem::path> shortlist_path;
     std::optional<std::filesystem::path> suffix_corpus_path;
@@ -92,9 +94,12 @@ class Drafter {
     virtual Proposal proposal_buffers() const noexcept = 0;
 
     virtual void set_sampling(int32_t /*top_k*/, float /*top_p*/) noexcept {}
-    // Sets the adaptive-width step-cost multiplier (1.0 = configured base ratio).
+    // Sets the adaptive-width step-cost multiplier (1.0 = configured base ratio), or the
+    // absolute bandit arm ratio when width_bandit_enabled().
     virtual void set_step_cost_ratio(float /*multiplier*/) noexcept {}
     virtual bool adaptive_width_enabled() const noexcept { return false; }
+    virtual bool width_bandit_enabled() const noexcept { return false; }
+    virtual float configured_step_cost_ratio() const noexcept { return -1.0f; }
     virtual void reset(Stream stream) = 0;
 
     virtual void note_prompt(std::span<const int32_t> tokens, const uint16_t* taps_bf16_dev,

@@ -198,6 +198,9 @@ Options options_from_env(Options base) {
     if (!env::str("SEPPIA_ADAPTIVE_WIDTH").empty()) {
         base.drafter.adaptive_width = parse_env_bool("SEPPIA_ADAPTIVE_WIDTH");
     }
+    if (!env::str("SEPPIA_WIDTH_BANDIT").empty()) {
+        base.drafter.width_bandit = parse_env_bool("SEPPIA_WIDTH_BANDIT");
+    }
     if (const std::string v = env::str("SEPPIA_DRAFT_TOKENS"); !v.empty()) {
         base.drafter.max_tokens = parse::number<int>("SEPPIA_DRAFT_TOKENS", v, v);
         base.drafter.max_tokens_explicit = true;

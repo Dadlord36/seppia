@@ -63,6 +63,49 @@ struct RouteDrain {
     }
 };
 
+// Bandit width control: epsilon-greedy over discrete step-cost arms, EMA reward
+// (accepted+1)/round_ms (alpha 0.3); first 3 rounds forced to the base arm.
+struct WidthBandit {
+    static constexpr float k_arms[5] = {0.05f, 0.10f, 0.15f, 0.25f, 0.40f};
+    float ema[5] = {-1.0f, -1.0f, -1.0f, -1.0f, -1.0f};
+    int cur = 2;
+    int rounds_done = 0;
+    uint64_t rng_state = 0;
+
+    void reset(float base_ratio, uint64_t seed) noexcept {
+        float best_dist = 1e30f;
+        cur = 2;
+        for (int i = 0; i < 5; ++i) {
+            const float d = std::fabs(k_arms[i] - base_ratio);
+            if (d < best_dist) {
+                best_dist = d;
+                cur = i;
+            }
+        }
+        for (int i = 0; i < 5; ++i) ema[i] = -1.0f;
+        rounds_done = 0;
+        rng_state = seed ^ 0x9E3779B97F4A7C15ULL;
+    }
+
+    float on_round(float reward) noexcept {
+        ema[cur] = ema[cur] < 0.0f ? reward : 0.7f * ema[cur] + 0.3f * reward;
+        ++rounds_done;
+        if (rounds_done >= 3) {
+            rng_state = math::splitmix64(rng_state);
+            if (rng_state % 10u == 0u) {
+                cur = static_cast<int>((rng_state >> 8) % 5u);
+            } else {
+                int best = 0;
+                for (int i = 1; i < 5; ++i) {
+                    if (ema[i] > ema[best]) best = i;
+                }
+                cur = best;
+            }
+        }
+        return k_arms[cur];
+    }
+};
+
 // AIMD width control: EMA acceptance ratio >= 0.75 widens (mult x0.9), <= 0.5 narrows
 // (x1.1); mid-band follows the (accepted+1)/verify_ms EMA trend (x0.95 up, x1.05 down).
 struct WidthAimd {
@@ -461,8 +504,15 @@ SpecStats Qwen4Runtime::run_spec_decode(
     const bool need_dflash_taps = drafter.has_taps() && num_taps_ > 0;
 
     WidthAimd width_aimd{};
+    WidthBandit width_bandit{};
     const bool aimd_on = drafter.adaptive_width_enabled();
-    if (aimd_on) drafter.set_step_cost_ratio(1.0f);
+    const bool bandit_on = drafter.width_bandit_enabled();
+    if (bandit_on) {
+        width_bandit.reset(drafter.configured_step_cost_ratio(), rng.seed);
+        drafter.set_step_cost_ratio(WidthBandit::k_arms[width_bandit.cur]);
+    } else if (aimd_on) {
+        drafter.set_step_cost_ratio(1.0f);
+    }
     drafter.set_sampling(sampler.params.top_k, sampler.params.top_p);
     draft::Proposal prop = drafter.propose(anchor, pos, sampler.params.temperature,
                                            next_draft_seed(), stream_.get());
@@ -508,6 +558,8 @@ SpecStats Qwen4Runtime::run_spec_decode(
         const uint16_t* round_taps_ptr = taps_dev;
         PhaseClock::time_point accept_t1{};
         double round_verify_ms = 0.0;
+        double round_draft_ms = 0.0;
+        double round_rollback_ms = 0.0;
 
         if (is_wide) {
             k_draft = wide_k;
@@ -535,7 +587,8 @@ SpecStats Qwen4Runtime::run_spec_decode(
                     constraint, std::span<const int32_t>(state_->host_draft_tokens_pinned,
                                                          static_cast<std::size_t>(k_draft)));
             }
-            phases.draft_ms += phase_ms(draft_t0, PhaseClock::now());
+            round_draft_ms = phase_ms(draft_t0, PhaseClock::now());
+            phases.draft_ms += round_draft_ms;
 
             if (k_draft == 0) {
                 const auto fb_t0 = PhaseClock::now();
@@ -661,12 +714,14 @@ SpecStats Qwen4Runtime::run_spec_decode(
                     std::span<const int32_t>(batch_tokens.data(),
                                              static_cast<std::size_t>(keep_acc + 1)),
                     round_pos, need_dflash_taps, taps_dev);
-                phases.replay_ms += phase_ms(rollback_t0, PhaseClock::now());
+                round_rollback_ms = phase_ms(rollback_t0, PhaseClock::now());
+                phases.replay_ms += round_rollback_ms;
                 phases.replay_rounds += 1;
                 phases.replay_tokens += keep_acc + 1;
             } else {
                 rollback_recurrent_to(keep_acc);
-                phases.rollback_ms += phase_ms(rollback_t0, PhaseClock::now());
+                round_rollback_ms = phase_ms(rollback_t0, PhaseClock::now());
+                phases.rollback_ms += round_rollback_ms;
             }
         }
         bool hit_cancel = cancel.is_requested();
@@ -714,7 +769,16 @@ SpecStats Qwen4Runtime::run_spec_decode(
             stream_.get());
         anchor = next_tok;
         phases.host_gap_ms += phase_ms(accept_t1, PhaseClock::now());
-        if (aimd_on && !is_wide) {
+        if (!is_wide && bandit_on) {
+            if (k_draft > 0) {
+                const double round_ms = round_draft_ms + round_verify_ms + round_rollback_ms;
+                const float reward =
+                    round_ms > 0.0 ? static_cast<float>(accepted + 1) /
+                                         static_cast<float>(round_ms)
+                                   : 0.0f;
+                drafter.set_step_cost_ratio(width_bandit.on_round(reward));
+            }
+        } else if (aimd_on && !is_wide) {
             width_aimd.on_round(k_draft, accepted, round_verify_ms);
             drafter.set_step_cost_ratio(width_aimd.mult);
         }

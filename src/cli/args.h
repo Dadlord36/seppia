@@ -128,6 +128,7 @@ struct EngineFlags {
     double min_confidence = 0.8;
     double step_cost_ratio = -1.0;
     bool adaptive_width = false;
+    bool width_bandit = false;
     int draft_tokens = 7;
     std::string embed_host;
     std::string kv_grow;

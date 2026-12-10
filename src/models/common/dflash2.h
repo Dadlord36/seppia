@@ -289,6 +289,8 @@ class DFlash2 final : public draft::Drafter {
     void set_sampling(int32_t top_k, float top_p) noexcept override;
     void set_step_cost_ratio(float multiplier) noexcept override;
     bool adaptive_width_enabled() const noexcept override { return adaptive_width_; }
+    bool width_bandit_enabled() const noexcept override { return width_bandit_; }
+    float configured_step_cost_ratio() const noexcept override { return step_cost_ratio_; }
 
   private:
     struct ShortlistTier {
@@ -323,6 +325,8 @@ class DFlash2 final : public draft::Drafter {
     float c0_ratio_ = 0.0f;
     bool adaptive_width_ = false;
     float adaptive_mult_ = 1.0f;
+    bool width_bandit_ = false;
+    float bandit_ratio_ = 0.0f;
     int ring_slots_ = 0;
     int max_tokens_ = 0;
     int valid_vocab_ = 0;

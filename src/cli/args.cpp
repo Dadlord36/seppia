@@ -516,6 +516,9 @@ void add_engine_flags(ArgParser& ap, EngineFlags& f) {
     ap.advanced_flag("--adaptive-width",
                      "DFlash2 AIMD adaptive verify width from rolling acceptance (default: off)",
                      &f.adaptive_width);
+    ap.advanced_flag("--width-bandit",
+                     "DFlash2 bandit verify-width controller (epsilon-greedy arms, default: off)",
+                     &f.width_bandit);
     ap.advanced_option("--draft-tokens", "N",
                        "maximum speculative draft tokens per round [1, 16] "
                        "(clamped per drafter: <=7 for dspark/mtp/suffix, <=block_size-1 for dflash2)",
@@ -600,6 +603,7 @@ Options build_engine_options(const ArgParser& ap, const EngineFlags& f, bool def
         opt.drafter.step_cost_ratio = static_cast<float>(f.step_cost_ratio);
     }
     if (f.adaptive_width) opt.drafter.adaptive_width = true;
+    if (f.width_bandit) opt.drafter.width_bandit = true;
     if (ap.given("--draft-tokens")) {
         opt.drafter.max_tokens = f.draft_tokens;
         opt.drafter.max_tokens_explicit = true;

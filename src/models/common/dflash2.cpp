@@ -661,6 +661,14 @@ class HybridDFlash2 final : public models::SuffixHybridMixin<DFlash2> {
         return inner_.adaptive_width_enabled();
     }
 
+    bool width_bandit_enabled() const noexcept override {
+        return inner_.width_bandit_enabled();
+    }
+
+    float configured_step_cost_ratio() const noexcept override {
+        return inner_.configured_step_cost_ratio();
+    }
+
     std::optional<draft::SuffixMatch> lookup_override(float temperature) const noexcept {
         if (temperature <= 0.0f) return strong_suffix_match(0.0f);
         const draft::SuffixMatch m =
@@ -807,6 +815,8 @@ DFlash2::DFlash2(const draft::Settings& settings, const gpu::Facts& facts, bool 
                                   : k_default_step_cost_ratio)),
       c0_ratio_(k_default_c0_ratio),
       adaptive_width_(settings.adaptive_width),
+      width_bandit_(settings.width_bandit),
+      bandit_ratio_(step_cost_ratio_),
       last_stream_(stream) {
     const std::filesystem::path dir = resolve_dflash2_path(settings, model_path);
     cfg_ = load_config(dir);
@@ -1666,10 +1676,15 @@ void DFlash2::set_sampling(int32_t top_k, float top_p) noexcept {
 }
 
 void DFlash2::set_step_cost_ratio(float multiplier) noexcept {
-    adaptive_mult_ = std::clamp(multiplier, 0.5f, 2.0f);
+    if (width_bandit_) {
+        bandit_ratio_ = std::clamp(multiplier, 0.03f, 0.5f);
+    } else {
+        adaptive_mult_ = std::clamp(multiplier, 0.5f, 2.0f);
+    }
 }
 
 float DFlash2::effective_step_cost_ratio() const noexcept {
+    if (width_bandit_) return bandit_ratio_;
     return adaptive_width_ ? std::clamp(step_cost_ratio_ * adaptive_mult_, 0.03f, 0.5f)
                            : step_cost_ratio_;
 }
