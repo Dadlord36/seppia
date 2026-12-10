@@ -11,7 +11,8 @@ __pycache__/
 .DS_Store
 compile_commands.json
 build-*/
-work/
+work/*
+!work/*.toml
 results/*/*.log
 results/S0-01/ingine_draft_shortlist.bin
 .env
