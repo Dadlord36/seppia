@@ -5,7 +5,11 @@
 namespace seppia::kernels {
 
 #if defined(__CUDACC__)
-static __device__ const int8_t k_iq3s_grid[512][4] = {
+#define SEPPIA_IQ_GRID_DEVICE __device__
+#else
+#define SEPPIA_IQ_GRID_DEVICE
+#endif
+static SEPPIA_IQ_GRID_DEVICE const int8_t k_iq3s_grid[512][4] = {
     {1, 1, 1, 1},
     {3, 1, 1, 1},
     {5, 1, 1, 1},
@@ -519,6 +523,6 @@ static __device__ const int8_t k_iq3s_grid[512][4] = {
     {3, 7, 13, 15},
     {1, 1, 15, 15},
 };
-#endif
+#undef SEPPIA_IQ_GRID_DEVICE
 
 }  // namespace seppia::kernels

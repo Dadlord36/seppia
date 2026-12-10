@@ -170,6 +170,51 @@ ExpertMatrix make_expert_matrix(Rng& rng, int rows, int cols, weights::ExpertFor
             }
         }
         m.codes.emplace(raw);
+    } else if (fmt == weights::ExpertFormat::iq3_xxs) {
+        const std::size_t row_bytes =
+            weights::storage_bytes(weights::Storage::iq3_xxs, static_cast<std::size_t>(cols)).value();
+        std::vector<uint8_t> raw(static_cast<std::size_t>(k_e_alloc) * rows * row_bytes);
+        for (int e = 0; e < k_e_alloc; ++e) {
+            for (int r = 0; r < rows; ++r) {
+                const std::size_t row_idx = static_cast<std::size_t>(e) * rows + r;
+                uint8_t* rp = raw.data() + row_idx * row_bytes;
+                for (int b = 0; b < cols / 256; ++b) {
+                    kq::BlockIQ3_XXS blk{};
+                    blk.d = f32_to_f16(static_cast<float>(sd / 128.0 * rng.uniform(0.5, 1.5)));
+                    for (uint8_t& q : blk.qs) q = static_cast<uint8_t>(rng.next() & 0xFFu);
+                    std::memcpy(rp + b * sizeof(blk), &blk, sizeof(blk));
+                }
+                model::dequant_row_f32(weights::Storage::iq3_xxs, rp, cols, &m.decoded[row_idx * cols]);
+                for (int c = 0; c < cols; ++c) {
+                    m.decoded[row_idx * cols + c] = round_bf16_f32(m.decoded[row_idx * cols + c]);
+                }
+            }
+        }
+        m.codes.emplace(raw);
+    } else if (fmt == weights::ExpertFormat::iq3_s) {
+        const std::size_t row_bytes =
+            weights::storage_bytes(weights::Storage::iq3_s, static_cast<std::size_t>(cols)).value();
+        std::vector<uint8_t> raw(static_cast<std::size_t>(k_e_alloc) * rows * row_bytes);
+        for (int e = 0; e < k_e_alloc; ++e) {
+            for (int r = 0; r < rows; ++r) {
+                const std::size_t row_idx = static_cast<std::size_t>(e) * rows + r;
+                uint8_t* rp = raw.data() + row_idx * row_bytes;
+                for (int b = 0; b < cols / 256; ++b) {
+                    kq::BlockIQ3_S blk{};
+                    blk.d = f32_to_f16(static_cast<float>(sd / 64.0 * rng.uniform(0.5, 1.5)));
+                    for (uint8_t& q : blk.qs) q = static_cast<uint8_t>(rng.next() & 0xFFu);
+                    for (uint8_t& q : blk.qh) q = static_cast<uint8_t>(rng.next() & 0xFFu);
+                    for (uint8_t& q : blk.signs) q = static_cast<uint8_t>(rng.next() & 0xFFu);
+                    for (uint8_t& q : blk.scales) q = static_cast<uint8_t>(rng.next() & 0xFFu);
+                    std::memcpy(rp + b * sizeof(blk), &blk, sizeof(blk));
+                }
+                model::dequant_row_f32(weights::Storage::iq3_s, rp, cols, &m.decoded[row_idx * cols]);
+                for (int c = 0; c < cols; ++c) {
+                    m.decoded[row_idx * cols + c] = round_bf16_f32(m.decoded[row_idx * cols + c]);
+                }
+            }
+        }
+        m.codes.emplace(raw);
     } else if (fmt == weights::ExpertFormat::q5_k) {
         const std::size_t row_bytes =
             weights::storage_bytes(weights::Storage::q5_k, static_cast<std::size_t>(cols)).value();
@@ -1863,6 +1908,21 @@ int main() {
                                            weights::GateUpLayout::split);
             ok &= test_qwen4_cached_kquant(ctx, kq_rng, q4_w13_q6k, q4_w2_q5k,
                                            weights::GateUpLayout::interleaved);
+            Rng iq3_rng(20261208);
+            const ExpertMatrix q4_w13_iq3xxs =
+                make_expert_matrix(iq3_rng, 2 * k_q4.inter, k_q4.hidden, weights::ExpertFormat::iq3_xxs, 0.03);
+            const ExpertMatrix q4_w2_iq3xxs =
+                make_expert_matrix(iq3_rng, k_q4.hidden, k_q4.inter, weights::ExpertFormat::iq3_xxs, 0.03);
+            const ExpertMatrix q4_w13_iq3s =
+                make_expert_matrix(iq3_rng, 2 * k_q4.inter, k_q4.hidden, weights::ExpertFormat::iq3_s, 0.03);
+            const ExpertMatrix q4_w2_iq3s =
+                make_expert_matrix(iq3_rng, k_q4.hidden, k_q4.inter, weights::ExpertFormat::iq3_s, 0.03);
+            for (int m : {1, 4, 8}) {
+                ok &= test_qwen4_decode_up_down(ctx, iq3_rng, q4_w13_iq3xxs, q4_w2_iq3xxs,
+                                                weights::GateUpLayout::split, m);
+                ok &= test_qwen4_decode_up_down(ctx, iq3_rng, q4_w13_iq3s, q4_w2_iq3s,
+                                                weights::GateUpLayout::interleaved, m);
+            }
         }
         ok &= test_decode_up_down(ctx, rng, w13_bf, w2_bf, weights::GateUpLayout::interleaved, 3,
                                   gpu::MoeDownPath::fused_persistent);

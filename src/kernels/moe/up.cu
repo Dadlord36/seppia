@@ -192,6 +192,69 @@ __device__ __forceinline__ DecodedHalfRow<k_fmt> decode_sb_lane(const uint32_t* 
         dec.w[5] = static_cast<int32_t>(w5);
         dec.w[6] = static_cast<int32_t>(w6);
         dec.w[7] = static_cast<int32_t>(w7);
+    } else if constexpr (k_fmt == ExpertFormat::iq3_xxs) {
+        const uint8_t* blk = reinterpret_cast<const uint8_t*>(sw) + sb * sizeof(BlockIQ3_XXS);
+        const float d = quant_f16_to_f32(load_u16_unaligned(blk));
+        const uint32_t aux = load_u32_unaligned(blk + 66 + l8 * 4);
+        dec.d = d * (0.5f + static_cast<float>(aux >> 28)) * 0.5f;
+        dec.mn = 0.0f;
+#pragma unroll
+        for (int l = 0; l < 4; ++l) {
+            const uint8_t s = k_iq2xs_ksigns[(aux >> (7 * l)) & 127u];
+            const int g1 = static_cast<int>(blk[2 + l8 * 8 + 2 * l]);
+            const int g2 = static_cast<int>(blk[2 + l8 * 8 + 2 * l + 1]);
+            uint32_t pack1 = 0;
+            uint32_t pack2 = 0;
+#pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                const int v1 = ((s >> j) & 1u) != 0u
+                                   ? -static_cast<int>(k_iq3xxs_grid[g1][j])
+                                   : static_cast<int>(k_iq3xxs_grid[g1][j]);
+                const int v2 = ((s >> (j + 4)) & 1u) != 0u
+                                   ? -static_cast<int>(k_iq3xxs_grid[g2][j])
+                                   : static_cast<int>(k_iq3xxs_grid[g2][j]);
+                pack1 |= static_cast<uint32_t>(static_cast<uint8_t>(static_cast<int8_t>(v1)))
+                         << (8 * j);
+                pack2 |= static_cast<uint32_t>(static_cast<uint8_t>(static_cast<int8_t>(v2)))
+                         << (8 * j);
+            }
+            dec.w[2 * l] = static_cast<int32_t>(pack1);
+            dec.w[2 * l + 1] = static_cast<int32_t>(pack2);
+        }
+    } else if constexpr (k_fmt == ExpertFormat::iq3_s) {
+        const uint8_t* blk = reinterpret_cast<const uint8_t*>(sw) + sb * sizeof(BlockIQ3_S);
+        const float d = quant_f16_to_f32(load_u16_unaligned(blk));
+        const int pair = l8 >> 1;
+        const bool hi = (l8 & 1) != 0;
+        const uint8_t sc = blk[106 + pair];
+        dec.d = d * (1.0f + 2.0f * static_cast<float>(hi ? (sc >> 4) : (sc & 0x0Fu)));
+        dec.mn = 0.0f;
+        const uint8_t* qs = blk + 2 + pair * 16 + (hi ? 8 : 0);
+        const uint8_t qhb = blk[66 + pair * 2 + (hi ? 1 : 0)];
+        const uint8_t* signs = blk + 74 + pair * 8 + (hi ? 4 : 0);
+#pragma unroll
+        for (int l = 0; l < 4; ++l) {
+            const int idx1 = static_cast<int>(qs[2 * l]) | ((qhb << (8 - 2 * l)) & 256);
+            const int idx2 = static_cast<int>(qs[2 * l + 1]) | ((qhb << (7 - 2 * l)) & 256);
+            const uint8_t s = signs[l];
+            uint32_t pack1 = 0;
+            uint32_t pack2 = 0;
+#pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                const int v1 = ((s >> j) & 1u) != 0u
+                                   ? -static_cast<int>(k_iq3s_grid[idx1][j])
+                                   : static_cast<int>(k_iq3s_grid[idx1][j]);
+                const int v2 = ((s >> (j + 4)) & 1u) != 0u
+                                   ? -static_cast<int>(k_iq3s_grid[idx2][j])
+                                   : static_cast<int>(k_iq3s_grid[idx2][j]);
+                pack1 |= static_cast<uint32_t>(static_cast<uint8_t>(static_cast<int8_t>(v1)))
+                         << (8 * j);
+                pack2 |= static_cast<uint32_t>(static_cast<uint8_t>(static_cast<int8_t>(v2)))
+                         << (8 * j);
+            }
+            dec.w[2 * l] = static_cast<int32_t>(pack1);
+            dec.w[2 * l + 1] = static_cast<int32_t>(pack2);
+        }
     } else {
         const auto* blk_bytes = reinterpret_cast<const uint8_t*>(sw) + sb * sizeof(BlockQ6_K);
         const bool odd = (sb & 1) != 0;
@@ -506,7 +569,22 @@ void up_impl(const uint16_t* x_bf16, int m, const int32_t* idx, const Expert& ex
     }
 #endif
     dispatch_expert_format(fmt, [&](auto fmt_tag) {
-        if constexpr (std::decay_t<decltype(fmt_tag)>::value == ExpertFormat::nvfp4) {
+        constexpr ExpertFormat k_fmt = std::decay_t<decltype(fmt_tag)>::value;
+        auto launch_generic = [&](auto tag) {
+            const auto* w = static_cast<const uint8_t*>(expert.w13);
+            dispatch_bool(split, [&](auto split_c) {
+                dispatch_bool(loop, [&](auto loop_c) {
+                    CUDA_CHECK(pdl_launch(
+                        moe_up_generic_kernel<kH, kI, kExperts,
+                                              std::decay_t<decltype(tag)>::value,
+                                              std::decay_t<decltype(split_c)>::value,
+                                              std::decay_t<decltype(loop_c)>::value, k_softcap>,
+                        grid, dim3(D::k_up_warps * 32), 0, stream, enable_pdl, x_bf16, idx, w,
+                        expert.w13_scale, expert.w13_factor, m, out_bf16));
+                });
+            });
+        };
+        if constexpr (k_fmt == ExpertFormat::nvfp4) {
             launch_up_compact<kH, kI, kExperts, 0, k_softcap>(
                 x_bf16, m, idx, expert, out_bf16, policy, split, evict_first, enable_pdl, stream);
         } else if constexpr (std::decay_t<decltype(fmt_tag)>::value ==
@@ -514,7 +592,8 @@ void up_impl(const uint16_t* x_bf16, int m, const int32_t* idx, const Expert& ex
             launch_up_compact<kH, kI, kExperts, 1, k_softcap>(
                 x_bf16, m, idx, expert, out_bf16, policy, split, evict_first, enable_pdl, stream);
         } else if constexpr (kH == 2048 && kI == 512 && kExperts == 256 &&
-                             is_kquant_fast_format(std::decay_t<decltype(fmt_tag)>::value)) {
+                             (is_kquant_fast_format(k_fmt) || k_fmt == ExpertFormat::iq3_s ||
+                              k_fmt == ExpertFormat::iq3_xxs)) {
             const auto* w = static_cast<const uint8_t*>(expert.w13);
             dispatch_bool(split, [&](auto split_c) {
                 dispatch_evict(evict_first, [&](auto evict_c) {
@@ -522,29 +601,22 @@ void up_impl(const uint16_t* x_bf16, int m, const int32_t* idx, const Expert& ex
                     constexpr bool k_sp = std::decay_t<decltype(split_c)>::value;
                     constexpr l2::Evict k_e = std::decay_t<decltype(evict_c)>::value;
                     if (m == 1) {
-                        CUDA_CHECK(pdl_launch(
-                            moe_up_q8_m1_fast_kernel<kH, kI, k_f, k_sp, k_softcap, k_e>,
-                            dim3(kI / 16, k_topk), dim3(256), 0, stream, enable_pdl, x_bf16, idx, w,
-                            out_bf16));
+                        if constexpr (is_kquant_fast_format(k_f)) {
+                            CUDA_CHECK(pdl_launch(
+                                moe_up_q8_m1_fast_kernel<kH, kI, k_f, k_sp, k_softcap, k_e>,
+                                dim3(kI / 16, k_topk), dim3(256), 0, stream, enable_pdl, x_bf16,
+                                idx, w, out_bf16));
+                        } else {
+                            launch_generic(fmt_tag);
+                        }
                     } else {
                         launch_up_q8_multi_cpasync<kH, kI, kExperts, k_f, k_sp, k_softcap, k_e>(
                             x_bf16, idx, w, m, policy, enable_pdl, out_bf16, stream);
                     }
                 });
             });
-        } else if constexpr (kH % expert_block_qk(std::decay_t<decltype(fmt_tag)>::value) == 0) {
-            const auto* w = static_cast<const uint8_t*>(expert.w13);
-            dispatch_bool(split, [&](auto split_c) {
-                dispatch_bool(loop, [&](auto loop_c) {
-                    CUDA_CHECK(pdl_launch(
-                        moe_up_generic_kernel<kH, kI, kExperts,
-                                              std::decay_t<decltype(fmt_tag)>::value,
-                                              std::decay_t<decltype(split_c)>::value,
-                                              std::decay_t<decltype(loop_c)>::value, k_softcap>,
-                        grid, dim3(D::k_up_warps * 32), 0, stream, enable_pdl, x_bf16, idx, w,
-                        expert.w13_scale, expert.w13_factor, m, out_bf16));
-                });
-            });
+        } else if constexpr (kH % expert_block_qk(k_fmt) == 0) {
+            launch_generic(fmt_tag);
         } else {
             SEPPIA_UNREACHABLE();
         }

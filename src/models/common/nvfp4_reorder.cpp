@@ -1,6 +1,8 @@
 #include "models/common/nvfp4_reorder.h"
 
 #include "core/host/convert.h"
+#include "kernels/common/iq3s_grid.cuh"
+#include "kernels/common/iq_grids.cuh"
 
 #include <algorithm>
 #include <bit>
@@ -227,6 +229,63 @@ void dequant_iq4_xs(const uint8_t* src, int cols, float* out) {
     }
 }
 
+void dequant_iq3_xxs(const uint8_t* src, int cols, float* out) {
+    require_divisible(cols, 256, "dequant_iq3_xxs");
+    const int nb = cols / 256;
+    for (int i = 0; i < nb; ++i) {
+        const uint8_t* blk = src + std::size_t(i) * 98;
+        const float d = f16_to_f32(load_u16_le(blk));
+        float* y = out + std::size_t(i) * 256;
+        for (int c = 0; c < 8; ++c) {
+            const uint32_t aux = load_u32_le(blk + 66 + c * 4);
+            const float db = d * (0.5f + static_cast<float>(aux >> 28)) * 0.5f;
+            float* yb = y + c * 32;
+            for (int l = 0; l < 4; ++l) {
+                const uint8_t s = kernels::k_iq2xs_ksigns[(aux >> (7 * l)) & 127u];
+                const int g1 = static_cast<int>(blk[2 + c * 8 + 2 * l]);
+                const int g2 = static_cast<int>(blk[2 + c * 8 + 2 * l + 1]);
+                for (int j = 0; j < 4; ++j) {
+                    yb[l * 8 + j] = db * static_cast<float>(kernels::k_iq3xxs_grid[g1][j]) *
+                                    (((s >> j) & 1u) != 0u ? -1.0f : 1.0f);
+                    yb[l * 8 + j + 4] = db * static_cast<float>(kernels::k_iq3xxs_grid[g2][j]) *
+                                        (((s >> (j + 4)) & 1u) != 0u ? -1.0f : 1.0f);
+                }
+            }
+        }
+    }
+}
+
+void dequant_iq3_s(const uint8_t* src, int cols, float* out) {
+    require_divisible(cols, 256, "dequant_iq3_s");
+    const int nb = cols / 256;
+    for (int i = 0; i < nb; ++i) {
+        const uint8_t* blk = src + std::size_t(i) * 110;
+        const float d = f16_to_f32(load_u16_le(blk));
+        float* y = out + std::size_t(i) * 256;
+        for (int c = 0; c < 8; ++c) {
+            const int pair = c >> 1;
+            const bool hi = (c & 1) != 0;
+            const uint8_t sc = blk[106 + pair];
+            const float db = d * (1.0f + 2.0f * static_cast<float>(hi ? (sc >> 4) : (sc & 0x0Fu)));
+            const uint8_t* qs = blk + 2 + pair * 16 + (hi ? 8 : 0);
+            const uint8_t qhb = blk[66 + pair * 2 + (hi ? 1 : 0)];
+            const uint8_t* signs = blk + 74 + pair * 8 + (hi ? 4 : 0);
+            float* yb = y + c * 32;
+            for (int l = 0; l < 4; ++l) {
+                const int idx1 = static_cast<int>(qs[2 * l]) | ((qhb << (8 - 2 * l)) & 256);
+                const int idx2 = static_cast<int>(qs[2 * l + 1]) | ((qhb << (7 - 2 * l)) & 256);
+                const uint8_t s = signs[l];
+                for (int j = 0; j < 4; ++j) {
+                    const float p1 = db * static_cast<float>(kernels::k_iq3s_grid[idx1][j]);
+                    const float p2 = db * static_cast<float>(kernels::k_iq3s_grid[idx2][j]);
+                    yb[l * 8 + j] = ((s >> j) & 1u) != 0u ? -p1 : p1;
+                    yb[l * 8 + j + 4] = ((s >> (j + 4)) & 1u) != 0u ? -p2 : p2;
+                }
+            }
+        }
+    }
+}
+
 void dequant_mxfp4(const uint8_t* src, int cols, float* out) {
     require_divisible(cols, 32, "dequant_mxfp4");
     const int nb = cols / 32;
@@ -444,6 +503,8 @@ void dequant_row_f32(weights::Storage type, const void* src, int cols, float* ou
         case weights::Storage::q6_k:       dequant_q6_k(bytes, cols, out); return;
         case weights::Storage::iq4_nl:     dequant_iq4_nl(bytes, cols, out); return;
         case weights::Storage::iq4_xs:     dequant_iq4_xs(bytes, cols, out); return;
+        case weights::Storage::iq3_xxs:    dequant_iq3_xxs(bytes, cols, out); return;
+        case weights::Storage::iq3_s:      dequant_iq3_s(bytes, cols, out); return;
         case weights::Storage::mxfp4:      dequant_mxfp4(bytes, cols, out); return;
         case weights::Storage::nvfp4_ggml: dequant_nvfp4_ggml(bytes, cols, out, global_scale); return;
         default:
