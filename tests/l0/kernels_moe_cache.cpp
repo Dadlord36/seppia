@@ -234,10 +234,12 @@ void test_resize_shrink_and_regrow(Fixture& fx) {
     SEPPIA_TEST_EQ(fx.t.live_slots, 2);
 
     const std::vector<int32_t> es_shrunk = fx.expert_slot();
-    SEPPIA_TEST_EQ(es_shrunk[5], 0);
+    SEPPIA_TEST_EQ(es_shrunk[5], -1);
     SEPPIA_TEST_EQ(es_shrunk[1], 1);
     SEPPIA_TEST_EQ(es_shrunk[7], -1);
-    SEPPIA_TEST_EQ(es_shrunk[9], -1);
+    SEPPIA_TEST_EQ(es_shrunk[9], 0);
+    fx.expect_slot_holds(0, 9);
+    fx.expect_slot_holds(1, 1);
 
     const std::vector<int32_t> out_small = fx.remap({13, 14});
     SEPPIA_TEST_CHECK(out_small[0] >= 0 && out_small[0] < 2);
