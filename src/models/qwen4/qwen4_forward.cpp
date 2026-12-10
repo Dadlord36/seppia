@@ -1298,7 +1298,7 @@ void Qwen4Runtime::run_moe_and_combine(nn::Ctx& c, const LayerWeights& lw,
         auto exl3_ws = use_exl3_v2
                            ? c.alloc_ws(kernels::moe::exl3_v2_scratch_bytes(tokens, shape))
                            : nn::Workspace{};
-        const bool fork_shared = !c.is_measuring() && state_->aux_stream && cfg_.facts.sms >= 100;
+        const bool fork_shared = !c.is_measuring() && state_->aux_stream && cfg_.facts.sms >= 32;
         if (!c.is_measuring()) {
             kernels::dense::Router rcall{};
             rcall.x_bf16 = x.data;

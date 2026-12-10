@@ -678,12 +678,20 @@ __device__ __forceinline__ void decode_row_chunk32(const uint8_t* row_data, cons
                 const int idx1 = static_cast<int>(qs[2 * l]) | ((qhb << (8 - 2 * l)) & 256);
                 const int idx2 = static_cast<int>(qs[2 * l + 1]) | ((qhb << (7 - 2 * l)) & 256);
                 const uint8_t s = signs[l];
+                const uint32_t g1 =
+                    load_u32_unaligned(reinterpret_cast<const uint8_t*>(k_iq3s_grid[idx1]));
+                const uint32_t g2 =
+                    load_u32_unaligned(reinterpret_cast<const uint8_t*>(k_iq3s_grid[idx2]));
 #pragma unroll
                 for (int j = 0; j < 4; ++j) {
-                    vals[l * 8 + j] = db * static_cast<float>(k_iq3s_grid[idx1][j]) *
-                                      (((s >> j) & 1u) != 0u ? -1.0f : 1.0f);
-                    vals[l * 8 + j + 4] = db * static_cast<float>(k_iq3s_grid[idx2][j]) *
-                                           (((s >> (j + 4)) & 1u) != 0u ? -1.0f : 1.0f);
+                    const float p1 = __fmul_rn(db, static_cast<float>((g1 >> (8 * j)) & 0xFFu));
+                    const float p2 = __fmul_rn(db, static_cast<float>((g2 >> (8 * j)) & 0xFFu));
+                    vals[l * 8 + j] =
+                        __int_as_float(__float_as_int(p1) ^
+                                       (((s >> j) & 1u) != 0u ? 0x80000000u : 0u));
+                    vals[l * 8 + j + 4] =
+                        __int_as_float(__float_as_int(p2) ^
+                                       (((s >> (j + 4)) & 1u) != 0u ? 0x80000000u : 0u));
                 }
             }
         } else if constexpr (k_fmt == ExpertFormat::iq2_xxs) {
