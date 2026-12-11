@@ -41,7 +41,7 @@ constexpr float k_draft_temp_scale = 0.80f;
 constexpr float k_default_step_cost_ratio = 0.15f;
 constexpr float k_default_c0_ratio = 0.80f;
 constexpr int k_min_selector_top_k = 16;
-constexpr int k_suffix_t1_min_len = 8;
+constexpr int k_hybrid_strong_match = 16;
 
 struct DraftView {
     const Config* cfg = nullptr;
@@ -670,11 +670,26 @@ class HybridDFlash2 final : public models::SuffixHybridMixin<DFlash2> {
     }
 
     std::optional<draft::SuffixMatch> lookup_override(float temperature) const noexcept {
-        if (temperature <= 0.0f) return strong_suffix_match(0.0f);
+        (void)temperature;
         const draft::SuffixMatch m =
             suffix_.lookup(std::min(inner_.max_tokens(), draft::k_suffix_max_tokens));
-        if (m.count >= 2 && m.match_len >= k_suffix_t1_min_len) return m;
+        if (m.count >= 2 && m.match_len >= k_hybrid_strong_match) return m;
         return std::nullopt;
+    }
+
+    int wide_draft_tokens(std::span<int32_t> out_tokens,
+                          float temperature) const noexcept override {
+        if (temperature > 0.0f) return 0;
+        const int limit = std::min(wide_max_tokens_, aimd_.window_tokens());
+        const int cap = static_cast<int>(
+            std::min<std::size_t>(out_tokens.size(), static_cast<std::size_t>(limit)));
+        if (cap < draft::k_suffix_aimd_min_tokens) return 0;
+        const draft::SuffixWideMatch m =
+            suffix_.lookup_wide(out_tokens.first(static_cast<std::size_t>(cap)));
+        if (m.match_len < k_hybrid_strong_match || m.count < draft::k_suffix_aimd_min_tokens) {
+            return 0;
+        }
+        return m.count;
     }
 
     draft::Proposal propose(int32_t anchor_token, int token_pos, float temperature, uint64_t seed,

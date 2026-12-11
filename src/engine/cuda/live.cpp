@@ -123,11 +123,11 @@ class LiveEngine final : public Engine {
         const bool has_native_mtp = runtime_->has_native_mtp();
         draft::Kind drafter_kind = resolved.profile.drafter;
         if (!requested && has_dflash2_path && drafter_kind != draft::Kind::none) {
-            drafter_kind = draft::Kind::dflash2;
+            drafter_kind = draft::Kind::hybrid;
         }
         if (runtime_->family_name() != "inkling2" && !requested) {
             if (has_dflash2_path) {
-                drafter_kind = draft::Kind::dflash2;
+                drafter_kind = draft::Kind::hybrid;
             } else if (has_native_mtp) {
                 drafter_kind = draft::Kind::mtp;
             } else if (drafter_kind == draft::Kind::dspark ||
