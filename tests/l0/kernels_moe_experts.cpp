@@ -2046,6 +2046,46 @@ int main() {
                 ok &= test_prefill_moe_q8(ctx, q8_rng, q4_w13_q6k, q4_w2_q5k,
                                           weights::GateUpLayout::interleaved, tokens);
             }
+            const ExpertMatrix q4_w13_iq3xxs =
+                make_expert_matrix(q8_rng, 2 * k_q4.inter, k_q4.hidden, weights::ExpertFormat::iq3_xxs, 0.03);
+            const ExpertMatrix q4_w2_iq3xxs =
+                make_expert_matrix(q8_rng, k_q4.hidden, k_q4.inter, weights::ExpertFormat::iq3_xxs, 0.03);
+            for (int tokens : {64, 200}) {
+                ok &= test_prefill_moe_q8(ctx, q8_rng, q4_w13_iq3xxs, q4_w2_iq3xxs,
+                                          weights::GateUpLayout::split, tokens);
+                ok &= test_prefill_moe_q8(ctx, q8_rng, q4_w13_iq3xxs, q4_w2_iq3xxs,
+                                          weights::GateUpLayout::interleaved, tokens);
+            }
+            const ExpertMatrix q4_w13_iq3s =
+                make_expert_matrix(q8_rng, 2 * k_q4.inter, k_q4.hidden, weights::ExpertFormat::iq3_s, 0.03);
+            const ExpertMatrix q4_w2_iq3s =
+                make_expert_matrix(q8_rng, k_q4.hidden, k_q4.inter, weights::ExpertFormat::iq3_s, 0.03);
+            for (int tokens : {64, 200}) {
+                ok &= test_prefill_moe_q8(ctx, q8_rng, q4_w13_iq3s, q4_w2_iq3s,
+                                          weights::GateUpLayout::split, tokens);
+                ok &= test_prefill_moe_q8(ctx, q8_rng, q4_w13_iq3s, q4_w2_iq3s,
+                                          weights::GateUpLayout::interleaved, tokens);
+            }
+            const ExpertMatrix q4_w13_iq2xxs =
+                make_expert_matrix(q8_rng, 2 * k_q4.inter, k_q4.hidden, weights::ExpertFormat::iq2_xxs, 0.03);
+            const ExpertMatrix q4_w2_iq2xxs =
+                make_expert_matrix(q8_rng, k_q4.hidden, k_q4.inter, weights::ExpertFormat::iq2_xxs, 0.03);
+            const ExpertMatrix q4_w13_iq2xs =
+                make_expert_matrix(q8_rng, 2 * k_q4.inter, k_q4.hidden, weights::ExpertFormat::iq2_xs, 0.03);
+            const ExpertMatrix q4_w2_iq2xs =
+                make_expert_matrix(q8_rng, k_q4.hidden, k_q4.inter, weights::ExpertFormat::iq2_xs, 0.03);
+            const ExpertMatrix q4_w13_iq2s =
+                make_expert_matrix(q8_rng, 2 * k_q4.inter, k_q4.hidden, weights::ExpertFormat::iq2_s, 0.03);
+            const ExpertMatrix q4_w2_iq2s =
+                make_expert_matrix(q8_rng, k_q4.hidden, k_q4.inter, weights::ExpertFormat::iq2_s, 0.03);
+            for (int tokens : {64, 200}) {
+                ok &= test_prefill_moe_q8(ctx, q8_rng, q4_w13_iq2xxs, q4_w2_iq2xxs,
+                                          weights::GateUpLayout::split, tokens);
+                ok &= test_prefill_moe_q8(ctx, q8_rng, q4_w13_iq2xs, q4_w2_iq2xs,
+                                          weights::GateUpLayout::interleaved, tokens);
+                ok &= test_prefill_moe_q8(ctx, q8_rng, q4_w13_iq2s, q4_w2_iq2s,
+                                          weights::GateUpLayout::split, tokens);
+            }
         }
 
         {
