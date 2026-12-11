@@ -27,11 +27,12 @@ std::string random_hex32() {
 }  // namespace
 
 Job::Job(std::vector<int32_t>&& prompt_ids_in, int max_new_tokens_in, Sampling sampling_in,
-         std::vector<PromptImage>&& images_in)
+         std::vector<PromptImage>&& images_in, std::size_t gen_prompt_tokens_in)
     : id("chatcmpl-" + random_hex32()),
       prompt_ids(std::move(prompt_ids_in)),
       images(std::move(images_in)),
       max_new_tokens(max_new_tokens_in),
+      gen_prompt_tokens_(gen_prompt_tokens_in),
       sampling(sampling_in),
       submitted_at(Clock::now()) {}
 
@@ -205,7 +206,7 @@ void Scheduler::run_job(Job& job) {
     };
 
     try {
-        const Prompt prompt{job.prompt_ids, job.images};
+        const Prompt prompt{job.prompt_ids, job.images, job.gen_prompt_tokens()};
         const auto on_prefill = [&](int reused) {
             job.record_reused_tokens(reused);
             char done[96];

@@ -809,6 +809,29 @@ RenderedPrompt ChatFormat::render(const Json& messages, const Json& tools, const
         prompt.prefill_ids = no_thinking_prefill();
     }
     prompt.ids = encode_prompt(*data_, prompt.text);
+    const bool appended_gen = !data_->is_inline_tags() && !py::truthy(options.enable_thinking) &&
+                              !options.force_tool_call;
+    if (d.add_generation_prompt || appended_gen) {
+        try {
+            Json no_gen = context;
+            no_gen["add_generation_prompt"] = false;
+            const std::string text_no_gen = data_->chat_template.render(no_gen);
+            if (prompt.text.starts_with(text_no_gen) && text_no_gen.size() < prompt.text.size()) {
+                const std::string_view suffix = std::string_view(prompt.text).substr(text_no_gen.size());
+                const std::vector<int32_t> suffix_ids = encode_prompt(*data_, std::string(suffix));
+                const std::size_t common =
+                    suffix_ids.size() <= prompt.ids.size() ? prompt.ids.size() - suffix_ids.size() : 0;
+                if (!suffix_ids.empty() && suffix_ids.size() <= 16 &&
+                    suffix_ids.size() <= prompt.ids.size() &&
+                    std::equal(suffix_ids.begin(), suffix_ids.end(),
+                               prompt.ids.begin() + static_cast<std::ptrdiff_t>(common))) {
+                    prompt.gen_prompt_tokens = suffix_ids.size();
+                }
+            }
+        } catch (const TemplateError&) {
+            prompt.gen_prompt_tokens = 0;
+        }
+    }
     return prompt;
 }
 

@@ -238,25 +238,47 @@ Session::PrefillOutcome Session::prepare_and_prefill(const Prompt& prompt, Cance
     }
 
     if (static_cast<std::size_t>(start) < n) {
-        const models::PrefillRequest req{
-            .tokens = ids.subspan(static_cast<std::size_t>(start)),
-            .images = prompt.images,
-            .start_pos = start,
-            .record_taps = drafter_ != nullptr && drafter_->has_taps(),
-            .cancel = cancel,
+        const std::size_t gen_len = std::min(prompt.gen_prompt_tokens, n - 1);
+        const int boundary = static_cast<int>(n - gen_len);
+        auto run_prefill = [&](int from, int to) {
+            const models::PrefillRequest req{
+                .tokens = ids.subspan(static_cast<std::size_t>(from),
+                                      static_cast<std::size_t>(to - from)),
+                .images = prompt.images,
+                .start_pos = from,
+                .record_taps = drafter_ != nullptr && drafter_->has_taps(),
+                .cancel = cancel,
+            };
+            return runtime_.prefill(req, drafter_);
         };
-        const models::PrefillResult pre = runtime_.prefill(req, drafter_);
+        auto save_checkpoint_at = [&](std::size_t upto) {
+            tokens_in_state_.assign(ids.begin(), ids.begin() + static_cast<std::ptrdiff_t>(upto));
+            drafter_in_step_ = true;
+            runtime_.save_device_checkpoint();
+            if (drafter_ != nullptr) drafter_->save_checkpoint(runtime_.stream());
+            checkpoint_ids_ = tokens_in_state_;
+            has_checkpoint_ = true;
+        };
+
+        int from = start;
+        if (boundary > start && boundary < static_cast<int>(n)) {
+            const models::PrefillResult first = run_prefill(start, boundary);
+            if (first.cancelled) {
+                return PrefillOutcome{nullptr, start, reuse, true};
+            }
+            save_checkpoint_at(static_cast<std::size_t>(boundary));
+            from = boundary;
+        }
+        const models::PrefillResult pre = run_prefill(from, static_cast<int>(n));
         if (pre.cancelled) {
             return PrefillOutcome{nullptr, start, reuse, true};
         }
         last_logits_dev = pre.last_logits_dev;
         tokens_in_state_.assign(ids.begin(), ids.end());
         drafter_in_step_ = true;
-
-        runtime_.save_device_checkpoint();
-        if (drafter_ != nullptr) drafter_->save_checkpoint(runtime_.stream());
-        checkpoint_ids_ = tokens_in_state_;
-        has_checkpoint_ = true;
+        if (boundary == static_cast<int>(n)) {
+            save_checkpoint_at(n);
+        }
     }
 
     return PrefillOutcome{last_logits_dev, start, reuse, false};

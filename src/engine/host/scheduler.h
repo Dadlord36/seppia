@@ -30,7 +30,7 @@ struct JobBatch {
 class Job {
   public:
     Job(std::vector<int32_t>&& prompt_ids, int max_new_tokens, Sampling sampling,
-        std::vector<PromptImage>&& images = {});
+        std::vector<PromptImage>&& images = {}, std::size_t gen_prompt_tokens = 0);
 
     Job(const Job&) = delete;
     Job& operator=(const Job&) = delete;
@@ -39,6 +39,7 @@ class Job {
     const std::vector<int32_t> prompt_ids;
     const std::vector<PromptImage> images;
     const int max_new_tokens;
+    const std::size_t gen_prompt_tokens_;
     const Sampling sampling;
     const Clock::time_point submitted_at;
 
@@ -47,6 +48,7 @@ class Job {
     CancelToken cancel_token() const noexcept { return CancelToken{&cancel_}; }
 
     std::optional<Clock::time_point> started_at() const;
+    std::size_t gen_prompt_tokens() const noexcept { return gen_prompt_tokens_; }
     int reused_tokens() const noexcept { return reused_tokens_.load(std::memory_order_acquire); }
     JobBatch take(Clock::duration timeout);
 

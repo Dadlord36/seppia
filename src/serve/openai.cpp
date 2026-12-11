@@ -688,6 +688,7 @@ ChatRequest parse_request(const Json& body, const text::ChatFormat& fmt, int max
     if (tools_ref.is_array()) req.tools = tools_ref;
     req.prompt_ids = std::move(rendered.ids);
     req.prefill_ids = std::move(rendered.prefill_ids);
+    req.gen_prompt_tokens = rendered.gen_prompt_tokens;
     return req;
 }
 
