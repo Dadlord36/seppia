@@ -53,6 +53,7 @@ class Session {
     std::vector<int32_t> tokens_in_state_;
     std::vector<int32_t> checkpoint_ids_;
     bool has_checkpoint_ = false;
+    bool checkpoint_parked_ = false;
     bool drafter_in_step_ = true;
 };
 
