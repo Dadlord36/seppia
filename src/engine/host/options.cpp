@@ -205,6 +205,9 @@ Options options_from_env(Options base) {
         base.drafter.max_tokens = parse::number<int>("SEPPIA_DRAFT_TOKENS", v, v);
         base.drafter.max_tokens_explicit = true;
     }
+    if (const std::string v = env::str("SEPPIA_DRAFT_RING"); !v.empty()) {
+        base.drafter.ring_tokens = parse::number<int>("SEPPIA_DRAFT_RING", v, v);
+    }
     if (const std::string v = env::str("SEPPIA_EMBED_HOST"); !v.empty()) {
         if (parse::ascii_lower(v) == "auto") {
             base.overrides.is_embed_host.reset();
@@ -308,6 +311,9 @@ void validate_options(const Options& options) {
     }
     if (options.drafter.max_tokens < 1 || options.drafter.max_tokens > k_max_draft_tokens) {
         throw std::invalid_argument("drafter.max_tokens must be in [1, 16]");
+    }
+    if (options.drafter.ring_tokens < 0) {
+        throw std::invalid_argument("drafter.ring_tokens must be >= 0 (0 = checkpoint default)");
     }
     if (options.tier.min_park_tokens < 0) {
         throw std::invalid_argument("tier.min_park_tokens must be non-negative");

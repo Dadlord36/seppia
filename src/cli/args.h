@@ -130,6 +130,7 @@ struct EngineFlags {
     bool adaptive_width = false;
     bool width_bandit = false;
     int draft_tokens = 7;
+    int draft_ring = 0;
     std::string embed_host;
     std::string kv_grow;
     std::string vision;

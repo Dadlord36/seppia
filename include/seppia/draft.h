@@ -55,6 +55,8 @@ struct Settings {
     std::optional<std::filesystem::path> suffix_corpus_path;
     int max_tokens = 7;
     bool max_tokens_explicit = false;
+    // DFlash2 token ring / sliding-window override; 0 = checkpoint default.
+    int ring_tokens = 0;
     weights::DenseFormat weight_format = weights::DenseFormat::bf16;
 };
 

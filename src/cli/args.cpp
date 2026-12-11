@@ -523,6 +523,10 @@ void add_engine_flags(ArgParser& ap, EngineFlags& f) {
                        "maximum speculative draft tokens per round [1, 16] "
                        "(clamped per drafter: <=7 for dspark/mtp/suffix, <=block_size-1 for dflash2)",
                        &f.draft_tokens);
+    ap.advanced_option("--draft-ring", "N",
+                       "DFlash2 token ring / sliding-window override in tokens "
+                       "(default: checkpoint value)",
+                       &f.draft_ring);
     ap.advanced_option("--draft-shortlist", "PATH", "custom uint32 draft shortlist binary for DSpark",
                        &f.draft_shortlist);
     ap.advanced_option("--ple-path", "PATH", "external PLE n-gram table checkpoint", &f.ple_path);
@@ -607,6 +611,9 @@ Options build_engine_options(const ArgParser& ap, const EngineFlags& f, bool def
     if (ap.given("--draft-tokens")) {
         opt.drafter.max_tokens = f.draft_tokens;
         opt.drafter.max_tokens_explicit = true;
+    }
+    if (ap.given("--draft-ring")) {
+        opt.drafter.ring_tokens = f.draft_ring;
     }
     if (ap.given("--embed-host")) {
         const std::string v = parse::ascii_lower(f.embed_host);

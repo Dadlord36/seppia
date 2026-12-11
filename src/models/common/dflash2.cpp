@@ -820,6 +820,12 @@ DFlash2::DFlash2(const draft::Settings& settings, const gpu::Facts& facts, bool 
       last_stream_(stream) {
     const std::filesystem::path dir = resolve_dflash2_path(settings, model_path);
     cfg_ = load_config(dir);
+    if (settings.ring_tokens > 0) {
+        SEPPIA_CHECK(settings.ring_tokens >= cfg_.block_size,
+                     "dflash2: ring_tokens must be >= block_size");
+        cfg_.sliding_window = settings.ring_tokens;
+        cfg_.use_sliding_window = true;
+    }
     ring_slots_ = cfg_.effective_ring_slots(max_ctx_tokens);
     max_tokens_ = (settings.max_tokens_explicit || settings.max_tokens != 7)
                       ? std::clamp(settings.max_tokens, 1, cfg_.num_draft_tokens())
