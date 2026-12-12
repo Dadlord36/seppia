@@ -150,7 +150,14 @@ SEPPIA_HD uint32_t load_u32_unaligned(const void* ptr) {
 template <class BlockT>
 SEPPIA_HD BlockT load_block_unaligned(const void* base, std::size_t block_idx) {
     BlockT blk{};
-    std::memcpy(&blk, static_cast<const uint8_t*>(base) + block_idx * sizeof(BlockT), sizeof(BlockT));
+    const uint8_t* src = static_cast<const uint8_t*>(base) + block_idx * sizeof(BlockT);
+    if constexpr (sizeof(BlockT) % 2 == 0) {
+        const uint16_t* s = reinterpret_cast<const uint16_t*>(src);
+        uint16_t* d = reinterpret_cast<uint16_t*>(&blk);
+        for (std::size_t k = 0; k < sizeof(BlockT) / 2; ++k) d[k] = s[k];
+    } else {
+        std::memcpy(&blk, src, sizeof(BlockT));
+    }
     return blk;
 }
 

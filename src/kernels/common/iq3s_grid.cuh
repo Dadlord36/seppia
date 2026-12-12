@@ -9,7 +9,7 @@ namespace seppia::kernels {
 #else
 #define SEPPIA_IQ_GRID_DEVICE
 #endif
-static SEPPIA_IQ_GRID_DEVICE const int8_t k_iq3s_grid[512][4] = {
+static SEPPIA_IQ_GRID_DEVICE alignas(16) const int8_t k_iq3s_grid[512][4] = {
     {1, 1, 1, 1},
     {3, 1, 1, 1},
     {5, 1, 1, 1},
