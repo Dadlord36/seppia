@@ -13,6 +13,7 @@ struct GlobalEntry {
     std::string_view canonical;
     std::string_view safetensors;
     std::string_view gguf;
+    std::string_view gguf_alt = {};
 };
 
 struct LayerEntry {
@@ -20,12 +21,13 @@ struct LayerEntry {
     std::string_view canonical_suffix;
     std::string_view safetensors_suffix;
     std::string_view gguf_suffix;
+    std::string_view gguf_alt_suffix = {};
 };
 
 inline constexpr auto k_global_entries = std::to_array<GlobalEntry>({
     {TensorRole::embed, "embed", "model.llm.embed.weight", "token_embd.weight"},
     {TensorRole::embed_norm, "embed_norm", "model.llm.embed_norm.weight", "token_embd_norm.weight"},
-    {TensorRole::final_query, "final_query", "model.llm.attn_res.output_query", "output_res_q.weight"},
+    {TensorRole::final_query, "final_query", "model.llm.attn_res.output_query", "output_res_q.weight", "output_res_query.weight"},
     {TensorRole::final_norm, "final_norm", "model.llm.norm.weight", "output_norm.weight"},
     {TensorRole::unembed, "unembed", "model.llm.unembed.weight", "output.weight"},
     {TensorRole::loop_cross_pass_queries, "loop.cross_pass_queries",
@@ -36,49 +38,51 @@ inline constexpr auto k_global_entries = std::to_array<GlobalEntry>({
 
 inline constexpr auto k_layer_entries = std::to_array<LayerEntry>({
     {TensorRole::attn_norm, "attn_norm", "attn_norm.weight", "attn_norm.weight"},
-    {TensorRole::q_input_norm, "q_input_norm", "q_input_norm.weight", "attn_q_norm.weight"},
-    {TensorRole::k_input_norm, "k_input_norm", "k_input_norm.weight", "attn_k_norm.weight"},
-    {TensorRole::v_input_norm, "v_input_norm", "v_input_norm.weight", "attn_v_norm.weight"},
+    {TensorRole::q_input_norm, "q_input_norm", "q_input_norm.weight", "attn_q_norm.weight", "attn_q_inp_norm.weight"},
+    {TensorRole::k_input_norm, "k_input_norm", "k_input_norm.weight", "attn_k_norm.weight", "attn_k_inp_norm.weight"},
+    {TensorRole::v_input_norm, "v_input_norm", "v_input_norm.weight", "attn_v_norm.weight", "attn_v_inp_norm.weight"},
     {TensorRole::mlp_norm, "mlp_norm", "mlp_norm.weight", "ffn_norm.weight"},
 
     {TensorRole::attn_wproj, "attn.wproj", {}, "attn_qkv.weight"},
     {TensorRole::attn_wq, "attn.wq", "attn.wq_du.weight", "attn_q.weight"},
     {TensorRole::attn_wgate, "attn.wgate", "attn.gate_attn.weight", "attn_gate.weight"},
     {TensorRole::attn_wr, "attn.wr", "attn.wr_du.weight", "attn_rel.weight"},
-    {TensorRole::attn_wsink, "attn.wsink", "attn.attn_sink_proj.weight", "attn_sink.weight"},
+    {TensorRole::attn_wsink, "attn.wsink", "attn.attn_sink_proj.weight", "attn_sink.weight",
+     "attn_sink_proj.weight"},
     {TensorRole::attn_wk, "attn.wk", "attn.wk_dv.weight", "attn_k.weight"},
     {TensorRole::attn_wv, "attn.wv", "attn.wv_dv.weight", "attn_v.weight"},
-    {TensorRole::attn_wk_dyn, "attn.wk_dyn", "attn.k_sconv.weight_proj", "attn_k_sconv_proj.weight"},
-    {TensorRole::attn_wv_dyn, "attn.wv_dyn", "attn.v_sconv.weight_proj", "attn_v_sconv_proj.weight"},
+    {TensorRole::attn_wk_dyn, "attn.wk_dyn", "attn.k_sconv.weight_proj", "attn_k_sconv_proj.weight", "attn_k_conv_proj.weight"},
+    {TensorRole::attn_wv_dyn, "attn.wv_dyn", "attn.v_sconv.weight_proj", "attn_v_sconv_proj.weight", "attn_v_conv_proj.weight"},
     {TensorRole::attn_wo, "attn.wo", "attn.wo_ud.weight", "attn_output.weight"},
 
-    {TensorRole::attn_q_scale, "attn.q_scale", "attn.q_l2_clip.scale", "attn_q_l2_clip.scale"},
-    {TensorRole::attn_r_scale, "attn.r_scale", "attn.rel_l2_clip.scale", "attn_rel_l2_clip.scale"},
-    {TensorRole::attn_rel_proj, "attn.rel_proj", "attn.rel_logits_proj.proj", "attn_rel_logits_proj.weight"},
-    {TensorRole::attn_k_sconv_static, "attn.k_sconv_static", "attn.k_sconv.static_w", "attn_k_sconv.static_w"},
-    {TensorRole::attn_v_sconv_static, "attn.v_sconv_static", "attn.v_sconv.static_w", "attn_v_sconv.static_w"},
-    {TensorRole::attn_k_sconv_weight, "attn.k_sconv_weight", "attn.k_sconv.weight", "attn_k_sconv.weight"},
-    {TensorRole::attn_v_sconv_weight, "attn.v_sconv_weight", "attn.v_sconv.weight", "attn_v_sconv.weight"},
-    {TensorRole::attn_sconv_weight, "attn_sconv", "attn_sconv.weight", "attn_sconv.weight"},
-    {TensorRole::mlp_sconv_weight, "mlp_sconv", "mlp_sconv.weight", "ffn_sconv.weight"},
+    {TensorRole::attn_q_scale, "attn.q_scale", "attn.q_l2_clip.scale", "attn_q_l2_clip.scale", "attn_q_clip.weight"},
+    {TensorRole::attn_r_scale, "attn.r_scale", "attn.rel_l2_clip.scale", "attn_rel_l2_clip.scale", "attn_rel_clip.weight"},
+    {TensorRole::attn_rel_proj, "attn.rel_proj", "attn.rel_logits_proj.proj", "attn_rel_logits_proj.weight",
+     "attn_rel_bias.weight"},
+    {TensorRole::attn_k_sconv_static, "attn.k_sconv_static", "attn.k_sconv.static_w", "attn_k_sconv.static_w", "attn_k_conv.weight"},
+    {TensorRole::attn_v_sconv_static, "attn.v_sconv_static", "attn.v_sconv.static_w", "attn_v_sconv.static_w", "attn_v_conv.weight"},
+    {TensorRole::attn_k_sconv_weight, "attn.k_sconv_weight", "attn.k_sconv.weight", "attn_k_sconv.weight", "attn_k_conv.weight"},
+    {TensorRole::attn_v_sconv_weight, "attn.v_sconv_weight", "attn.v_sconv.weight", "attn_v_sconv.weight", "attn_v_conv.weight"},
+    {TensorRole::attn_sconv_weight, "attn_sconv", "attn_sconv.weight", "attn_sconv.weight", "attn_post_conv.weight"},
+    {TensorRole::mlp_sconv_weight, "mlp_sconv", "mlp_sconv.weight", "ffn_sconv.weight", "ffn_post_conv.weight"},
 
     {TensorRole::router_weight, "mlp.router.weight", "mlp.gate.weight", "ffn_gate_inp.weight"},
-    {TensorRole::router_bias, "mlp.router.bias", "mlp.gate.bias", "ffn_gate_inp.bias"},
-    {TensorRole::attn_res_query, "attn_res_query", {}, "attn_res_attn_q.weight"},
-    {TensorRole::mlp_res_query, "mlp_res_query", {}, "attn_res_ffn_q.weight"},
+    {TensorRole::router_bias, "mlp.router.bias", "mlp.gate.bias", "ffn_gate_inp.bias", "exp_probs_b.bias"},
+    {TensorRole::attn_res_query, "attn_res_query", {}, "attn_res_attn_q.weight", "attn_res_query.weight"},
+    {TensorRole::mlp_res_query, "mlp_res_query", {}, "attn_res_ffn_q.weight", "ffn_res_query.weight"},
 
-    {TensorRole::loop_attn_down, "loop.attn.down", "controllers.attn.down_weight", "loop_attn_down.weight"},
-    {TensorRole::loop_attn_forget, "loop.attn.forget", "controllers.attn.forget_weight", "loop_attn_forget.weight"},
-    {TensorRole::loop_attn_gain, "loop.attn.gain", "controllers.attn.gain_weight", "loop_attn_gain.weight"},
-    {TensorRole::loop_k_down, "loop.k.down", "controllers.k.down_weight", "loop_k_down.weight"},
-    {TensorRole::loop_k_forget, "loop.k.forget", "controllers.k.forget_weight", "loop_k_forget.weight"},
-    {TensorRole::loop_k_gain, "loop.k.gain", "controllers.k.gain_weight", "loop_k_gain.weight"},
-    {TensorRole::loop_v_down, "loop.v.down", "controllers.v.down_weight", "loop_v_down.weight"},
-    {TensorRole::loop_v_forget, "loop.v.forget", "controllers.v.forget_weight", "loop_v_forget.weight"},
-    {TensorRole::loop_v_gain, "loop.v.gain", "controllers.v.gain_weight", "loop_v_gain.weight"},
-    {TensorRole::loop_mlp_down, "loop.mlp.down", "controllers.mlp.down_weight", "loop_ffn_down.weight"},
-    {TensorRole::loop_mlp_forget, "loop.mlp.forget", "controllers.mlp.forget_weight", "loop_ffn_forget.weight"},
-    {TensorRole::loop_mlp_gain, "loop.mlp.gain", "controllers.mlp.gain_weight", "loop_ffn_gain.weight"},
+    {TensorRole::loop_attn_down, "loop.attn.down", "controllers.attn.down_weight", "loop_attn_down.weight", "loop_q_ctrl_down.weight"},
+    {TensorRole::loop_attn_forget, "loop.attn.forget", "controllers.attn.forget_weight", "loop_attn_forget.weight", "loop_q_ctrl_forget.weight"},
+    {TensorRole::loop_attn_gain, "loop.attn.gain", "controllers.attn.gain_weight", "loop_attn_gain.weight", "loop_q_ctrl_gain.weight"},
+    {TensorRole::loop_k_down, "loop.k.down", "controllers.k.down_weight", "loop_k_down.weight", "loop_k_ctrl_down.weight"},
+    {TensorRole::loop_k_forget, "loop.k.forget", "controllers.k.forget_weight", "loop_k_forget.weight", "loop_k_ctrl_forget.weight"},
+    {TensorRole::loop_k_gain, "loop.k.gain", "controllers.k.gain_weight", "loop_k_gain.weight", "loop_k_ctrl_gain.weight"},
+    {TensorRole::loop_v_down, "loop.v.down", "controllers.v.down_weight", "loop_v_down.weight", "loop_v_ctrl_down.weight"},
+    {TensorRole::loop_v_forget, "loop.v.forget", "controllers.v.forget_weight", "loop_v_forget.weight", "loop_v_ctrl_forget.weight"},
+    {TensorRole::loop_v_gain, "loop.v.gain", "controllers.v.gain_weight", "loop_v_gain.weight", "loop_v_ctrl_gain.weight"},
+    {TensorRole::loop_mlp_down, "loop.mlp.down", "controllers.mlp.down_weight", "loop_ffn_down.weight", "loop_ffn_ctrl_down.weight"},
+    {TensorRole::loop_mlp_forget, "loop.mlp.forget", "controllers.mlp.forget_weight", "loop_ffn_forget.weight", "loop_ffn_ctrl_forget.weight"},
+    {TensorRole::loop_mlp_gain, "loop.mlp.gain", "controllers.mlp.gain_weight", "loop_ffn_gain.weight", "loop_ffn_ctrl_gain.weight"},
 
     {TensorRole::experts_w13, "mlp.experts.w13", "mlp.experts.w13_weight", "ffn_gate_up_exps.weight"},
     {TensorRole::experts_w13_scale, "mlp.experts.w13_scale", "mlp.experts.w13_weight_scale", {}},
@@ -242,6 +246,18 @@ std::string gguf_name(TensorRole role, int layer) {
     return "blk." + std::to_string(layer) + "." + std::string(suffix);
 }
 
+std::optional<std::string> gguf_alt_name(TensorRole role, int layer) {
+    require_valid_key(role, layer);
+    if (!is_layer_role(role)) {
+        const std::string_view alt = find_global(role).gguf_alt;
+        if (alt.empty()) return std::nullopt;
+        return std::string(alt);
+    }
+    const std::string_view alt = find_layer(role).gguf_alt_suffix;
+    if (alt.empty()) return std::nullopt;
+    return "blk." + std::to_string(layer) + "." + std::string(alt);
+}
+
 std::string gguf_scale_name(std::string_view tensor_name) {
     if (tensor_name.empty()) {
         throw std::invalid_argument("name_map: empty GGUF tensor name for scale");
@@ -316,9 +332,11 @@ std::optional<TensorKey> parse_gguf(std::string_view name) {
     const auto split = split_layer_prefix(name, "blk.");
     if (!split) return std::nullopt;
     for (const auto& entry : k_layer_entries) {
-        if (!entry.gguf_suffix.empty() && entry.gguf_suffix == split->second &&
-            is_valid_key(entry.role, split->first)) {
-            return TensorKey{entry.role, split->first};
+        if ((!entry.gguf_suffix.empty() && entry.gguf_suffix == split->second) ||
+            (!entry.gguf_alt_suffix.empty() && entry.gguf_alt_suffix == split->second)) {
+            if (is_valid_key(entry.role, split->first)) {
+                return TensorKey{entry.role, split->first};
+            }
         }
     }
     return std::nullopt;

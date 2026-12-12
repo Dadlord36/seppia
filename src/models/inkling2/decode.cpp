@@ -503,6 +503,12 @@ void Inkling2Runtime::decode_visit_moe(nn::Ctx& c, int v, int m, int r_rows, con
         }
     }
 
+    const bool use_cache = layer.expert_cache.active();
+    auto slot_idx = use_cache ? c.alloc<int32_t>(m, k_top_k) : idx;
+    if (use_cache && !c.is_measuring()) {
+        moe::cache::remap(layer.expert_cache, idx.data, m * k_top_k, slot_idx.data, c.stream);
+        moe::cache::fill(layer.expert_cache, cfg_.facts.sms, c.stream);
+    }
     nn::MoE moe_mod{};
     moe_mod.experts = layer.experts;
     moe_mod.facts = &cfg_.facts;
@@ -510,7 +516,7 @@ void Inkling2Runtime::decode_visit_moe(nn::Ctx& c, int v, int m, int r_rows, con
     moe::Workspace mws{};
     mws.counters = c.is_measuring() ? measure_counter_sentinel() : scratch_->moe_counters;
     mws.counter_bytes = c.is_measuring() ? 256 : scratch_->moe_counter_bytes;
-    moe_mod.decode(c, xm, idx.data, wts.data, layer.mlp_conv, state_->conv_mlp_at(v), y2,
+    moe_mod.decode(c, xm, slot_idx.data, wts.data, layer.mlp_conv, state_->conv_mlp_at(v), y2,
                    (!c.is_measuring() && history) ? (out->hist_mlp + vu * m * k_hidden) : nullptr,
                    tree_mask_dev, mws);
 }

@@ -128,6 +128,7 @@ constexpr bool is_layer_role(TensorRole role) noexcept {
 std::string canonical_name(TensorRole role, int layer = -1);
 std::string safetensors_name(TensorRole role, int layer = -1);
 std::string gguf_name(TensorRole role, int layer = -1);
+std::optional<std::string> gguf_alt_name(TensorRole role, int layer = -1);
 std::string gguf_scale_name(std::string_view tensor_name);
 GptqNames gptq_names(TensorRole role, int layer = -1);
 
