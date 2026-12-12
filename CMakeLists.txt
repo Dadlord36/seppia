@@ -370,6 +370,13 @@ if(SEPPIA_ENABLE_CUDA)
     src/kernels/attn/decode_seal_m7.cu
     src/kernels/attn/decode_seal_m8.cu
     src/kernels/attn/decode_tc.cu
+    src/kernels/attn/decode_tc_m2.cu
+    src/kernels/attn/decode_tc_m3.cu
+    src/kernels/attn/decode_tc_m4.cu
+    src/kernels/attn/decode_tc_m5.cu
+    src/kernels/attn/decode_tc_m6.cu
+    src/kernels/attn/decode_tc_m7.cu
+    src/kernels/attn/decode_tc_m8.cu
     src/kernels/attn/dispatch.cpp
     src/kernels/attn/gqa_decode.cu
     src/kernels/attn/gqa_prefill.cu
