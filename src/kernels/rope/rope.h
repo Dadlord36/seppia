@@ -1,7 +1,8 @@
 #pragma once
 
+#include "seppia/types.h"
+
 #include <cuda_bf16.h>
-#include <cuda_runtime_api.h>
 
 #include <cstdint>
 #include <type_traits>
@@ -38,6 +39,6 @@ static_assert(!std::is_polymorphic_v<Params>);
 static_assert(std::is_trivially_copyable_v<Args>);
 static_assert(!std::is_polymorphic_v<Args>);
 
-void apply_neox(const Args& args, cudaStream_t stream);
+void apply_neox(const Args& args, Stream stream);
 
 }
