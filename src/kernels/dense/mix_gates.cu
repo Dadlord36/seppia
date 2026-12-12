@@ -136,4 +136,33 @@ void mix_gate_router(const Mix& mix_args, const Gates& gate_args, const Router& 
 }
 
 
+namespace detail {
+
+void launch_router_fast_l2(const Router& args, int sms, bool use_pdl, bool use_l2, Stream stream) {
+    const RouterL2Args rt = make_router_l2_args(args);
+    uint32_t* counters = args.workspace.counters;
+    dispatch_m(args.m, "dense::router: m must be in 1..8", [&](auto mc) {
+        l2::dispatch_evict(use_l2, [&](auto ev_c) {
+            launch_router_fast_l2_impl<decltype(mc)::value, decltype(ev_c)::value>(
+                rt, counters, sms, use_pdl, stream);
+        });
+    });
+}
+
+void launch_gates_l2_fused(const Gates& args, int l2_b, bool use_pdl, bool use_l2, Stream stream) {
+    const gate::Args a = gate::make_args(args);
+    uint32_t* counters = args.workspace.counters;
+    dispatch_m(args.m, "dense::gates: m must be in 1..8", [&](auto mc) {
+        l2::dispatch_evict(use_l2, [&](auto ev_c) {
+            gate::dispatch_fmt(args.weight_format, [&](auto fmt_c) {
+                launch_gates_l2_fused_impl<decltype(mc)::value, decltype(ev_c)::value,
+                                           decltype(fmt_c)::value>(a, args.num_gates, l2_b,
+                                                                   counters, use_pdl, stream);
+            });
+        });
+    });
+}
+
+}  // namespace detail
+
 }  // namespace seppia::kernels::dense
