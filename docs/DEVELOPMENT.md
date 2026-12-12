@@ -66,20 +66,32 @@ run_block(ctx, live_blk, h);
 
 ## Build and Verification Commands
 
+Presets live in [CMakePresets.json](../CMakePresets.json). Single-arch presets
+(`sm86`/`sm89`/`sm120`) build into `build/sm<arch>`; the `sm89-seppia` build
+preset builds only the `seppia` binary (the full `sm89` preset also builds all
+test executables). Iteration builds are ccache-backed when `ccache`/`sccache`
+is on PATH (`SEPPIA_USE_CCACHE=ON` in the dev/sm89 presets).
+
 ```bash
-# Configure and build Release
-cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_CUDA_ARCHITECTURES="86;89" -DSEPPIA_WARNINGS_AS_ERRORS=ON
-cmake --build build -j
+# One-command build (locates VS via vswhere on Windows, caps jobs at 16)
+scripts/build.ps1                      # Windows: sm89 configure + seppia
+scripts/build.sh                       # Linux twin
+scripts/build.ps1 -Targets seppia_serve
+
+# Or manually (Windows needs a VS developer environment for MSVC first)
+cmake --preset sm89
+cmake --build --preset sm89-seppia     # seppia binary only, -j16 via preset
+cmake --build --preset sm89-ptx-seppia # PTX-only compile check (skips ptxas)
 
 # Static performance lint (must exit 0 with 0 violations)
-python3 scripts/perf_lint.py --strict
+python3 scripts/perf_lint.py --strict   # python on Windows
 
 # Test tiers: CPU-only, L0 GPU kernels/primitives, L1 full-model checks
-CUDA_VISIBLE_DEVICES="" ctest --test-dir build --output-on-failure -L cpu
-ctest --test-dir build --output-on-failure -L l0
-ctest --test-dir build --output-on-failure -L l1
+ctest --preset cpu-tests               # CPU-only build+tests (no CUDA)
+cmake --build --preset sm89 --target test_kernels_moe_experts
+ctest --preset sm89-l0 -R kernels_moe_experts
+ctest --preset sm89-l1                 # needs SEPPIA_MODEL_PATH fixtures
 
 # Verify 0 register spills on a CUDA static library or binary
-cuobjdump --dump-resource-usage build/libseppia_kernels_norm.a
-cuobjdump --dump-sass build/libseppia_kernels_norm.a | grep -E "STL|LDL" || true
+python3 scripts/check_spills.py build/sm89 --strict-hot
 ```
