@@ -663,6 +663,54 @@ bool test_hc_post_combine(const GpuContext& ctx, Rng& rng, int tokens, bool has_
     return ok;
 }
 
+void run_misc_bench(const GpuContext& ctx) {
+    const Stream s = ctx.stream.get();
+    DeviceArray<__nv_bfloat16> hc(static_cast<std::size_t>(8) * 8192),
+        gate(static_cast<std::size_t>(8) * 8192), nout(static_cast<std::size_t>(8) * 8192),
+        hout(static_cast<std::size_t>(8) * 8192), mixed(static_cast<std::size_t>(8) * 2048),
+        dsrc(static_cast<std::size_t>(8) * 256), draw(static_cast<std::size_t>(8) * 16),
+        lout(static_cast<std::size_t>(8) * 256), shout(static_cast<std::size_t>(8) * 2048);
+    DeviceArray<float> nw(2048), injw(static_cast<std::size_t>(8) * 8192),
+        injf(static_cast<std::size_t>(8) * 8192), macc(static_cast<std::size_t>(8) * 2048);
+    DeviceArray<__nv_bfloat16> shgate(8);
+    DeviceArray<int32_t> qs(16384);
+    DeviceArray<float> ds(4096);
+    const std::pair<void*, std::size_t> bufs[] = {
+        {hc.get(), hc.bytes()},     {gate.get(), gate.bytes()},   {nw.get(), nw.bytes()},
+        {injw.get(), injw.bytes()}, {nout.get(), nout.bytes()},   {hout.get(), hout.bytes()},
+        {mixed.get(), mixed.bytes()}, {dsrc.get(), dsrc.bytes()}, {draw.get(), draw.bytes()},
+        {lout.get(), lout.bytes()}, {shout.get(), shout.bytes()}, {injf.get(), injf.bytes()},
+        {macc.get(), macc.bytes()}, {shgate.get(), shgate.bytes()}};
+    for (const auto& b : bufs) CUDA_CHECK(cudaMemsetAsync(b.first, 0x3c, b.second, s));
+
+    auto misc_report = [&](const char* tag, int m, double us) {
+        std::printf("%-28s M=%d | %8.2f us\n", tag, m, us);
+    };
+    for (int m : {1, 8}) {
+        misc_report("hc norm+q8", m,
+                    graph_avg_us(s, 40, [&](int) {
+                        q4k::grouped_rms_norm_bf16(hc.get(), nw.get(), nout.get(), m, 4, 2048, 1e-6f,
+                                                   s, qs.get(), ds.get());
+                    }));
+        misc_report("hc silu+inject(+q8)", m,
+                    graph_avg_us(s, 40, [&](int) {
+                        q4k::hc_silu_div_and_inject(dsrc.get(), draw.get(), lout.get(), injf.get(), m,
+                                                    256, 4, false, s, qs.get(), ds.get());
+                    }));
+        misc_report("hc pre_mix(+q8)", m,
+                    graph_avg_us(s, 40, [&](int) {
+                        q4k::hc_pre_mix(nout.get(), gate.get(), mixed.get(), m, 2048, 4, s, nullptr, 0,
+                                        -1, qs.get(), ds.get());
+                    }));
+        misc_report("hc post_combine", m,
+                    graph_avg_us(s, 40, [&](int) {
+                        q4k::hc_post_combine(hc.get(), macc.get(), nullptr, shout.get(), shgate.get(),
+                                             injw.get(), nw.get(), hout.get(), m, 2048, 4, 1e-6f, s,
+                                             nullptr, nullptr);
+                    }));
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -680,6 +728,9 @@ int main() {
         ok &= test_qkv_and_attention(ctx, rng, 3, 7);
         ok &= test_w4a8_mlp_parity(ctx, rng);
         ok &= test_imrope(ctx, rng);
+        if (const char* env = std::getenv("SEPPIA_MISC_BENCH"); env && *env && *env != '0') {
+            run_misc_bench(ctx);
+        }
         if (const char* mmproj = std::getenv("SEPPIA_QWEN4_MMPROJ"); mmproj && *mmproj) {
             using seppia::models::qwen4::VisionEncoder;
             const int h = 768;
