@@ -29,10 +29,21 @@ void mix_router(const Mix& mix_args, const Router& router_args, const gpu::Facts
     const int ns = mix_args.nblocks + 1;
     uint32_t* counters = router_args.workspace.counters;
     dispatch_fast_m(mix_args.m, [&](auto mc) {
-        l2::dispatch_evict(use_l2, [&](auto ev_c) {
-            launch_mix_router_m<decltype(mc)::value, decltype(ev_c)::value>(
-                ns, facts.sms, ma, rt, counters, use_pdl, stream);
-        });
+        if constexpr (decltype(mc)::value == 1) {
+            launch_mix_router_m1(ns, facts.sms, ma, rt, counters, use_pdl, use_l2, stream);
+        }
+        else if constexpr (decltype(mc)::value == 2) {
+            launch_mix_router_m2(ns, facts.sms, ma, rt, counters, use_pdl, use_l2, stream);
+        }
+        else if constexpr (decltype(mc)::value == 4) {
+            launch_mix_router_m4(ns, facts.sms, ma, rt, counters, use_pdl, use_l2, stream);
+        }
+        else if constexpr (decltype(mc)::value == 6) {
+            launch_mix_router_m6(ns, facts.sms, ma, rt, counters, use_pdl, use_l2, stream);
+        }
+        else if constexpr (decltype(mc)::value == 8) {
+            launch_mix_router_m8(ns, facts.sms, ma, rt, counters, use_pdl, use_l2, stream);
+        }
     });
 }
 
@@ -75,14 +86,31 @@ void mix_pair_gates(const Mix& primary, const Mix& msg, const Gates& gate_args,
     const int ns = primary.nblocks + 1;
     uint32_t* counters = gate_args.workspace.counters;
     dispatch_fast_m(m, [&](auto mc) {
-        l2::dispatch_evict(use_l2, [&](auto ev_c) {
-            gate::dispatch_fmt(gate_args.weight_format, [&](auto fmt_c) {
-                launch_mix_pair_gates_m<decltype(mc)::value, decltype(ev_c)::value,
-                                        decltype(fmt_c)::value>(
-                    ns, primary.queries_count, facts.sms, ma, mb, ga, ws_norm, counters, use_pdl,
-                    stream);
-            });
-        });
+        if constexpr (decltype(mc)::value == 1) {
+            launch_mix_pair_gates_m1(ns, primary.queries_count, facts.sms, ma, mb, ga,
+                                          ws_norm, counters, use_pdl, use_l2,
+                                          gate_args.weight_format, stream);
+        }
+        else if constexpr (decltype(mc)::value == 2) {
+            launch_mix_pair_gates_m2(ns, primary.queries_count, facts.sms, ma, mb, ga,
+                                          ws_norm, counters, use_pdl, use_l2,
+                                          gate_args.weight_format, stream);
+        }
+        else if constexpr (decltype(mc)::value == 4) {
+            launch_mix_pair_gates_m4(ns, primary.queries_count, facts.sms, ma, mb, ga,
+                                          ws_norm, counters, use_pdl, use_l2,
+                                          gate_args.weight_format, stream);
+        }
+        else if constexpr (decltype(mc)::value == 6) {
+            launch_mix_pair_gates_m6(ns, primary.queries_count, facts.sms, ma, mb, ga,
+                                          ws_norm, counters, use_pdl, use_l2,
+                                          gate_args.weight_format, stream);
+        }
+        else if constexpr (decltype(mc)::value == 8) {
+            launch_mix_pair_gates_m8(ns, primary.queries_count, facts.sms, ma, mb, ga,
+                                          ws_norm, counters, use_pdl, use_l2,
+                                          gate_args.weight_format, stream);
+        }
     });
 }
 
@@ -125,13 +153,31 @@ void mix_gate_router(const Mix& mix_args, const Gates& gate_args, const Router& 
     const int ns = mix_args.nblocks + 1;
     uint32_t* counters = gate_args.workspace.counters;
     dispatch_fast_m(m, [&](auto mc) {
-        l2::dispatch_evict(use_l2, [&](auto ev_c) {
-            gate::dispatch_fmt(gate_args.weight_format, [&](auto fmt_c) {
-                launch_mix_gate_router_m<decltype(mc)::value, decltype(ev_c)::value,
-                                         decltype(fmt_c)::value>(ns, ma, ga, rt, ws_norm, counters,
-                                                                 use_pdl, stream);
-            });
-        });
+        if constexpr (decltype(mc)::value == 1) {
+            launch_mix_gate_router_m1(ns, ma, ga, rt, ws_norm, counters, use_pdl,
+                                              use_l2, gate_args.weight_format,
+                                              stream);
+        }
+        else if constexpr (decltype(mc)::value == 2) {
+            launch_mix_gate_router_m2(ns, ma, ga, rt, ws_norm, counters, use_pdl,
+                                              use_l2, gate_args.weight_format,
+                                              stream);
+        }
+        else if constexpr (decltype(mc)::value == 4) {
+            launch_mix_gate_router_m4(ns, ma, ga, rt, ws_norm, counters, use_pdl,
+                                              use_l2, gate_args.weight_format,
+                                              stream);
+        }
+        else if constexpr (decltype(mc)::value == 6) {
+            launch_mix_gate_router_m6(ns, ma, ga, rt, ws_norm, counters, use_pdl,
+                                              use_l2, gate_args.weight_format,
+                                              stream);
+        }
+        else if constexpr (decltype(mc)::value == 8) {
+            launch_mix_gate_router_m8(ns, ma, ga, rt, ws_norm, counters, use_pdl,
+                                              use_l2, gate_args.weight_format,
+                                              stream);
+        }
     });
 }
 
@@ -139,27 +185,60 @@ void mix_gate_router(const Mix& mix_args, const Gates& gate_args, const Router& 
 namespace detail {
 
 void launch_router_fast_l2(const Router& args, int sms, bool use_pdl, bool use_l2, Stream stream) {
-    const RouterL2Args rt = make_router_l2_args(args);
-    uint32_t* counters = args.workspace.counters;
     dispatch_m(args.m, "dense::router: m must be in 1..8", [&](auto mc) {
-        l2::dispatch_evict(use_l2, [&](auto ev_c) {
-            launch_router_fast_l2_impl<decltype(mc)::value, decltype(ev_c)::value>(
-                rt, counters, sms, use_pdl, stream);
-        });
+        if constexpr (decltype(mc)::value == 1) {
+            launch_router_fast_l2_m1(args, sms, use_pdl, use_l2, stream);
+        }
+        else if constexpr (decltype(mc)::value == 2) {
+            launch_router_fast_l2_m2(args, sms, use_pdl, use_l2, stream);
+        }
+        else if constexpr (decltype(mc)::value == 3) {
+            launch_router_fast_l2_m3(args, sms, use_pdl, use_l2, stream);
+        }
+        else if constexpr (decltype(mc)::value == 4) {
+            launch_router_fast_l2_m4(args, sms, use_pdl, use_l2, stream);
+        }
+        else if constexpr (decltype(mc)::value == 5) {
+            launch_router_fast_l2_m5(args, sms, use_pdl, use_l2, stream);
+        }
+        else if constexpr (decltype(mc)::value == 6) {
+            launch_router_fast_l2_m6(args, sms, use_pdl, use_l2, stream);
+        }
+        else if constexpr (decltype(mc)::value == 7) {
+            launch_router_fast_l2_m7(args, sms, use_pdl, use_l2, stream);
+        }
+        else if constexpr (decltype(mc)::value == 8) {
+            launch_router_fast_l2_m8(args, sms, use_pdl, use_l2, stream);
+        }
     });
 }
 
 void launch_gates_l2_fused(const Gates& args, int l2_b, bool use_pdl, bool use_l2, Stream stream) {
-    const gate::Args a = gate::make_args(args);
-    uint32_t* counters = args.workspace.counters;
     dispatch_m(args.m, "dense::gates: m must be in 1..8", [&](auto mc) {
-        l2::dispatch_evict(use_l2, [&](auto ev_c) {
-            gate::dispatch_fmt(args.weight_format, [&](auto fmt_c) {
-                launch_gates_l2_fused_impl<decltype(mc)::value, decltype(ev_c)::value,
-                                           decltype(fmt_c)::value>(a, args.num_gates, l2_b,
-                                                                   counters, use_pdl, stream);
-            });
-        });
+        if constexpr (decltype(mc)::value == 1) {
+            launch_gates_l2_fused_m1(args, l2_b, use_pdl, use_l2, stream);
+        }
+        else if constexpr (decltype(mc)::value == 2) {
+            launch_gates_l2_fused_m2(args, l2_b, use_pdl, use_l2, stream);
+        }
+        else if constexpr (decltype(mc)::value == 3) {
+            launch_gates_l2_fused_m3(args, l2_b, use_pdl, use_l2, stream);
+        }
+        else if constexpr (decltype(mc)::value == 4) {
+            launch_gates_l2_fused_m4(args, l2_b, use_pdl, use_l2, stream);
+        }
+        else if constexpr (decltype(mc)::value == 5) {
+            launch_gates_l2_fused_m5(args, l2_b, use_pdl, use_l2, stream);
+        }
+        else if constexpr (decltype(mc)::value == 6) {
+            launch_gates_l2_fused_m6(args, l2_b, use_pdl, use_l2, stream);
+        }
+        else if constexpr (decltype(mc)::value == 7) {
+            launch_gates_l2_fused_m7(args, l2_b, use_pdl, use_l2, stream);
+        }
+        else if constexpr (decltype(mc)::value == 8) {
+            launch_gates_l2_fused_m8(args, l2_b, use_pdl, use_l2, stream);
+        }
     });
 }
 

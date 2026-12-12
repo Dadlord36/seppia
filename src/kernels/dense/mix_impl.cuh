@@ -12,19 +12,7 @@
 
 
 namespace seppia::kernels::dense {
-namespace {
-
-using namespace detail;
-
-constexpr int k_ref_w = k_h / 4 / 32;
-constexpr int k_mix_t_pf = k_ref_w * 32;
-constexpr int k_mix_t_dec = 192;
-constexpr int k_experts = 128;
-constexpr int k_l2_nw = 9;
-constexpr int k_l2_nt = 32 * k_l2_nw;
-constexpr int k_l2_grps = k_l2_nt / 8;
-static_assert(k_h % k_l2_nt == 0 && k_h / k_l2_nt == 8);
-static_assert(k_ref_w % k_l2_nw == 0 && k_mix_t_pf == 576);
+namespace detail {
 
 struct MixKernelArgs {
     const float* const* blocks;
@@ -54,6 +42,22 @@ struct RouterL2Args {
     float* ws_logits;
     uint32_t zero_opaque;
 };
+
+}  // namespace detail
+
+namespace {
+
+using namespace detail;
+
+constexpr int k_ref_w = k_h / 4 / 32;
+constexpr int k_mix_t_pf = k_ref_w * 32;
+constexpr int k_mix_t_dec = 192;
+constexpr int k_experts = 128;
+constexpr int k_l2_nw = 9;
+constexpr int k_l2_nt = 32 * k_l2_nw;
+constexpr int k_l2_grps = k_l2_nt / 8;
+static_assert(k_h % k_l2_nt == 0 && k_h / k_l2_nt == 8);
+static_assert(k_ref_w % k_l2_nw == 0 && k_mix_t_pf == 576);
 
 __device__ __forceinline__ float4 u4_to_f4(uint4 u) {
     return make_float4(__uint_as_float(u.x), __uint_as_float(u.y),
@@ -1828,6 +1832,94 @@ void launch_gates_l2_fused_impl(const gate::Args& a, int num_gates, int l2_b,
 }
 
 void launch_gates_l2_fused(const Gates& args, int l2_b, bool use_pdl, bool use_l2, Stream stream);
+
+void launch_mix_router_m1(int ns, int sms, const MixKernelArgs& ma,
+                            const RouterL2Args& rt, uint32_t* counters, bool use_pdl,
+                            bool use_l2, Stream stream);
+void launch_mix_pair_gates_m1(int ns, int q, int sms, const MixKernelArgs& ma,
+                                  const MixKernelArgs& mb, const gate::Args& ga,
+                                  __nv_bfloat16* ws_norm, uint32_t* counters, bool use_pdl,
+                                  bool use_l2, weights::DenseFormat fmt, Stream stream);
+void launch_mix_gate_router_m1(int ns, const MixKernelArgs& ma, const gate::Args& ga,
+                                  const RouterL2Args& rt, __nv_bfloat16* ws_norm,
+                                  uint32_t* counters, bool use_pdl, bool use_l2,
+                                  weights::DenseFormat fmt, Stream stream);
+void launch_mix_router_m2(int ns, int sms, const MixKernelArgs& ma,
+                            const RouterL2Args& rt, uint32_t* counters, bool use_pdl,
+                            bool use_l2, Stream stream);
+void launch_mix_pair_gates_m2(int ns, int q, int sms, const MixKernelArgs& ma,
+                                  const MixKernelArgs& mb, const gate::Args& ga,
+                                  __nv_bfloat16* ws_norm, uint32_t* counters, bool use_pdl,
+                                  bool use_l2, weights::DenseFormat fmt, Stream stream);
+void launch_mix_gate_router_m2(int ns, const MixKernelArgs& ma, const gate::Args& ga,
+                                  const RouterL2Args& rt, __nv_bfloat16* ws_norm,
+                                  uint32_t* counters, bool use_pdl, bool use_l2,
+                                  weights::DenseFormat fmt, Stream stream);
+void launch_mix_router_m4(int ns, int sms, const MixKernelArgs& ma,
+                            const RouterL2Args& rt, uint32_t* counters, bool use_pdl,
+                            bool use_l2, Stream stream);
+void launch_mix_pair_gates_m4(int ns, int q, int sms, const MixKernelArgs& ma,
+                                  const MixKernelArgs& mb, const gate::Args& ga,
+                                  __nv_bfloat16* ws_norm, uint32_t* counters, bool use_pdl,
+                                  bool use_l2, weights::DenseFormat fmt, Stream stream);
+void launch_mix_gate_router_m4(int ns, const MixKernelArgs& ma, const gate::Args& ga,
+                                  const RouterL2Args& rt, __nv_bfloat16* ws_norm,
+                                  uint32_t* counters, bool use_pdl, bool use_l2,
+                                  weights::DenseFormat fmt, Stream stream);
+void launch_mix_router_m6(int ns, int sms, const MixKernelArgs& ma,
+                            const RouterL2Args& rt, uint32_t* counters, bool use_pdl,
+                            bool use_l2, Stream stream);
+void launch_mix_pair_gates_m6(int ns, int q, int sms, const MixKernelArgs& ma,
+                                  const MixKernelArgs& mb, const gate::Args& ga,
+                                  __nv_bfloat16* ws_norm, uint32_t* counters, bool use_pdl,
+                                  bool use_l2, weights::DenseFormat fmt, Stream stream);
+void launch_mix_gate_router_m6(int ns, const MixKernelArgs& ma, const gate::Args& ga,
+                                  const RouterL2Args& rt, __nv_bfloat16* ws_norm,
+                                  uint32_t* counters, bool use_pdl, bool use_l2,
+                                  weights::DenseFormat fmt, Stream stream);
+void launch_mix_router_m8(int ns, int sms, const MixKernelArgs& ma,
+                            const RouterL2Args& rt, uint32_t* counters, bool use_pdl,
+                            bool use_l2, Stream stream);
+void launch_mix_pair_gates_m8(int ns, int q, int sms, const MixKernelArgs& ma,
+                                  const MixKernelArgs& mb, const gate::Args& ga,
+                                  __nv_bfloat16* ws_norm, uint32_t* counters, bool use_pdl,
+                                  bool use_l2, weights::DenseFormat fmt, Stream stream);
+void launch_mix_gate_router_m8(int ns, const MixKernelArgs& ma, const gate::Args& ga,
+                                  const RouterL2Args& rt, __nv_bfloat16* ws_norm,
+                                  uint32_t* counters, bool use_pdl, bool use_l2,
+                                  weights::DenseFormat fmt, Stream stream);
+void launch_router_fast_l2_m1(const Router& args, int sms, bool use_pdl, bool use_l2,
+                                  Stream stream);
+void launch_gates_l2_fused_m1(const Gates& args, int l2_b, bool use_pdl, bool use_l2,
+                                  Stream stream);
+void launch_router_fast_l2_m2(const Router& args, int sms, bool use_pdl, bool use_l2,
+                                  Stream stream);
+void launch_gates_l2_fused_m2(const Gates& args, int l2_b, bool use_pdl, bool use_l2,
+                                  Stream stream);
+void launch_router_fast_l2_m3(const Router& args, int sms, bool use_pdl, bool use_l2,
+                                  Stream stream);
+void launch_gates_l2_fused_m3(const Gates& args, int l2_b, bool use_pdl, bool use_l2,
+                                  Stream stream);
+void launch_router_fast_l2_m4(const Router& args, int sms, bool use_pdl, bool use_l2,
+                                  Stream stream);
+void launch_gates_l2_fused_m4(const Gates& args, int l2_b, bool use_pdl, bool use_l2,
+                                  Stream stream);
+void launch_router_fast_l2_m5(const Router& args, int sms, bool use_pdl, bool use_l2,
+                                  Stream stream);
+void launch_gates_l2_fused_m5(const Gates& args, int l2_b, bool use_pdl, bool use_l2,
+                                  Stream stream);
+void launch_router_fast_l2_m6(const Router& args, int sms, bool use_pdl, bool use_l2,
+                                  Stream stream);
+void launch_gates_l2_fused_m6(const Gates& args, int l2_b, bool use_pdl, bool use_l2,
+                                  Stream stream);
+void launch_router_fast_l2_m7(const Router& args, int sms, bool use_pdl, bool use_l2,
+                                  Stream stream);
+void launch_gates_l2_fused_m7(const Gates& args, int l2_b, bool use_pdl, bool use_l2,
+                                  Stream stream);
+void launch_router_fast_l2_m8(const Router& args, int sms, bool use_pdl, bool use_l2,
+                                  Stream stream);
+void launch_gates_l2_fused_m8(const Gates& args, int l2_b, bool use_pdl, bool use_l2,
+                                  Stream stream);
 
 }  // namespace detail
 
