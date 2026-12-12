@@ -189,7 +189,9 @@ void Session::reset_all() {
     drafter_in_step_ = true;
 }
 
-Session::PrefillOutcome Session::prepare_and_prefill(const Prompt& prompt, CancelToken cancel) {
+Session::PrefillOutcome Session::prepare_and_prefill(
+    const Prompt& prompt, CancelToken cancel,
+    const std::function<void(int reused_tokens, int done_tokens, int total_tokens)>& on_progress) {
     const std::span<const int32_t> ids = prompt.ids;
     SEPPIA_CHECK(!ids.empty(), "Session::prepare_and_prefill: prompt is empty");
     const std::size_t n = ids.size();
@@ -362,6 +364,16 @@ Session::PrefillOutcome Session::prepare_and_prefill(const Prompt& prompt, Cance
             }
         }
 
+        const int prefill_total = static_cast<int>(n) - reused_tokens;
+        if (on_progress) on_progress(reused_tokens, 0, prefill_total);
+        struct ProgressLink {
+            const std::function<void(int reused_tokens, int done_tokens,
+                                     int total_tokens)>* sink;
+            int reused_tokens;
+            int base_tokens;
+            int total_tokens;
+        };
+
         auto save_checkpoint_at = [&](std::size_t ckpt_len) {
             if (has_checkpoint_ && !checkpoint_parked_) {
                 (void)park_checkpoint();
@@ -379,6 +391,7 @@ Session::PrefillOutcome Session::prepare_and_prefill(const Prompt& prompt, Cance
             if (reuse == ReuseMode::checkpoint && has_checkpoint_ && !checkpoint_parked_) {
                 park_checkpoint();
             }
+            const ProgressLink head_link{&on_progress, reused_tokens, 0, prefill_total};
             const models::PrefillRequest head_req{
                 .tokens = ids.subspan(static_cast<std::size_t>(start),
                                       static_cast<std::size_t>(split - start)),
@@ -386,6 +399,13 @@ Session::PrefillOutcome Session::prepare_and_prefill(const Prompt& prompt, Cance
                 .start_pos = start,
                 .record_taps = record_taps,
                 .cancel = cancel,
+                .on_progress = on_progress
+                                   ? std::function<void(int)>{[&head_link](int done) {
+                                       (*head_link.sink)(head_link.reused_tokens,
+                                                         head_link.base_tokens + done,
+                                                         head_link.total_tokens);
+                                   }}
+                                   : std::function<void(int)>{},
             };
             const models::PrefillResult head_pre = runtime_.prefill(head_req, drafter_);
             if (head_pre.cancelled) {
@@ -395,12 +415,21 @@ Session::PrefillOutcome Session::prepare_and_prefill(const Prompt& prompt, Cance
             start = split;
         }
 
+        const ProgressLink main_link{&on_progress, reused_tokens, start - reused_tokens,
+                                     prefill_total};
         const models::PrefillRequest req{
             .tokens = ids.subspan(static_cast<std::size_t>(start)),
             .images = use_split ? std::span<const PromptImage>{} : prompt.images,
             .start_pos = start,
             .record_taps = record_taps,
             .cancel = cancel,
+            .on_progress = on_progress
+                               ? std::function<void(int)>{[&main_link](int done) {
+                                   (*main_link.sink)(main_link.reused_tokens,
+                                                     main_link.base_tokens + done,
+                                                     main_link.total_tokens);
+                               }}
+                               : std::function<void(int)>{},
         };
         const models::PrefillResult pre = runtime_.prefill(req, drafter_);
         if (pre.cancelled) {

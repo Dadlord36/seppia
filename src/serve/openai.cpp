@@ -840,6 +840,13 @@ Json opt_json(const std::optional<T>& v) {
 
 Json stats_json(const LiveStats& s, const SchedulerStats& q) {
     const GenerateStats& lr = s.last_request;
+    const LiveProgress& pg = s.progress;
+    const double live_prefill_tok_s =
+        pg.prefill_s > 0.0 ? static_cast<double>(pg.prefill_done_tokens) / pg.prefill_s : 0.0;
+    const double live_decode_tok_s =
+        (pg.decode_s > 0.0 && pg.generated_tokens > 1)
+            ? static_cast<double>(pg.generated_tokens - 1) / pg.decode_s
+            : 0.0;
     const telemetry::Snapshot tel = telemetry::sample();
     const int prefilled = std::max(0, lr.prompt_tokens - lr.reused_tokens);
     const double prefill_tok_s = lr.prefill_s > 0.0 ? static_cast<double>(prefilled) / lr.prefill_s : 0.0;
@@ -877,8 +884,23 @@ Json stats_json(const LiveStats& s, const SchedulerStats& q) {
         {"kv",
          {{"format", std::string(kv::name_of(s.kv_format))},
           {"bytes", s.kv_bytes},
-          {"used_tokens", s.used_ctx_tokens},
+          {"used_tokens", pg.phase == ProgressPhase::idle ? s.used_ctx_tokens
+                                                          : pg.ctx_used_tokens},
           {"max_tokens", s.max_ctx_tokens}}},
+        {"progress",
+         {{"phase", std::string(name_of(pg.phase))},
+          {"prompt_tokens", pg.prompt_tokens},
+          {"reused_tokens", pg.reused_tokens},
+          {"prefill_done_tokens", pg.prefill_done_tokens},
+          {"prefill_total_tokens", pg.prefill_total_tokens},
+          {"generated_tokens", pg.generated_tokens},
+          {"ctx_used_tokens", pg.ctx_used_tokens},
+          {"elapsed_s", pg.elapsed_s},
+          {"prefill_s", pg.prefill_s},
+          {"decode_s", pg.decode_s},
+          {"ttft_s", pg.ttft_s},
+          {"prefill_tok_s", live_prefill_tok_s},
+          {"decode_tok_s", live_decode_tok_s}}},
         {"prefill_chunk_tokens", s.prefill_chunk_tokens},
         {"drafter",
          {{"kind", std::string(draft::name_of(s.drafter))},

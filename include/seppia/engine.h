@@ -138,6 +138,37 @@ struct WarmStats {
     tier::Stats parking{};
 };
 
+enum class ProgressPhase : uint8_t {
+    idle,
+    prefill,
+    decode,
+};
+
+inline constexpr auto k_progress_phase_names =
+    std::to_array<std::pair<std::string_view, ProgressPhase>>({
+        {"idle", ProgressPhase::idle},
+        {"prefill", ProgressPhase::prefill},
+        {"decode", ProgressPhase::decode},
+    });
+
+constexpr std::string_view name_of(ProgressPhase phase) noexcept {
+    return lookup_name(k_progress_phase_names, phase);
+}
+
+struct LiveProgress {
+    ProgressPhase phase = ProgressPhase::idle;
+    int prompt_tokens = 0;
+    int reused_tokens = 0;
+    int prefill_done_tokens = 0;
+    int prefill_total_tokens = 0;
+    int generated_tokens = 0;
+    int ctx_used_tokens = 0;
+    double elapsed_s = 0.0;
+    double prefill_s = 0.0;
+    double decode_s = 0.0;
+    double ttft_s = 0.0;
+};
+
 struct LiveStats {
     std::string model_id;
     std::string gpu_name;
@@ -160,6 +191,7 @@ struct LiveStats {
     bool has_vision = false;
     tier::Stats parking{};
     GenerateStats last_request{};
+    LiveProgress progress{};
 };
 
 struct Options {

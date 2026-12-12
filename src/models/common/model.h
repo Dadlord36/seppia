@@ -81,6 +81,7 @@ struct PrefillRequest {
     int start_pos = 0;
     bool record_taps = false;
     CancelToken cancel{};
+    std::function<void(int done_tokens)> on_progress{};
 };
 
 struct PrefillResult {
