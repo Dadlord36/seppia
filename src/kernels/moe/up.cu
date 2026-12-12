@@ -14,7 +14,12 @@ using namespace detail;
 
 template <int kH, int kI, int kExperts, ExpertFormat k_fmt, bool k_split,
           bool k_loop, bool k_softcap>
-__global__ void __launch_bounds__((kH / 128) * 32, 1)
+__global__ void __launch_bounds__((kH / 128) * 32,
+                                  (k_fmt == ExpertFormat::q8_0 || k_fmt == ExpertFormat::iq3_xxs ||
+                                   k_fmt == ExpertFormat::iq3_s || k_fmt == ExpertFormat::iq2_xxs ||
+                                   k_fmt == ExpertFormat::iq2_xs || k_fmt == ExpertFormat::iq2_s)
+                                      ? 2
+                                      : 1)
 moe_up_generic_kernel(const uint16_t* __restrict__ x, const int32_t* __restrict__ idx,
                       const uint8_t* __restrict__ w, const void* __restrict__ ws,
                       const float* __restrict__ wfactor, int m, uint16_t* __restrict__ out,

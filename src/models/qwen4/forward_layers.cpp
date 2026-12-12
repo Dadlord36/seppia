@@ -1022,18 +1022,21 @@ void Qwen4Runtime::run_moe_and_combine(nn::Ctx& c, const LayerWeights& lw,
                 rcall.extra_row_w_bf16 = lw.moe.shared_gate_inp.data;
                 rcall.extra_row_out_bf16 = shared_gate.data;
             }
-            kernels::dense::router(rcall, cfg_.facts, cfg_.profile.precision.paths, c.stream);
-            if (route_recorder_ != nullptr && !graphs_enabled_ && cache.is_backed()) {
-                route_recorder_->record(c.stream, lw.idx, top_idx.data, tokens * shape.top_k,
-                                        cache);
-            }
             const int32_t* const exec_idx = cache.active() ? slot_idx.data : top_idx.data;
             const bool split_fill = fork_shared && cache.active() && cache.up_planes > 0 &&
                                     cache.up_planes < cache.plane_count;
+            auto launch_router = [&]() {
+                kernels::dense::router(rcall, cfg_.facts, cfg_.profile.precision.paths, c.stream);
+                if (route_recorder_ != nullptr && !graphs_enabled_ && cache.is_backed()) {
+                    route_recorder_->record(c.stream, lw.idx, top_idx.data, tokens * shape.top_k,
+                                            cache);
+                }
+            };
             if (fork_shared) {
                 state_->fork_event.record(main_stream);
                 state_->fork_event.wait(state_->aux_stream.get());
                 c.stream = state_->aux_stream.get();
+                launch_router();
                 if (cache.active()) {
                     kernels::moe::cache::remap(cache, top_idx.data, tokens * shape.top_k,
                                                slot_idx.data, c.stream);
@@ -1049,6 +1052,7 @@ void Qwen4Runtime::run_moe_and_combine(nn::Ctx& c, const LayerWeights& lw,
                 run_shared();
                 state_->join_event.wait(main_stream);
             } else {
+                launch_router();
                 if (cache.active()) {
                     kernels::moe::cache::remap(cache, top_idx.data, tokens * shape.top_k,
                                                slot_idx.data, c.stream);
