@@ -522,7 +522,7 @@ nn::Tensor<__nv_bfloat16> Qwen4Runtime::run_qsa_layer(nn::Ctx& c, const LayerWei
     const int idx_k_dim = idx_kv_heads * idx_hd;
     const bool merged_idx_qk = (lw.qsa.idx_qk.data != nullptr);
     const auto idx_k_slice = (merged_idx_qk && !need_idx_q)
-                                 ? slice_dense_rows(lw.qsa.idx_qk, idx_q_dim, idx_k_dim)
+                                 ? model::slice_dense_rows(lw.qsa.idx_qk, idx_q_dim, idx_k_dim)
                                  : std::nullopt;
     const bool run_merged_idx_qk = merged_idx_qk && !idx_k_slice.has_value();
     const weights::Dense& idx_k_w = idx_k_slice.has_value() ? *idx_k_slice : lw.qsa.idx_k;

@@ -14,6 +14,7 @@
 #include "kernels/dense/dense.h"
 #include "kernels/norm/norm.h"
 #include "models/common/spec_helpers.h"
+#include "models/common/weight_helpers.h"
 #include "models/common/suffix.h"
 #include "nn/ctx.h"
 #include "nn/embedding.h"
@@ -147,19 +148,18 @@ void mlp_run(const nn::Mlp& mlp, nn::Ctx& c, nn::Tensor<const __nv_bfloat16> x,
 weights::Dense slice_dense_rows(const weights::Dense& src, int row_begin, int row_count) {
     SEPPIA_CHECK(row_begin >= 0 && row_count > 0 && row_begin + row_count <= src.rows,
                  "dflash2: dense row slice out of range");
-    weights::Dense out = src;
-    out.rows = row_count;
     if (src.format == weights::DenseFormat::bf16) {
+        weights::Dense out = src;
+        out.rows = row_count;
         const auto* base = static_cast<const std::byte*>(src.data);
         out.data = base + static_cast<std::size_t>(row_begin) * static_cast<std::size_t>(src.cols) *
                               sizeof(uint16_t);
         out.scales = nullptr;
-    } else if (src.format == weights::DenseFormat::int8) {
-        const auto* base = static_cast<const std::byte*>(src.data);
-        const auto* sc = static_cast<const float*>(src.scales);
-        out.data = base + static_cast<std::size_t>(row_begin) * static_cast<std::size_t>(src.cols);
-        out.scales = sc + row_begin;
-    } else if (src.format == weights::DenseFormat::int4) {
+        return out;
+    }
+    if (src.format == weights::DenseFormat::int4) {
+        weights::Dense out = src;
+        out.rows = row_count;
         SEPPIA_CHECK((src.group_elems == 128 || src.group_elems == 32) &&
                          (src.cols % 128) == 0 && src.zeros == nullptr,
                      "dflash2: int4 row slice requires symmetric group-32 or group-128 weights");
@@ -172,10 +172,13 @@ weights::Dense slice_dense_rows(const weights::Dense& src, int row_begin, int ro
                                static_cast<std::size_t>(src.group_elems));
         out.zeros = nullptr;
         out.group_elems = src.group_elems;
-    } else {
+        return out;
+    }
+    const auto sliced = model::slice_dense_rows(src, row_begin, row_count);
+    if (!sliced.has_value()) {
         throw std::invalid_argument("dflash2: unsupported weight format for row slice");
     }
-    return out;
+    return *sliced;
 }
 
 void run_draft_graph(const DraftView& v, nn::Ctx& c) {

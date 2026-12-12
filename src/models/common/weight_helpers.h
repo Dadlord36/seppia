@@ -3,6 +3,7 @@
 #include "core/bump.h"
 #include "core/gguf.h"
 #include "core/math.h"
+#include "kernels/dense/dense.h"
 #include "seppia/weights.h"
 
 #include <cstddef>
@@ -78,6 +79,83 @@ inline std::size_t bump_offset(Bump& b, std::size_t bytes,
     b.offset = off;
     (void)b.alloc<std::byte>(bytes, align_bytes);
     return off;
+}
+
+inline std::optional<weights::Dense> slice_dense_rows(const weights::Dense& w, int row_off,
+                                                      int row_cnt) noexcept {
+    if (w.data == nullptr || w.row_map != nullptr || row_off < 0 || row_cnt <= 0 ||
+        row_off + row_cnt > w.rows) {
+        return std::nullopt;
+    }
+    const auto* base = static_cast<const std::byte*>(w.data);
+    if (w.layout == weights::DenseLayout::s8tc_16x32) {
+        if (w.strip_map != nullptr || (row_off % 16) != 0 || (row_cnt % 16) != 0 ||
+            w.scales != nullptr || w.zeros != nullptr ||
+            kernels::dense::s8tc_matrix_bytes(w.format, row_cnt, w.cols) == 0) {
+            return std::nullopt;
+        }
+        const std::size_t off_bytes = kernels::dense::s8tc_matrix_bytes(w.format, row_off, w.cols);
+        if (off_bytes == 0 && row_off > 0) return std::nullopt;
+        weights::Dense out = w;
+        out.rows = row_cnt;
+        out.data = base + off_bytes;
+        return out;
+    }
+    if (w.layout != weights::DenseLayout::row_major || w.group_elems != 0 ||
+        w.strip_map != nullptr) {
+        return std::nullopt;
+    }
+    std::size_t row_bytes = 0;
+    std::size_t scale_row_bytes = 0;
+    switch (w.format) {
+        case weights::DenseFormat::bf16:
+            if (w.scales != nullptr || w.zeros != nullptr) return std::nullopt;
+            row_bytes = static_cast<std::size_t>(w.cols) * sizeof(uint16_t);
+            break;
+        case weights::DenseFormat::fp8:
+        case weights::DenseFormat::int8:
+            if (w.scales == nullptr || w.zeros != nullptr) return std::nullopt;
+            row_bytes = static_cast<std::size_t>(w.cols);
+            scale_row_bytes = sizeof(float);
+            break;
+        case weights::DenseFormat::q8_0:
+            if (w.zeros != nullptr || (w.cols % 32) != 0) return std::nullopt;
+            if (w.scales != nullptr) {
+                row_bytes = static_cast<std::size_t>(w.cols);
+                scale_row_bytes = static_cast<std::size_t>(w.cols / 32) * sizeof(uint16_t);
+            } else {
+                row_bytes = static_cast<std::size_t>(w.cols / 32) * 34u;
+            }
+            break;
+        case weights::DenseFormat::q4_k:
+            if (w.scales != nullptr || (w.cols % 256) != 0) return std::nullopt;
+            row_bytes = static_cast<std::size_t>(w.cols / 256) * 144u;
+            break;
+        case weights::DenseFormat::q5_k:
+            if (w.scales != nullptr || (w.cols % 256) != 0) return std::nullopt;
+            row_bytes = static_cast<std::size_t>(w.cols / 256) * 176u;
+            break;
+        case weights::DenseFormat::q6_k:
+            if (w.scales != nullptr || (w.cols % 256) != 0) return std::nullopt;
+            row_bytes = static_cast<std::size_t>(w.cols / 256) * 210u;
+            break;
+        case weights::DenseFormat::iq4_xs:
+            if (w.scales != nullptr || (w.cols % 256) != 0) return std::nullopt;
+            row_bytes = static_cast<std::size_t>(w.cols / 256) * 136u;
+            break;
+        default:
+            return std::nullopt;
+    }
+    const std::size_t byte_off = static_cast<std::size_t>(row_off) * row_bytes;
+    if ((reinterpret_cast<std::uintptr_t>(base + byte_off) & 3u) != 0u) return std::nullopt;
+    weights::Dense out = w;
+    out.rows = row_cnt;
+    out.data = base + byte_off;
+    if (scale_row_bytes > 0) {
+        out.scales = static_cast<const std::byte*>(w.scales) +
+                     static_cast<std::size_t>(row_off) * scale_row_bytes;
+    }
+    return out;
 }
 
 }
