@@ -76,8 +76,9 @@ __global__ void __launch_bounds__(32)
 set_params_kernel(DeviceParams* __restrict__ params, int32_t anchor_token,
                   const int32_t* __restrict__ anchor_dev, int32_t mask_token_id, int block_size,
                   int64_t commit_start_pos, bool write_commit_pos, int64_t prefix_len,
-                  float temperature, int32_t top_k, float top_p, uint64_t seed, float tree_temp,
-                  float tree_depth_decay, int32_t tree_max_width, SuffixHint suffix_hint) {
+                  float temperature, int32_t top_k, float top_p, uint64_t seed,
+                  float step_cost_ratio, float tree_temp, float tree_depth_decay,
+                  int32_t tree_max_width, SuffixHint suffix_hint) {
     const int tid = static_cast<int>(threadIdx.x);
     if (tid < block_size) {
         const int32_t a = anchor_dev != nullptr ? *anchor_dev : anchor_token;
@@ -91,6 +92,7 @@ set_params_kernel(DeviceParams* __restrict__ params, int32_t anchor_token,
         params->top_p = top_p;
         params->seed = seed;
         params->draft_count = block_size - 1;
+        params->step_cost_ratio = step_cost_ratio;
         params->tree_temp = tree_temp;
         params->tree_depth_decay = tree_depth_decay;
         params->tree_max_width = tree_max_width;
@@ -2518,7 +2520,8 @@ selector_walk_kernel(const int32_t* __restrict__ cand_ids, const float* __restri
                      const int32_t* __restrict__ top_k_dev, const float* __restrict__ top_p_dev,
                      const uint64_t* __restrict__ seed_dev,
                      int32_t* __restrict__ sparse_ids_out,
-                     float* __restrict__ sparse_probs_out, float step_cost_ratio, float c0_ratio) {
+                     float* __restrict__ sparse_probs_out, const float* __restrict__ step_cost_ratio_dev,
+                      float c0_ratio) {
     constexpr int k_warps = 16;
     const int tid = static_cast<int>(threadIdx.x);
     const int warp = tid >> 5;
@@ -2531,6 +2534,7 @@ selector_walk_kernel(const int32_t* __restrict__ cand_ids, const float* __restri
 
     float cum_surv = 1.0f;
     float exp_toks = 1.0f;
+    const float step_cost_ratio = step_cost_ratio_dev != nullptr ? *step_cost_ratio_dev : 0.0f;
     const bool adaptive = (step_cost_ratio > 0.0f);
     int best_k = (adaptive && c0_ratio > 0.0f) ? 0 : slots;
     float best_rate = (adaptive && c0_ratio > 0.0f) ? (1.0f / c0_ratio) : 0.0f;
@@ -3337,14 +3341,15 @@ selector_tree_kernel(const int32_t* __restrict__ cand_ids, const float* __restri
 
 void set_params(DeviceParams* params_dev, int32_t anchor_token, const int32_t* anchor_dev,
                 int32_t mask_token_id, int block_size, int64_t prefix_len, float temperature,
-                Stream stream, int32_t top_k, float top_p, uint64_t seed, float tree_temp,
-                float tree_depth_decay, int32_t tree_max_width, SuffixHint suffix_hint) {
+                Stream stream, int32_t top_k, float top_p, uint64_t seed, float step_cost_ratio,
+                float tree_temp, float tree_depth_decay, int32_t tree_max_width,
+                SuffixHint suffix_hint) {
     SEPPIA_CHECK(params_dev != nullptr && block_size >= 2 && block_size <= k_max_block_size,
                  "dflash2::set_params: invalid arguments");
     set_params_kernel<<<1, 32, 0, stream>>>(params_dev, anchor_token, anchor_dev, mask_token_id,
                                             block_size, 0, false, prefix_len, temperature, top_k,
-                                            top_p, seed, tree_temp, tree_depth_decay,
-                                            tree_max_width, suffix_hint);
+                                            top_p, seed, step_cost_ratio, tree_temp,
+                                            tree_depth_decay, tree_max_width, suffix_hint);
     CUDA_CHECK(cudaGetLastError());
 }
 
@@ -3358,15 +3363,17 @@ void set_commit_pos(DeviceParams* params_dev, int64_t commit_start_pos, Stream s
 void set_advance_params(DeviceParams* params_dev, int32_t anchor_token,
                         const int32_t* anchor_dev, int32_t mask_token_id, int block_size,
                         int64_t commit_start_pos, int64_t prefix_len, float temperature,
-                        Stream stream, int32_t top_k, float top_p, uint64_t seed, float tree_temp,
-                        float tree_depth_decay, int32_t tree_max_width, SuffixHint suffix_hint) {
+                        Stream stream, int32_t top_k, float top_p, uint64_t seed,
+                        float step_cost_ratio, float tree_temp, float tree_depth_decay,
+                        int32_t tree_max_width, SuffixHint suffix_hint) {
     SEPPIA_CHECK(params_dev != nullptr && block_size >= 2 && block_size <= k_max_block_size &&
                      commit_start_pos >= 0,
                  "dflash2::set_advance_params: invalid arguments");
     set_params_kernel<<<1, 32, 0, stream>>>(params_dev, anchor_token, anchor_dev, mask_token_id,
                                             block_size, commit_start_pos, true, prefix_len,
-                                            temperature, top_k, top_p, seed, tree_temp,
-                                            tree_depth_decay, tree_max_width, suffix_hint);
+                                            temperature, top_k, top_p, seed, step_cost_ratio,
+                                            tree_temp, tree_depth_decay, tree_max_width,
+                                            suffix_hint);
     CUDA_CHECK(cudaGetLastError());
 }
 
@@ -3865,8 +3872,8 @@ void selector_walk(const int32_t* cand_ids, const float* unary_logits, const __n
                    int32_t* draft_tokens_out, int32_t* draft_count_out,
                    float* draft_confidences_out, float conf_threshold, Stream stream,
                    const int32_t* top_k_dev, const float* top_p_dev, const uint64_t* seed_dev,
-                   int32_t* sparse_ids_out, float* sparse_probs_out, float step_cost_ratio,
-                   float c0_ratio) {
+                   int32_t* sparse_ids_out, float* sparse_probs_out,
+                   const float* step_cost_ratio_dev, float c0_ratio) {
     SEPPIA_CHECK(cand_ids != nullptr && unary_logits != nullptr && h_sel != nullptr &&
                      pred_codebook.data != nullptr && succ_codebook.data != nullptr &&
                      draft_tokens_out != nullptr,
@@ -3884,7 +3891,7 @@ void selector_walk(const int32_t* cand_ids, const float* unary_logits, const __n
             cand_ids, unary_logits, h_sel, pred_codebook.data, ps, succ_codebook.data, ss,
             anchor_dev, anchor_token, temperature_dev, temperature, slots, top_k, rank, post_softcap,
             draft_tokens_out, draft_count_out, draft_confidences_out, conf_threshold, top_k_dev,
-            top_p_dev, seed_dev, sparse_ids_out, sparse_probs_out, step_cost_ratio, c0_ratio);
+            top_p_dev, seed_dev, sparse_ids_out, sparse_probs_out, step_cost_ratio_dev, c0_ratio);
     };
     if (pred_codebook.format == weights::DenseFormat::int4) {
         SEPPIA_CHECK(pred_codebook.scales != nullptr && succ_codebook.scales != nullptr &&

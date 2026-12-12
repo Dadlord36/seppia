@@ -65,5 +65,8 @@ void stage_batch(int experts, const TileDesc* miss_tiles, const int32_t* miss_n,
                  TileDesc* out_tiles, int32_t* out_n, int32_t* batch_count,
                  const StagePlanes& stage, int sms, cudaStream_t stream);
 void fill(const Table& t, int sms, cudaStream_t stream);
+// Writes per-route residency mask (1 = expert resident before this call) for research tooling.
+void route_hit_mask(const Table& t, const int32_t* idx, int n, uint8_t* out_mask,
+                    cudaStream_t stream);
 
 }  // namespace seppia::kernels::moe::cache

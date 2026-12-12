@@ -175,6 +175,7 @@ struct DeviceParams {
     float tree_temp;
     float tree_depth_decay;
     int32_t tree_max_width;
+    float step_cost_ratio;
 };
 
 static_assert(std::is_trivially_copyable_v<DeviceParams>);
@@ -185,7 +186,8 @@ namespace kernels {
 void set_params(DeviceParams* params_dev, int32_t anchor_token, const int32_t* anchor_dev,
                 int32_t mask_token_id, int block_size, int64_t prefix_len, float temperature,
                 Stream stream, int32_t top_k = 0, float top_p = 1.0f, uint64_t seed = 0ULL,
-                float tree_temp = 0.0f, float tree_depth_decay = 0.95f, int32_t tree_max_width = 4,
+                float step_cost_ratio = 0.0f, float tree_temp = 0.0f,
+                float tree_depth_decay = 0.95f, int32_t tree_max_width = 4,
                 SuffixHint suffix_hint = {});
 
 void set_commit_pos(DeviceParams* params_dev, int64_t commit_start_pos, Stream stream);
@@ -194,9 +196,9 @@ void set_advance_params(DeviceParams* params_dev, int32_t anchor_token,
                         const int32_t* anchor_dev, int32_t mask_token_id, int block_size,
                         int64_t commit_start_pos, int64_t prefix_len, float temperature,
                         Stream stream, int32_t top_k = 0, float top_p = 1.0f,
-                        uint64_t seed = 0ULL, float tree_temp = 0.0f,
-                        float tree_depth_decay = 0.95f, int32_t tree_max_width = 4,
-                        SuffixHint suffix_hint = {});
+                        uint64_t seed = 0ULL, float step_cost_ratio = 0.0f,
+                        float tree_temp = 0.0f, float tree_depth_decay = 0.95f,
+                        int32_t tree_max_width = 4, SuffixHint suffix_hint = {});
 
 bool supports_int4_gemv(const weights::Dense& w, int m) noexcept;
 
@@ -275,8 +277,8 @@ void selector_walk(const int32_t* cand_ids, const float* unary_logits, const __n
                    float* draft_confidences_out, float conf_threshold, Stream stream,
                    const int32_t* top_k_dev = nullptr, const float* top_p_dev = nullptr,
                    const uint64_t* seed_dev = nullptr, int32_t* sparse_ids_out = nullptr,
-                   float* sparse_probs_out = nullptr, float step_cost_ratio = 0.0f,
-                   float c0_ratio = 0.0f);
+                   float* sparse_probs_out = nullptr,
+                   const float* step_cost_ratio_dev = nullptr, float c0_ratio = 0.0f);
 
 void selector_tree(const int32_t* cand_ids, const float* unary_logits, const __nv_bfloat16* h_sel,
                    const weights::Dense& pred_codebook, const weights::Dense& succ_codebook,
@@ -347,6 +349,10 @@ class DFlash2 final : public draft::Drafter {
     void set_tree_mode(bool enabled, float tree_temp, float depth_decay,
                        int max_width) noexcept override;
     void set_suffix_hint(int match_len, std::span<const int32_t> tokens) noexcept override;
+    void set_step_cost_ratio(float multiplier) noexcept override;
+    bool adaptive_width_enabled() const noexcept override { return adaptive_width_; }
+    bool width_bandit_enabled() const noexcept override { return width_bandit_; }
+    float configured_step_cost_ratio() const noexcept override { return step_cost_ratio_; }
 
   private:
     struct ShortlistTier {
@@ -362,6 +368,7 @@ class DFlash2 final : public draft::Drafter {
     void init_shortlist(Stream stream);
     void observe_tokens(std::span<const int32_t> tokens) noexcept;
     void sync_active_shortlist(Stream stream);
+    float effective_step_cost_ratio() const noexcept;
     void run_draft_pass(nn::Ctx& c, int tier_idx, bool tree_mode = false) const;
     void run_commit_chunk(nn::Ctx& c, const __nv_bfloat16* taps_bf16_dev, int rows,
                           const int64_t* start_pos_dev, int64_t start_pos) const;
@@ -379,6 +386,10 @@ class DFlash2 final : public draft::Drafter {
     float min_confidence_ = 0.0f;
     float step_cost_ratio_ = 0.0f;
     float c0_ratio_ = 0.0f;
+    bool adaptive_width_ = false;
+    float adaptive_mult_ = 1.0f;
+    bool width_bandit_ = false;
+    float bandit_ratio_ = 0.0f;
     int ring_slots_ = 0;
     int max_tokens_ = 0;
     int valid_vocab_ = 0;

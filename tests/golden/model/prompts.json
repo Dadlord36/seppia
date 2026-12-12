@@ -1,0 +1,6 @@
+[
+  {"name": "chat_hash", "prompt": "Explain how a hash map handles collisions, with a short Python example."},
+  {"name": "code_lru", "prompt": "Write a Python module implementing an LRU cache with O(1) get/put, type hints and unit tests."},
+  {"name": "geo_qa", "prompt": "What is the capital of France, and name three major rivers that flow through it."},
+  {"name": "math_word", "prompt": "A train travels 120 km in 1.5 hours, then 80 km in 0.5 hours. What is its average speed for the whole trip?"}
+]

@@ -1,0 +1,24 @@
+id = "decode-speed-at-depth"
+title = "Hold decode throughput as context grows (expert cache, indexer, fill overlap)"
+kind = "feature"
+priority = 10
+goal = "goal-decode-speed-at-depth"
+depends_on = []
+acceptance = [
+    { kind = "tests", selector = "kernels_moe_cache" },
+    { kind = "tests", selector = "kernels_gqa_qsa" },
+    { kind = "tests", selector = "kernels_attn_decode" },
+]
+
+[estimate]
+points = 8
+tokens = 400000
+iterations = 4
+
+[scope]
+allowed_paths = ["src/**", "tests/**"]
+max_files = 40
+
+[budget]
+tokens = 600000
+attempts = 3

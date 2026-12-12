@@ -62,10 +62,11 @@ struct GenOut {
 };
 
 inline GenOut run_generate(Engine& engine, std::span<const int32_t> ids, int max_new_tokens,
-                           const Sampling& sampling, std::span<const PromptImage> images = {}) {
+                           const Sampling& sampling, std::span<const PromptImage> images = {},
+                           std::size_t gen_prompt_tokens = 0) {
     GenOut out;
     out.stats = engine.generate(
-        Prompt{ids, images}, max_new_tokens, sampling, {},
+        Prompt{ids, images, 0, gen_prompt_tokens}, max_new_tokens, sampling, {},
         [&](std::span<const int32_t> chunk) {
             out.tokens.insert(out.tokens.end(), chunk.begin(), chunk.end());
             return true;

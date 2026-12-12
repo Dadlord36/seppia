@@ -1,0 +1,14 @@
+id = "goal-decode-speed-at-depth"
+title = "Decode speed holds up as context depth grows"
+status = "active"
+body = """
+Fresh-context decode runs at 300+ tok/s; as the session context deepens
+past 16K tokens, KV growth trades against the MoE expert cache and the
+QSA indexer rescans every compressed block per token, so throughput
+sags. The goal: keep decode speed flat with depth by spending VRAM on
+the hottest experts, scoring with tensor cores at width, and overlapping
+expert fills instead of serializing them. Quality is not traded: every
+change is scheduling- or residency-only, or within the numeric tolerance
+the L0 references already accept.
+"""
+realizes = []

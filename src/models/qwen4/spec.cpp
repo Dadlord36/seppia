@@ -2,6 +2,7 @@
 
 #include "core/cuda_check.h"
 #include "core/check.h"
+#include "core/perf.h"
 #include "models/common/spec_helpers.h"
 #include "models/qwen4/kernels.h"
 
@@ -9,7 +10,9 @@
 
 #include <algorithm>
 #include <array>
+#include <chrono>
 #include <cstring>
+#include <fstream>
 #include <vector>
 
 namespace seppia::models::qwen4 {
@@ -39,8 +42,170 @@ int32_t sample_token_host(State& st, int vocab_size, Stream stream, const nn::Sa
     return *st.host_out_token_pinned;
 }
 
+using PhaseClock = std::chrono::steady_clock;
+
+double phase_ms(PhaseClock::time_point from, PhaseClock::time_point to) noexcept {
+    return std::chrono::duration<double, std::milli>(to - from).count();
 }
 
+struct PhaseReporter {
+    perf::RoundPhases& phases;
+    ~PhaseReporter() noexcept {
+        if (phases.any()) perf::state().set_qwen4_phases(phases);
+    }
+};
+
+struct RouteDrain {
+    RouteRecorder* recorder = nullptr;
+    cudaStream_t stream = nullptr;
+    ~RouteDrain() {
+        if (recorder != nullptr) recorder->drain(stream);
+    }
+};
+
+// Bandit width control: epsilon-greedy over discrete step-cost arms, EMA reward
+// (accepted+1)/round_ms (alpha 0.3); first 3 rounds forced to the base arm.
+struct WidthBandit {
+    static constexpr float k_arms[5] = {0.05f, 0.10f, 0.15f, 0.25f, 0.40f};
+    float ema[5] = {-1.0f, -1.0f, -1.0f, -1.0f, -1.0f};
+    int cur = 2;
+    int rounds_done = 0;
+    uint64_t rng_state = 0;
+
+    void reset(float base_ratio, uint64_t seed) noexcept {
+        float best_dist = 1e30f;
+        cur = 2;
+        for (int i = 0; i < 5; ++i) {
+            const float d = std::fabs(k_arms[i] - base_ratio);
+            if (d < best_dist) {
+                best_dist = d;
+                cur = i;
+            }
+        }
+        for (int i = 0; i < 5; ++i) ema[i] = -1.0f;
+        rounds_done = 0;
+        rng_state = seed ^ 0x9E3779B97F4A7C15ULL;
+    }
+
+    float on_round(float reward) noexcept {
+        ema[cur] = ema[cur] < 0.0f ? reward : 0.7f * ema[cur] + 0.3f * reward;
+        ++rounds_done;
+        if (rounds_done >= 3) {
+            rng_state = math::splitmix64(rng_state);
+            if (rng_state % 10u == 0u) {
+                cur = static_cast<int>((rng_state >> 8) % 5u);
+            } else {
+                int best = 0;
+                for (int i = 1; i < 5; ++i) {
+                    if (ema[i] > ema[best]) best = i;
+                }
+                cur = best;
+            }
+        }
+        return k_arms[cur];
+    }
+};
+
+// AIMD width control: EMA acceptance ratio >= 0.75 widens (mult x0.9), <= 0.5 narrows
+// (x1.1); mid-band follows the (accepted+1)/verify_ms EMA trend (x0.95 up, x1.05 down).
+struct WidthAimd {
+    float mult = 1.0f;
+    float ema_ratio = -1.0f;
+    float ema_eff = -1.0f;
+
+    void on_round(int proposed, int accepted, double verify_round_ms) noexcept {
+        if (proposed <= 0) return;
+        const float prev_eff = ema_eff;
+        const float ratio = static_cast<float>(std::clamp(accepted, 0, proposed)) /
+                            static_cast<float>(proposed);
+        ema_ratio = ema_ratio < 0.0f ? ratio : 0.8f * ema_ratio + 0.2f * ratio;
+        if (verify_round_ms > 0.0) {
+            const float eff =
+                static_cast<float>(accepted + 1) / static_cast<float>(verify_round_ms);
+            ema_eff = ema_eff < 0.0f ? eff : 0.8f * ema_eff + 0.2f * eff;
+        }
+        if (ema_ratio >= 0.75f) {
+            mult = std::max(0.5f, mult * 0.9f);
+        } else if (ema_ratio <= 0.5f) {
+            mult = std::min(2.0f, mult * 1.1f);
+        } else if (prev_eff >= 0.0f && ema_eff > prev_eff) {
+            mult = std::max(0.5f, mult * 0.95f);
+        } else if (prev_eff >= 0.0f && ema_eff < prev_eff) {
+            mult = std::min(2.0f, mult * 1.05f);
+        }
+    }
+};
+}
+
+std::unique_ptr<RouteRecorder> make_route_recorder(const std::string& path, int layers) {
+    constexpr int k_cap_rounds = 1024;
+    constexpr int k_pairs = k_max_decode_m * k_top_k;
+    const std::size_t top_bytes = static_cast<std::size_t>(k_cap_rounds) *
+                                  static_cast<std::size_t>(layers) * k_pairs * sizeof(int32_t);
+    const std::size_t mask_bytes = static_cast<std::size_t>(k_cap_rounds) *
+                                   static_cast<std::size_t>(layers) * k_pairs;
+    auto pinned = cuda::try_map(top_bytes + mask_bytes);
+    if (!pinned) {
+        perf::state().note("route_recorder_off", "qwen4: route recorder mapped alloc failed");
+        return nullptr;
+    }
+    auto rec = std::make_unique<RouteRecorder>();
+    rec->pinned = std::move(*pinned);
+    rec->top_ring = reinterpret_cast<int32_t*>(rec->pinned.data());
+    rec->mask_ring = reinterpret_cast<uint8_t*>(rec->pinned.data()) + top_bytes;
+    rec->mask_offset_bytes = top_bytes;
+    rec->cap_rounds = k_cap_rounds;
+    rec->layers = layers;
+    rec->pairs = k_pairs;
+    rec->path = path;
+    std::memset(rec->pinned.data(), 0, top_bytes + mask_bytes);
+    return rec;
+}
+
+void RouteRecorder::record(cudaStream_t stream, int layer_idx, const int32_t* top_idx, int pairs_n,
+                           const kernels::moe::cache::Table& cache) {
+    const std::size_t slot = meta.size();
+    if (slot >= static_cast<std::size_t>(cap_rounds) || layer_idx < 0 || layer_idx >= layers) {
+        return;
+    }
+    const int n = std::min(pairs_n, pairs);
+    auto* top_dst = top_ring + (slot * static_cast<std::size_t>(layers) + layer_idx) * pairs;
+    auto* mask_dst = reinterpret_cast<uint8_t*>(pinned.device_ptr()) + mask_offset_bytes +
+                     (slot * static_cast<std::size_t>(layers) + layer_idx) * pairs;
+    kernels::moe::cache::route_hit_mask(cache, top_idx, n, mask_dst, stream);
+    CUDA_CHECK(cudaMemcpyAsync(top_dst, top_idx, static_cast<std::size_t>(n) * sizeof(int32_t),
+                               cudaMemcpyDeviceToHost, stream));
+}
+
+void RouteRecorder::drain(cudaStream_t stream) {
+    if (meta.empty()) return;
+    cuda::sync_download(stream);
+    std::ofstream out(path, std::ios::binary | std::ios::app);
+    if (out) {
+        const int32_t header[5] = {0x514f5254, request_id, static_cast<int32_t>(meta.size()), layers,
+                                   pairs};
+        out.write(reinterpret_cast<const char*>(header), sizeof(header));
+        const std::size_t layer_pairs = static_cast<std::size_t>(layers) * pairs;
+        const std::vector<int32_t> zero_top(layer_pairs, 0);
+        const std::vector<uint8_t> zero_mask(layer_pairs, 0);
+        for (std::size_t r = 0; r < meta.size(); ++r) {
+            const RoundMeta& m = meta[r];
+            const int32_t rec[15] = {m.request_id, m.pos, m.width, m.k_draft, m.accepted, m.next_tok,
+                                     m.wide,     m.anchor, m.draft[0], m.draft[1], m.draft[2],
+                                     m.draft[3], m.draft[4], m.draft[5], m.draft[6]};
+            out.write(reinterpret_cast<const char*>(rec), sizeof(rec));
+            const bool have_ring = r < static_cast<std::size_t>(cap_rounds);
+            out.write(reinterpret_cast<const char*>(have_ring ? top_ring + r * layer_pairs
+                                                              : zero_top.data()),
+                      layer_pairs * sizeof(int32_t));
+            out.write(reinterpret_cast<const char*>(have_ring ? mask_ring + r * layer_pairs
+                                                              : zero_mask.data()),
+                      layer_pairs);
+        }
+    }
+    meta.clear();
+    ++request_id;
+}
 void Qwen4Runtime::set_inputs(std::span<const int32_t> tokens, int position) {
     const int m = static_cast<int>(tokens.size());
     SEPPIA_CHECK(m >= 1 && m <= k_max_decode_m, "qwen4::set_inputs: invalid width");
@@ -302,6 +467,9 @@ SpecStats Qwen4Runtime::run_plain_decode(
     modifier.begin(state_->penalty_buf, sampling, prompt_ids, stream_.get());
 
     TokenConstraint* constraint = sampling.constraint.get();
+    perf::RoundPhases phases{};
+    const PhaseReporter phase_reporter{phases};
+    const RouteDrain route_drain{route_recorder_.get(), stream_.get()};
     auto select_token = [&](const float* logits_dev, int gen_idx) -> int32_t {
         if (static_cast<std::size_t>(gen_idx) < sampling.forced.size()) {
             return sampling.forced[static_cast<std::size_t>(gen_idx)];
@@ -331,7 +499,12 @@ SpecStats Qwen4Runtime::run_plain_decode(
             stats.finish = FinishReason::cancelled;
             break;
         }
+        const auto sample_t0 = PhaseClock::now();
         const int32_t tok = have_pruned_tok ? next_tok_pruned : select_token(logits, step);
+        const auto sample_t1 = PhaseClock::now();
+        phases.sample_ms += phase_ms(sample_t0, sample_t1);
+        phases.plain_steps += 1;
+        phases.width_hist[0] += 1;
         have_pruned_tok = false;
         if (constraint != nullptr) constraint->accept(tok);
         modifier.commit(std::span<const int32_t>(&tok, 1), stream_.get());
@@ -383,9 +556,19 @@ SpecStats Qwen4Runtime::run_plain_decode(
         } else {
             logits = decode_logits(tok, pos);
         }
+        if (route_recorder_ != nullptr) {
+            RouteRecorder::RoundMeta rm{};
+            rm.request_id = route_recorder_->request_id;
+            rm.pos = pos;
+            rm.width = 1;
+            rm.anchor = tok;
+            route_recorder_->meta.push_back(rm);
+        }
         ++pos;
+        phases.host_gap_ms += phase_ms(sample_t1, PhaseClock::now());
     }
 
+    stats.round_phases = phases;
     return stats;
 }
 
@@ -415,9 +598,14 @@ SpecStats Qwen4Runtime::run_spec_decode(
                                            nullptr};
 
     TokenConstraint* constraint = sampling.constraint.get();
+    perf::RoundPhases phases{};
+    const PhaseReporter phase_reporter{phases};
+    const RouteDrain route_drain{route_recorder_.get(), stream_.get()};
+    const auto anchor_t0 = PhaseClock::now();
     int32_t anchor =
         sample_token_host(*state_, model_.vocab_size, stream_.get(), sampler, rng, hws,
                           first_logits_dev, modifier, constraint);
+    phases.sample_ms += phase_ms(anchor_t0, PhaseClock::now());
     if (constraint != nullptr) constraint->accept(anchor);
     modifier.commit(std::span<const int32_t>(&anchor, 1), stream_.get());
     ++stats.generated_tokens;
@@ -430,22 +618,26 @@ SpecStats Qwen4Runtime::run_spec_decode(
         const std::array<int32_t, 1> emitted{anchor};
         if (!on_tokens(emitted)) {
             stats.finish = FinishReason::cancelled;
+            stats.round_phases = phases;
             return stats;
         }
     }
     sync_pending_draft_prompt();
     if (is_stop_token(anchor, stop_ids)) {
         stats.finish = FinishReason::stop;
+        stats.round_phases = phases;
         return stats;
     }
     if (stats.generated_tokens >= max_new_tokens) {
         stats.finish = FinishReason::length;
+        stats.round_phases = phases;
         return stats;
     }
 
     int pos = start_pos;
     if (pos >= state_->max_ctx) {
         stats.finish = FinishReason::ctx_limit;
+        stats.round_phases = phases;
         return stats;
     }
 
@@ -486,6 +678,16 @@ SpecStats Qwen4Runtime::run_spec_decode(
     };
     sync_tree_mode(supports_tree_verify && !(constraint != nullptr && constraint->is_active()));
 
+    WidthAimd width_aimd{};
+    WidthBandit width_bandit{};
+    const bool aimd_on = drafter.adaptive_width_enabled();
+    const bool bandit_on = drafter.width_bandit_enabled();
+    if (bandit_on) {
+        width_bandit.reset(drafter.configured_step_cost_ratio(), rng.seed);
+        drafter.set_step_cost_ratio(WidthBandit::k_arms[width_bandit.cur]);
+    } else if (aimd_on) {
+        drafter.set_step_cost_ratio(1.0f);
+    }
     drafter.set_sampling(sampler.params.top_k, sampler.params.top_p);
     draft::Proposal prop = drafter.propose(anchor, pos, sampler.params.temperature,
                                            next_draft_seed(), stream_.get());
@@ -530,6 +732,7 @@ SpecStats Qwen4Runtime::run_spec_decode(
         int wide_raw = 0;
         int wide_k = 0;
         if (can_wide_verify) {
+            const auto wide_t0 = PhaseClock::now();
             const WideVerifyPolicy wide_policy{k_max_decode_m, 15, draft::k_suffix_wide_max_tokens,
                                                true};
             wide_k = wide_policy.plan(
@@ -538,6 +741,7 @@ SpecStats Qwen4Runtime::run_spec_decode(
                                    static_cast<std::size_t>(draft::k_suffix_wide_max_tokens)),
                 wide_chunk_cap, rem_ctx, rem_gen, sampler.params.temperature,
                 constrain_round ? constraint : nullptr, &wide_raw);
+            phases.draft_ms += phase_ms(wide_t0, PhaseClock::now());
         }
 
         const bool is_wide = wide_k > 0;
@@ -548,17 +752,26 @@ SpecStats Qwen4Runtime::run_spec_decode(
         int32_t next_tok = 0;
         const uint16_t* round_taps_ptr = taps_dev;
         WideDeferredStash wide_stash{};
+        PhaseClock::time_point accept_t1{};
+        double round_verify_ms = 0.0;
+        double round_draft_ms = 0.0;
+        double round_rollback_ms = 0.0;
         flush_pending_tree_commit();
 
         if (is_wide) {
             k_draft = wide_k;
             batch_tokens[0] = anchor;
+            const auto verify_t0 = PhaseClock::now();
             WideVerifyOut wv = verify_wide_round(
                 std::span<const int32_t>(batch_tokens.data(), static_cast<std::size_t>(k_draft + 1)),
                 round_pos, need_dflash_taps, sampler, rng, hws, modifier,
                 constrain_round ? constraint : nullptr, drafter);
             accepted = wv.accepted;
             next_tok = wv.next_tok;
+            accept_t1 = PhaseClock::now();
+            phases.verify_ms += phase_ms(verify_t0, accept_t1);
+            phases.wide_rounds += 1;
+            phases.wide_proposed_tokens += wide_k;
             round_taps_ptr = wv.taps_ptr;
             wide_stash = std::move(wv.stash);
         } else if (is_tree) {
@@ -570,6 +783,7 @@ SpecStats Qwen4Runtime::run_spec_decode(
             CUDA_CHECK(cudaMemcpyAsync(state_->dev_pos, state_->host_pos_pinned,
                                        2 * sizeof(int64_t), cudaMemcpyHostToDevice, stream_.get()));
 
+            const auto verify_t0 = PhaseClock::now();
             if (use_fast_greedy) {
                 (void)run_decode_impl(k_max_decode_m, true, true, HeadMode::pruned_argmax, 0,
                                       tree_spec_dev);
@@ -591,6 +805,9 @@ SpecStats Qwen4Runtime::run_spec_decode(
                                        static_cast<std::size_t>(k_max_decode_m) * sizeof(int32_t),
                                        cudaMemcpyDeviceToHost, stream_.get()));
             cuda::sync_download(stream_.get());
+            accept_t1 = PhaseClock::now();
+            phases.verify_ms += phase_ms(verify_t0, accept_t1);
+            phases.width_hist[k_max_decode_m - 1] += 1;
 
             accepted = std::clamp(state_->host_accept_pinned->accepted, 0, k_max_decode_m - 1);
             next_tok = state_->host_accept_pinned->next;
@@ -602,6 +819,7 @@ SpecStats Qwen4Runtime::run_spec_decode(
                 batch_tokens[static_cast<std::size_t>(i + 1)] = state_->host_emitted_pinned[i];
             }
         } else {
+            const auto draft_t0 = PhaseClock::now();
             const int max_k =
                 std::min({prop.max_tokens, k_max_decode_m - 1, rem_ctx - 1, rem_gen - 1});
             const bool have_host_suffix =
@@ -624,8 +842,11 @@ SpecStats Qwen4Runtime::run_spec_decode(
                     constraint, std::span<const int32_t>(state_->host_draft_tokens_pinned,
                                                          static_cast<std::size_t>(k_draft)));
             }
+            round_draft_ms = phase_ms(draft_t0, PhaseClock::now());
+            phases.draft_ms += round_draft_ms;
 
             if (k_draft == 0) {
+                const auto fb_t0 = PhaseClock::now();
                 int32_t single_tok = 0;
                 if (use_fast_greedy || use_fast_topk) {
                     if (round_pos < static_cast<int>(state_->token_history.size())) {
@@ -656,6 +877,18 @@ SpecStats Qwen4Runtime::run_spec_decode(
                     single_tok = sample_token_host(*state_, model_.vocab_size, stream_.get(),
                                                    sampler, rng, hws, logits, modifier, constraint);
                 }
+                const auto fb_t1 = PhaseClock::now();
+                phases.verify_ms += phase_ms(fb_t0, fb_t1);
+                phases.width_hist[0] += 1;
+                if (route_recorder_ != nullptr) {
+                    RouteRecorder::RoundMeta rm{};
+                    rm.request_id = route_recorder_->request_id;
+                    rm.pos = round_pos;
+                    rm.width = 1;
+                    rm.anchor = anchor;
+                    rm.next_tok = single_tok;
+                    route_recorder_->meta.push_back(rm);
+                }
                 if (constraint != nullptr) constraint->accept(single_tok);
                 modifier.commit(std::span<const int32_t>(&single_tok, 1), stream_.get());
                 ++stats.generated_tokens;
@@ -676,6 +909,7 @@ SpecStats Qwen4Runtime::run_spec_decode(
                 }
                 const std::array<int32_t, 1> verified{single_tok};
                 anchor = single_tok;
+                phases.host_gap_ms += phase_ms(fb_t1, PhaseClock::now());
                 sync_tree_mode(supports_tree_verify &&
                                !(constraint != nullptr && constraint->is_active()));
                 prop = drafter.advance(verified, nullptr, taps_dev, round_pos + 1,
@@ -691,6 +925,7 @@ SpecStats Qwen4Runtime::run_spec_decode(
                     state_->host_draft_tokens_pinned[i];
             }
 
+            const auto verify_t0 = PhaseClock::now();
             set_inputs(std::span<const int32_t>(batch_tokens.data(), static_cast<std::size_t>(m)),
                        round_pos);
             draft::Proposal clipped = prop;
@@ -728,6 +963,10 @@ SpecStats Qwen4Runtime::run_spec_decode(
                                        sizeof(kernels::head::AcceptResult), cudaMemcpyDeviceToHost,
                                        stream_.get()));
             cuda::sync_download(stream_.get());
+            accept_t1 = PhaseClock::now();
+            round_verify_ms = phase_ms(verify_t0, accept_t1);
+            phases.verify_ms += round_verify_ms;
+            if (m - 1 >= 0 && m - 1 < 8) phases.width_hist[m - 1] += 1;
 
             accepted = std::clamp(state_->host_accept_pinned->accepted, 0, k_draft);
             next_tok = state_->host_accept_pinned->next;
@@ -770,17 +1009,21 @@ SpecStats Qwen4Runtime::run_spec_decode(
         stats.generated_tokens += emit_n;
 
         const std::span<const int32_t> emit_span(committed.data(), static_cast<std::size_t>(emit_n));
-        bool hit_cancel = cancel.is_requested();
-        if (on_tokens && !emit_span.empty() && !on_tokens(emit_span)) {
-            hit_cancel = true;
-        }
         const bool hit_len = stats.generated_tokens >= max_new_tokens;
         const bool hit_ctx = (round_pos + emit_n) >= state_->max_ctx;
-        const bool terminal = hit_cancel || hit_stop || hit_len || hit_ctx;
-        const int keep_acc = terminal ? std::max(0, emit_n - 1) : keep_round_acc;
+        const bool pre_terminal = cancel.is_requested() || hit_stop || hit_len || hit_ctx;
+        // keep_acc is invariant to the on_tokens result: a callback cancel truncates at
+        // emit_n-1 == keep_round_acc when no stop/len truncation already applied, so the
+        // deferred commit can launch before the callback and overlap its host time.
+        const int keep_acc = pre_terminal ? std::max(0, emit_n - 1) : keep_round_acc;
 
+        const auto rollback_t0 = PhaseClock::now();
         if (is_wide) {
             commit_wide_deferred(wide_stash, keep_acc + 1, round_pos);
+            round_rollback_ms = phase_ms(rollback_t0, PhaseClock::now());
+            phases.replay_ms += round_rollback_ms;
+            phases.replay_rounds += 1;
+            phases.replay_tokens += keep_acc + 1;
         } else if (is_tree) {
             if (keep_acc < accepted) {
                 *state_->host_commit_count_pinned = keep_acc + 1;
@@ -788,7 +1031,7 @@ SpecStats Qwen4Runtime::run_spec_decode(
                                            state_->host_commit_count_pinned, sizeof(int32_t),
                                            cudaMemcpyHostToDevice, stream_.get()));
             }
-            if (!terminal && state_->aux_stream) {
+            if (!pre_terminal && state_->aux_stream) {
                 if (need_dflash_taps && state_->dev_taps != nullptr && keep_acc + 1 > 1) {
                     kernels_q4::compact_rows_u16(state_->dev_taps, num_taps_ * model_.hidden,
                                                  state_->dev_tree_commit, stream_.get());
@@ -802,8 +1045,32 @@ SpecStats Qwen4Runtime::run_spec_decode(
             } else {
                 commit_decode_tree(keep_acc + 1, round_pos, need_dflash_taps);
             }
+            round_rollback_ms = phase_ms(rollback_t0, PhaseClock::now());
+            phases.rollback_ms += round_rollback_ms;
         } else {
             commit_decode_deferred(keep_acc + 1, nullptr, nullptr, round_pos);
+            round_rollback_ms = phase_ms(rollback_t0, PhaseClock::now());
+            phases.rollback_ms += round_rollback_ms;
+        }
+        bool hit_cancel = cancel.is_requested();
+        if (on_tokens && !emit_span.empty() && !on_tokens(emit_span)) {
+            hit_cancel = true;
+        }
+        const bool terminal = pre_terminal || hit_cancel;
+        if (route_recorder_ != nullptr) {
+            RouteRecorder::RoundMeta rm{};
+            rm.request_id = route_recorder_->request_id;
+            rm.pos = round_pos;
+            rm.width = is_wide ? 0 : (is_tree ? k_max_decode_m : k_draft + 1);
+            rm.k_draft = k_draft;
+            rm.accepted = accepted;
+            rm.next_tok = next_tok;
+            rm.wide = is_wide ? 1 : 0;
+            rm.anchor = anchor;
+            for (int i = 0; i < std::min(k_draft, k_max_decode_m - 1); ++i) {
+                rm.draft[i] = batch_tokens[static_cast<std::size_t>(i + 1)];
+            }
+            route_recorder_->meta.push_back(rm);
         }
         for (int i = 0; i <= keep_acc; ++i) {
             state_->token_history.push_back(batch_tokens[static_cast<std::size_t>(i)]);
@@ -812,6 +1079,8 @@ SpecStats Qwen4Runtime::run_spec_decode(
         state_->cur_pos = pos;
 
         if (terminal) {
+            phases.host_gap_ms += phase_ms(accept_t1, PhaseClock::now());
+            flush_pending_tree_commit();
             drafter.finish_round(
                 std::span<const int32_t>(committed.data(), static_cast<std::size_t>(keep_acc)),
                 nullptr, round_taps_ptr, round_pos + 1, stream_.get());
@@ -828,6 +1097,17 @@ SpecStats Qwen4Runtime::run_spec_decode(
             std::span<const int32_t>(committed.data(), static_cast<std::size_t>(round_len)),
             stream_.get());
         anchor = committed[static_cast<std::size_t>(round_len - 1)];
+        phases.host_gap_ms += phase_ms(accept_t1, PhaseClock::now());
+        if (!is_wide && !is_tree && bandit_on && k_draft > 0) {
+            const double round_ms = round_draft_ms + round_verify_ms + round_rollback_ms;
+            const float reward =
+                round_ms > 0.0 ? static_cast<float>(accepted + 1) / static_cast<float>(round_ms)
+                               : 0.0f;
+            drafter.set_step_cost_ratio(width_bandit.on_round(reward));
+        } else if (aimd_on && !is_wide && !is_tree) {
+            width_aimd.on_round(k_draft, accepted, round_verify_ms);
+            drafter.set_step_cost_ratio(width_aimd.mult);
+        }
         sync_tree_mode(supports_tree_verify &&
                        !(constraint != nullptr && constraint->is_active()));
         prop = drafter.advance(
@@ -836,6 +1116,7 @@ SpecStats Qwen4Runtime::run_spec_decode(
             stream_.get());
     }
 
+    stats.round_phases = phases;
     return stats;
 }
 

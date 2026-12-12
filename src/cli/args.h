@@ -126,7 +126,11 @@ struct EngineFlags {
     std::string draft_shortlist;
     std::string suffix_corpus;
     double min_confidence = 0.8;
+    double step_cost_ratio = -1.0;
+    bool adaptive_width = false;
+    bool width_bandit = false;
     int draft_tokens = 7;
+    int draft_ring = 0;
     std::string embed_host;
     std::string kv_grow;
     std::string vision;
@@ -206,6 +210,7 @@ struct ValidateFlags {
     int gen_tokens = 0;
     double temperature = 0.0;
     bool generate_mode = false;
+    bool capture_golden = false;
     int path_tokens = 0;
     double tie_margin = 0.5;
     double max_gap_rate = -1.0;

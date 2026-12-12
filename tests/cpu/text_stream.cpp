@@ -547,12 +547,20 @@ void test_qwen_render(const ChatFormat& fmt) {
     SEPPIA_TEST_EQ(on.text, "<|im_start|>system\nReasoning effort is set to high.<|im_end|>\n<|im_start|>user\nhi<|im_end|>\n"
                             "<|im_start|>assistant\n<think>");
     SEPPIA_TEST_CHECK(on.prefill_ids == std::vector<int32_t>{*fmt.tokenizer().token_id("<think>")});
+    SEPPIA_TEST_CHECK(on.gen_prompt_tokens > 0 && on.gen_prompt_tokens < on.ids.size());
+    SEPPIA_TEST_EQ(fmt.decode(std::span<const int32_t>(on.ids).subspan(on.ids.size() - on.gen_prompt_tokens)),
+                   "<|im_start|>assistant\n<think>");
+    SEPPIA_TEST_EQ(fmt.decode(std::span<const int32_t>(on.ids).first(on.ids.size() - on.gen_prompt_tokens)),
+                   "<|im_start|>system\nReasoning effort is set to high.<|im_end|>\n<|im_start|>user\nhi<|im_end|>\n");
 
     opts.enable_thinking = false;
     const RenderedPrompt off = fmt.render(OJson::array({{{"role", "user"}, {"content", "hi"}}}), OJson(), opts);
     SEPPIA_TEST_EQ(off.text, "<|im_start|>system\nReasoning effort is set to off.<|im_end|>\n<|im_start|>user\nhi<|im_end|>\n"
                              "<|im_start|>assistant\n<think></think>");
     SEPPIA_TEST_CHECK(off.prefill_ids == fmt.no_thinking_prefill());
+    SEPPIA_TEST_CHECK(off.gen_prompt_tokens > on.gen_prompt_tokens);
+    SEPPIA_TEST_EQ(fmt.decode(std::span<const int32_t>(off.ids).subspan(off.ids.size() - off.gen_prompt_tokens)),
+                   "<|im_start|>assistant\n<think></think>");
 
     ChatOptions low;
     low.reasoning_effort = "minimal";
@@ -688,6 +696,10 @@ void test_custom_chat_dialect() {
         fmt.render(nlohmann::ordered_json{{{"role", "user"}, {"content", "ping"}}}, nullptr, opts);
     SEPPIA_TEST_EQ(rendered.text, std::string("ping<|bot|><|say|>"));
     SEPPIA_TEST_CHECK(rendered.prefill_ids == fmt.no_thinking_prefill());
+    SEPPIA_TEST_EQ(rendered.gen_prompt_tokens, 2);
+    const RenderedPrompt thinking_on =
+        fmt.render(nlohmann::ordered_json{{{"role", "user"}, {"content", "ping"}}}, nullptr, {});
+    SEPPIA_TEST_EQ(thinking_on.gen_prompt_tokens, 0);
 
     const auto spec = fmt.grammar_spec();
     SEPPIA_TEST_CHECK(spec.trigger_token.has_value());

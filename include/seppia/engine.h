@@ -80,6 +80,7 @@ struct Prompt {
     std::span<const int32_t> ids;
     std::span<const PromptImage> images;
     int checkpoint_split = 0;
+    std::size_t gen_prompt_tokens = 0;
 };
 
 enum class ReuseMode : uint8_t {

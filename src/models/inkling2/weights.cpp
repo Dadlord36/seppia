@@ -26,6 +26,7 @@
 #include <optional>
 #include <stdexcept>
 #include <string>
+#include <thread>
 #include <unordered_set>
 #include <vector>
 
@@ -85,21 +86,37 @@ class Loader {
     const std::unordered_set<std::string>& lora_applied_targets() const noexcept {
         return lora_applied_;
     }
+    void set_expert_cache(int slots, std::vector<cuda::PinnedHost>* pinned) noexcept {
+        cache_slots_ = slots;
+        expert_pinned_ = pinned;
+    }
+    int cache_slots() const noexcept { return cache_slots_; }
 
     std::string tensor_name(TensorRole role, int layer = -1) const {
         return is_gguf_ ? gguf_name(role, layer) : safetensors_name(role, layer);
     }
 
+    std::string resolved_name(TensorRole role, int layer = -1) const {
+        std::string primary = tensor_name(role, layer);
+        if (!is_gguf_) return primary;
+        if (bundle_.find(primary) != nullptr) return primary;
+        if (const auto alt = gguf_alt_name(role, layer);
+            alt.has_value() && bundle_.find(*alt) != nullptr) {
+            return *alt;
+        }
+        return primary;
+    }
+
     const checkpoint::TensorInfo* find_role(TensorRole role, int layer = -1) const {
-        return bundle_.find(tensor_name(role, layer));
+        return bundle_.find(resolved_name(role, layer));
     }
 
     const checkpoint::TensorInfo& require_role(TensorRole role, int layer = -1) const {
-        return bundle_.require(tensor_name(role, layer));
+        return bundle_.require(resolved_name(role, layer));
     }
 
     std::vector<float> host_f32(TensorRole role, int layer = -1) const {
-        return bundle_.read_f32(tensor_name(role, layer));
+        return bundle_.read_f32(resolved_name(role, layer));
     }
 
     ~Loader() noexcept {
@@ -444,13 +461,91 @@ class Loader {
             SEPPIA_CHECK(copy_rows >= static_cast<std::size_t>(pad_unembed ? k_vocab_unpadded : rows),
                          "weights: quantized dense matrix has too few rows");
             if (!use_lora) {
-                const std::size_t dst_bytes = static_cast<std::size_t>(rows) * *need_row;
-                void* d = heap_.alloc(dst_bytes, 256);
-                if (copy_rows < static_cast<std::size_t>(rows)) {
-                    CUDA_CHECK(cudaMemsetAsync(d, 0, dst_bytes, stream_));
+                if (*fmt == weights::DenseFormat::q8_0) {
+                    const bool want_row_quant =
+                        (pad_unembed || role == TensorRole::attn_wo) &&
+                        (req_fmt == weights::DenseFormat::int8 ||
+                         req_fmt == weights::DenseFormat::fp8);
+                    if (want_row_quant) {
+                        if (auto hit = try_load_cached(role, layer, rows, cols, req_fmt)) return *hit;
+                        weights::Dense d = alloc_row_quant(req_fmt, rows, cols);
+                        if (copy_rows < static_cast<std::size_t>(rows)) {
+                            CUDA_CHECK(cudaMemsetAsync(const_cast<void*>(d.data), 0,
+                                                       static_cast<std::size_t>(rows) * cols, stream_));
+                            CUDA_CHECK(cudaMemsetAsync(const_cast<void*>(d.scales), 0,
+                                                       static_cast<std::size_t>(rows) * sizeof(float),
+                                                       stream_));
+                        }
+                        const std::size_t slice_bytes =
+                            static_cast<std::size_t>(k_unembed_slice_rows) * cols * sizeof(uint16_t);
+                        void* stage_ptr = ensure_quant_stage(slice_bytes);
+                        std::vector<uint16_t> host_bf16(static_cast<std::size_t>(k_unembed_slice_rows) *
+                                                        cols);
+                        const unsigned nthreads =
+                            std::clamp(std::thread::hardware_concurrency(), 1u, 16u);
+                        for (std::size_t r0 = 0; r0 < copy_rows; r0 += k_unembed_slice_rows) {
+                            const std::size_t n =
+                                std::min<std::size_t>(k_unembed_slice_rows, copy_rows - r0);
+                            auto dequant_range = [&](std::size_t begin, std::size_t end) {
+                                std::vector<float> ttmp(static_cast<std::size_t>(cols));
+                                for (std::size_t r = begin; r < end; ++r) {
+                                    model::dequant_row_f32(
+                                        t.storage,
+                                        t.data + (r0 + r) * *need_row, cols, ttmp.data(), 1.0f);
+                                    for (int c = 0; c < cols; ++c) {
+                                        host_bf16[r * cols + c] =
+                                            f32_to_bf16(ttmp[static_cast<std::size_t>(c)]);
+                                    }
+                                }
+                            };
+                            if (nthreads <= 1 || n < 4096) {
+                                dequant_range(0, n);
+                            } else {
+                                std::vector<std::thread> pool;
+                                const std::size_t chunk = (n + nthreads - 1) / nthreads;
+                                for (unsigned th = 0; th < nthreads; ++th) {
+                                    const std::size_t begin = th * chunk;
+                                    const std::size_t end = std::min(n, begin + chunk);
+                                    if (begin < end) pool.emplace_back(dequant_range, begin, end);
+                                }
+                                for (std::thread& th : pool) th.join();
+                            }
+                            CUDA_CHECK(cudaMemcpyAsync(stage_ptr, host_bf16.data(),
+                                                       n * cols * sizeof(uint16_t),
+                                                       cudaMemcpyHostToDevice, stream_));
+                            quantize_rows(d, static_cast<int>(r0), stage_ptr, static_cast<int>(n));
+                        }
+                        flush();
+                        quantized_.push_back(QuantizedRecord{role, layer, d});
+                        return d;
+                    }
+                    const std::size_t qs_bytes = static_cast<std::size_t>(rows) * cols;
+                    const std::size_t total_bytes = static_cast<std::size_t>(rows) * *need_row;
+                    void* d = heap_.alloc(total_bytes, 256);
+                    auto* ds_dst = static_cast<uint8_t*>(d) + qs_bytes;
+                    if (copy_rows < static_cast<std::size_t>(rows)) {
+                        CUDA_CHECK(cudaMemsetAsync(d, 0, total_bytes, stream_));
+                    }
+                    cuda::DeviceBuffer temp_stage(
+                        math::align_up(copy_rows * *need_row, std::size_t{256}));
+                    uploader_.upload(
+                        std::array<cuda::UploadSlice, 1>{cuda::UploadSlice{
+                            t.mapped, t.file_offset, copy_rows * *need_row, temp_stage.data(),
+                            t.mapped ? nullptr : t.data}},
+                        stream_);
+                    kernels::dense::split_q8_0(temp_stage.data(), copy_rows * (cols / 32), d, ds_dst,
+                                               stream_);
+                    cuda::sync_setup(stream_);
+                    return weights::Dense{d, ds_dst, nullptr, nullptr, rows, cols, 0,
+                                          weights::DenseFormat::q8_0};
                 }
-                queue_slice(t, d, 0, copy_rows * *need_row);
-                return weights::Dense{d, nullptr, nullptr, nullptr, rows, cols, 0, *fmt};
+                    const std::size_t dst_bytes = static_cast<std::size_t>(rows) * *need_row;
+                    void* d = heap_.alloc(dst_bytes, 256);
+                    if (copy_rows < static_cast<std::size_t>(rows)) {
+                        CUDA_CHECK(cudaMemsetAsync(d, 0, dst_bytes, stream_));
+                    }
+                    queue_slice(t, d, 0, copy_rows * *need_row);
+                    return weights::Dense{d, nullptr, nullptr, nullptr, rows, cols, 0, *fmt};
             }
 
             const std::vector<lora::Factors> factors = load_lora_factors(lora_key);
@@ -710,7 +805,7 @@ class Loader {
                               weights::DenseFormat::bf16};
     }
 
-    weights::Expert load_experts(int layer) {
+    weights::Expert load_experts(int layer, kernels::moe::cache::Table* out_cache = nullptr) {
         weights::Expert ex{};
         const checkpoint::TensorInfo& w13 = require_role(TensorRole::experts_w13, layer);
         const checkpoint::TensorInfo& w2 = require_role(TensorRole::experts_w2, layer);
@@ -757,9 +852,12 @@ class Loader {
             return ex;
         }
 
+        const void* pinned_w13 = nullptr;
+        const void* pinned_w2 = nullptr;
         auto load_gguf_expert = [&](const checkpoint::TensorInfo& t, int rows, int cols,
                                     auto&& reorder_fn, const void*& out_w, const void*& out_sc,
-                                    const float*& out_fac, weights::ExpertFormat& out_fmt) {
+                                    const float*& out_fac, weights::ExpertFormat& out_fmt,
+                                    const void*& out_pinned) {
             if (t.storage == weights::Storage::nvfp4_ggml) {
                 const void* raw_ptr = model::read_cold_tensor(t, nvfp4_raw_, uploader_);
                 std::vector<uint8_t> codes(static_cast<std::size_t>(k_experts) * rows * (cols / 2));
@@ -768,8 +866,13 @@ class Loader {
                 model::upload_pair(codes.data(), codes.size(), scales.data(), scales.size(), heap_,
                                    uploader_, stream_, out_w, out_sc);
                 std::vector<float> gguf_sc;
-                const std::string sc_name = gguf_scale_name(t.name);
+                std::string sc_name = gguf_scale_name(t.name);
+                if (!bundle_.contains(sc_name) && t.name.ends_with(".weight")) {
+                    sc_name = t.name.substr(0, t.name.size() - 7) + ".scale";
+                }
                 if (bundle_.contains(sc_name)) gguf_sc = bundle_.read_f32(sc_name);
+                SEPPIA_CHECK(!gguf_sc.empty(),
+                             "weights: nvfp4 expert scale tensor missing for " + t.name);
                 std::vector<float> factors(k_experts);
                 resolve_nvfp4_factors(gguf_sc, k_experts, factors);
                 out_fac = upload_f32(factors);
@@ -783,6 +886,19 @@ class Loader {
             }
             const auto fmt = model::storage_to_expert(t.storage);
             SEPPIA_CHECK(fmt.has_value(), "weights: unsupported gguf expert format");
+            if (cache_slots_ > 0 && expert_pinned_ != nullptr) {
+                std::string err;
+                auto pinned = cuda::try_pin(t.bytes, cuda::k_default_pin_headroom_bytes, &err);
+                SEPPIA_CHECK(pinned.has_value() && pinned->device_ptr() != nullptr,
+                             "weights: insufficient pinned host RAM for expert cache: " + err);
+                expert_pinned_->push_back(std::move(*pinned));
+                cuda::PinnedHost& ph = expert_pinned_->back();
+                uploader_.read_host(ph.data(), t.mapped, t.file_offset, t.bytes, t.data);
+                out_w = ph.device_ptr();
+                out_pinned = out_w;
+                out_fmt = *fmt;
+                return;
+            }
             out_w = raw_upload(t);
             out_fmt = *fmt;
         };
@@ -795,13 +911,34 @@ class Loader {
             [](const void* src, uint8_t* codes, uint8_t* scales) {
                 reorder_nvfp4_gate_up_experts(src, k_experts, k_inter, k_hidden, codes, scales);
             },
-            ex.w13, ex.w13_scale, ex.w13_factor, ex.w13_format);
+            ex.w13, ex.w13_scale, ex.w13_factor, ex.w13_format, pinned_w13);
         load_gguf_expert(
             w2, k_hidden, k_inter,
             [](const void* src, uint8_t* codes, uint8_t* scales) {
                 reorder_nvfp4_down_experts(src, k_experts, k_hidden, k_inter, codes, scales);
             },
-            ex.w2, ex.w2_scale, ex.w2_factor, ex.w2_format);
+            ex.w2, ex.w2_scale, ex.w2_factor, ex.w2_format, pinned_w2);
+        if (pinned_w13 != nullptr && pinned_w2 != nullptr && out_cache != nullptr) {
+            namespace cache = kernels::moe::cache;
+            const int slots = cache_slots_;
+            SEPPIA_CHECK(w13.bytes % static_cast<std::size_t>(k_experts) == 0 &&
+                             w2.bytes % static_cast<std::size_t>(k_experts) == 0,
+                         "weights: cached expert tensor not divisible by expert count");
+            const std::size_t stride13 = w13.bytes / static_cast<std::size_t>(k_experts);
+            const std::size_t stride2 = w2.bytes / static_cast<std::size_t>(k_experts);
+            cache::Table t =
+                cache::bind(heap_.alloc(cache::bytes(k_experts, slots), 256), k_experts, slots);
+            void* dst13 = heap_.alloc(static_cast<std::size_t>(slots) * stride13, 256);
+            void* dst2 = heap_.alloc(static_cast<std::size_t>(slots) * stride2, 256);
+            t.planes[t.plane_count++] = cache::Plane{static_cast<const std::byte*>(pinned_w13),
+                                                     static_cast<std::byte*>(dst13), stride13};
+            t.planes[t.plane_count++] = cache::Plane{static_cast<const std::byte*>(pinned_w2),
+                                                     static_cast<std::byte*>(dst2), stride2};
+            ex.w13 = dst13;
+            ex.w2 = dst2;
+            cache::seed(t, stream_);
+            *out_cache = t;
+        }
         return ex;
     }
 
@@ -842,6 +979,8 @@ class Loader {
     const qcache::Archive* qcache_ = nullptr;
     const lora::Stack* lora_ = nullptr;
     bool is_gguf_ = false;
+    int cache_slots_ = 0;
+    std::vector<cuda::PinnedHost>* expert_pinned_ = nullptr;
     std::vector<cuda::UploadSlice> pending_;
     model::HostStage host_stage_;
     cuda::DeviceBuffer quant_stage_;
@@ -930,7 +1069,22 @@ Layer load_layer_impl(Loader& ld, int l, const weights::Policy& policy) {
 
     layer.q_scale = ld.f32(TensorRole::attn_q_scale, l, k_q_heads * k_head_dim);
     layer.r_scale = ld.f32(TensorRole::attn_r_scale, l, k_q_heads * k_d_rel);
-    layer.rel_proj = ld.f32(TensorRole::attn_rel_proj, l, k_d_rel * k_rel_extent);
+    if (ld.is_gguf()) {
+        // GGUF stores rel bias [extent][d_rel]; kernels index [d_rel][extent].
+        const std::vector<float> rp = ld.host_f32(TensorRole::attn_rel_proj, l);
+        SEPPIA_CHECK(rp.size() == static_cast<std::size_t>(k_d_rel) * k_rel_extent,
+                     "weights: rel_proj numel mismatch");
+        std::vector<float> rt(rp.size());
+        for (int d = 0; d < k_d_rel; ++d) {
+            for (int p = 0; p < k_rel_extent; ++p) {
+                rt[static_cast<std::size_t>(d) * k_rel_extent + p] =
+                    rp[static_cast<std::size_t>(p) * k_d_rel + d];
+            }
+        }
+        layer.rel_proj = ld.upload_f32(rt);
+    } else {
+        layer.rel_proj = ld.f32(TensorRole::attn_rel_proj, l, k_d_rel * k_rel_extent);
+    }
 
     if (layer.full) {
         layer.k_static = ld.f32(TensorRole::attn_k_sconv_static, l, k_conv_k * k_kv_dim);
@@ -1003,7 +1157,7 @@ Layer load_layer_impl(Loader& ld, int l, const weights::Policy& policy) {
                                                    l);
     }
 
-    layer.experts = ld.load_experts(l);
+    layer.experts = ld.load_experts(l, &layer.expert_cache);
     layer.experts_lora = ld.load_experts_lora(l);
     ld.flush();
     return layer;
@@ -1022,7 +1176,8 @@ uint64_t compute_model_hash(const checkpoint::Bundle& bundle, const weights::Pol
 
 std::unique_ptr<Weights> load_weights(
     const std::filesystem::path& model_path, const weights::Policy& policy, Stream stream,
-    std::span<const std::pair<std::filesystem::path, float>> loras) {
+    std::span<const std::pair<std::filesystem::path, float>> loras, std::size_t vram_budget_bytes,
+    int cap_ctx_tokens) {
     const checkpoint::Bundle bundle(model_path);
     std::string gguf_arch;
     if (bundle.container() == weights::Container::gguf) {
@@ -1077,6 +1232,58 @@ std::unique_ptr<Weights> load_weights(
         ld.set_lora(lora_stack.get());
     }
 
+    if (bundle.container() == weights::Container::gguf && loras.empty()) {
+        std::size_t expert_bytes = 0;
+        bool experts_found = true;
+        for (int l = 0; l < k_layers && experts_found; ++l) {
+            const checkpoint::TensorInfo* w13 = ld.find_role(TensorRole::experts_w13, l);
+            const checkpoint::TensorInfo* w2 = ld.find_role(TensorRole::experts_w2, l);
+            if (w13 == nullptr || w2 == nullptr) {
+                experts_found = false;
+                break;
+            }
+            expert_bytes += w13->bytes + w2->bytes;
+        }
+        if (experts_found && expert_bytes > 0) {
+            std::size_t nonexpert_bytes = 0;
+            for (const std::string_view name : bundle.names()) {
+                if (name.find("_exps") != std::string_view::npos) continue;
+                const checkpoint::TensorInfo* info = bundle.find(name);
+                if (info != nullptr) nonexpert_bytes += info->bytes;
+            }
+            std::size_t free_vram = 0;
+            std::size_t total_vram = 0;
+            if (cudaMemGetInfo(&free_vram, &total_vram) != cudaSuccess) {
+                (void)cudaGetLastError();
+                free_vram = 0;
+            }
+            const std::size_t budget = vram_budget_bytes > 0
+                                           ? std::min(vram_budget_bytes, free_vram)
+                                           : free_vram;
+            const std::size_t kv_est = static_cast<std::size_t>(std::max(cap_ctx_tokens, 0)) *
+                                       static_cast<std::size_t>(k_full_visits) *
+                                       static_cast<std::size_t>(k_kv_dim) * 2;
+            const std::size_t margin = (std::size_t{3} << 30) + nonexpert_bytes / 8;
+            const std::size_t resident_need = expert_bytes + nonexpert_bytes + kv_est + margin;
+            if (budget > 0 && resident_need > budget) {
+                const std::size_t per_slot = expert_bytes / static_cast<std::size_t>(k_experts);
+                const std::size_t fixed_need = nonexpert_bytes + kv_est + margin;
+                const std::size_t avail = budget > fixed_need ? budget - fixed_need : 0;
+                int slots = per_slot > 0 ? static_cast<int>(avail / per_slot) : 0;
+                slots = std::clamp(slots, 64, k_experts - 1);
+                ld.set_expert_cache(slots, &w->expert_pinned);
+                w->expert_cache_slots = slots;
+                char msg[256];
+                std::snprintf(
+                    msg, sizeof(msg),
+                    "inkling2: expert host-cache %d/%d slots x %d layers (%.2f GiB pinned host)",
+                    slots, k_experts, k_layers,
+                    static_cast<double>(expert_bytes) / static_cast<double>(std::size_t{1} << 30));
+                log::info(msg);
+            }
+        }
+    }
+
     log::progress("load", "done=0 total=" + std::to_string(k_layers) + " label=weights");
     for (int l = 0; l < k_layers; ++l) {
         const auto lu = static_cast<std::size_t>(l);
@@ -1090,21 +1297,35 @@ std::unique_ptr<Weights> load_weights(
     }
 
     {
-        const std::vector<float> q = ld.host_f32(TensorRole::loop_cross_pass_queries);
-        const std::vector<float> kv = ld.host_f32(TensorRole::loop_cross_pass_kv_queries);
-        const std::size_t n = q.size() / (2 * k_hidden);
-        SEPPIA_CHECK(n == k_loop_end - k_loop_start && kv.size() == q.size(),
-                     "weights: cross-pass message queries shape mismatch");
-        std::vector<float> mq(n * 4 * k_hidden);
-        for (std::size_t i = 0; i < n; ++i) {
-            const float* rows[4] = {
-                &q[(2 * i) * k_hidden],
-                &kv[(2 * i) * k_hidden],
-                &kv[(2 * i + 1) * k_hidden],
-                &q[(2 * i + 1) * k_hidden],
-            };
-            for (std::size_t j = 0; j < 4; ++j) {
-                std::copy(rows[j], rows[j] + k_hidden, mq.begin() + (i * 4 + j) * k_hidden);
+        std::vector<float> mq;
+        if (ld.find_role(TensorRole::loop_cross_pass_queries) != nullptr) {
+            const std::vector<float> q = ld.host_f32(TensorRole::loop_cross_pass_queries);
+            const std::vector<float> kv = ld.host_f32(TensorRole::loop_cross_pass_kv_queries);
+            const std::size_t n = q.size() / (2 * k_hidden);
+            SEPPIA_CHECK(n == k_loop_end - k_loop_start && kv.size() == q.size(),
+                         "weights: cross-pass message queries shape mismatch");
+            mq.resize(n * 4 * k_hidden);
+            for (std::size_t i = 0; i < n; ++i) {
+                const float* rows[4] = {
+                    &q[(2 * i) * k_hidden],
+                    &kv[(2 * i) * k_hidden],
+                    &kv[(2 * i + 1) * k_hidden],
+                    &q[(2 * i + 1) * k_hidden],
+                };
+                for (std::size_t j = 0; j < 4; ++j) {
+                    std::copy(rows[j], rows[j] + k_hidden, mq.begin() + (i * 4 + j) * k_hidden);
+                }
+            }
+        } else {
+            const std::size_t n = static_cast<std::size_t>(k_loop_end - k_loop_start);
+            mq.reserve(n * 4 * k_hidden);
+            for (int l = k_loop_start; l < k_loop_end; ++l) {
+                const std::string name =
+                    "blk." + std::to_string(l) + ".loop_msg_query.weight";
+                const std::vector<float> vals = ld.bundle().read_f32(name);
+                SEPPIA_CHECK(vals.size() == 4 * static_cast<std::size_t>(k_hidden),
+                             "weights: per-layer loop message query shape mismatch");
+                mq.insert(mq.end(), vals.begin(), vals.end());
             }
         }
         w->message_queries = ld.upload_f32(mq);

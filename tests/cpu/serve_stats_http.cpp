@@ -1,5 +1,6 @@
 #include "core/log.h"
 #include "engine/fake.h"
+#include "image/image.h"
 #include "serve/protocol.h"
 #include "serve/http.h"
 #include "text/chat.h"
@@ -404,6 +405,151 @@ void test_max_images_truncation() {
         rejected_disabled = true;
     }
     SEPPIA_TEST_CHECK(rejected_disabled);
+}
+
+std::string to_base64_for_test(const std::vector<std::uint8_t>& bytes) {
+    static constexpr char k_alphabet[] =
+        "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    std::string out;
+    std::size_t i = 0;
+    for (; i + 2 < bytes.size(); i += 3) {
+        const unsigned v =
+            (unsigned(bytes[i]) << 16) | (unsigned(bytes[i + 1]) << 8) | unsigned(bytes[i + 2]);
+        out += {k_alphabet[v >> 18], k_alphabet[(v >> 12) & 63], k_alphabet[(v >> 6) & 63],
+                k_alphabet[v & 63]};
+    }
+    if (i + 1 == bytes.size()) {
+        const unsigned v = unsigned(bytes[i]) << 16;
+        out += {k_alphabet[v >> 18], k_alphabet[(v >> 12) & 63], '=', '='};
+    } else if (i + 2 == bytes.size()) {
+        const unsigned v = (unsigned(bytes[i]) << 16) | (unsigned(bytes[i + 1]) << 8);
+        out += {k_alphabet[v >> 18], k_alphabet[(v >> 12) & 63], k_alphabet[(v >> 6) & 63], '='};
+    }
+    return out;
+}
+
+std::string make_bmp_data_uri(int width, int height, std::uint8_t seed) {
+    const int row_bytes = ((width * 3 + 3) / 4) * 4;
+    const std::size_t pixel_bytes = static_cast<std::size_t>(row_bytes) * height;
+    const std::size_t file_bytes = 54 + pixel_bytes;
+    std::vector<std::uint8_t> bmp(file_bytes, 0);
+    bmp[0] = 'B';
+    bmp[1] = 'M';
+    auto put32 = [&](std::size_t off, std::uint32_t v) {
+        for (int i = 0; i < 4; ++i) bmp[off + i] = std::uint8_t(v >> (8 * i));
+    };
+    put32(2, static_cast<std::uint32_t>(file_bytes));
+    put32(10, 54);
+    put32(14, 40);
+    put32(18, static_cast<std::uint32_t>(width));
+    put32(22, static_cast<std::uint32_t>(height));
+    bmp[26] = 1;
+    bmp[28] = 24;
+    put32(34, static_cast<std::uint32_t>(pixel_bytes));
+    for (int y = 0; y < height; ++y) {
+        std::uint8_t* row = bmp.data() + 54 + static_cast<std::size_t>(y) * row_bytes;
+        for (int x = 0; x < width; ++x) {
+            row[x * 3 + 0] = std::uint8_t(seed + x);
+            row[x * 3 + 1] = std::uint8_t(seed + y);
+            row[x * 3 + 2] = seed;
+        }
+    }
+    return "data:image/bmp;base64," + to_base64_for_test(bmp);
+}
+
+int64_t prompt_image_tokens(const serve::ChatRequest& req) {
+    int64_t total = 0;
+    for (const PromptImage& img : req.images) {
+        total += image::tokens(img.height_px, img.width_px);
+    }
+    return total;
+}
+
+int64_t negative_id_count(const serve::ChatRequest& req) {
+    int64_t n = 0;
+    for (const int32_t id : req.prompt_ids) {
+        if (id < 0) ++n;
+    }
+    return n;
+}
+
+void test_max_total_image_tokens() {
+    const text::ChatFormat fmt = make_test_chat_format();
+    serve::ImageOptions opts;
+    opts.enabled = true;
+    opts.max_images = 16;
+    opts.limits.max_tokens = 1024;
+    opts.max_total_tokens = 1536;
+
+    const std::string uri = make_bmp_data_uri(1280, 1280, 7);
+    const image::Image probe = image::decode_data_uri(uri, opts.limits);
+    SEPPIA_TEST_EQ(probe.tokens(), 1024);
+    // Precondition (sensitivity): 3 images at the per-image cap exceed the
+    // total cap, which made expand_images throw BadRequest before the fix.
+    SEPPIA_TEST_CHECK(3 * probe.tokens() > opts.max_total_tokens);
+
+    const Json img_part = {{"type", "image_url"}, {"image_url", {{"url", uri}}}};
+    auto body_with = [&](int count) {
+        Json::array_t content;
+        content.push_back({{"type", "text"}, {"text", "describe"}});
+        for (int i = 0; i < count; ++i) content.push_back(img_part);
+        return Json{{"model", "test"},
+                    {"messages", Json::array({{{"role", "user"}, {"content", Json(content)}}})}};
+    };
+
+    {
+        const serve::ChatRequest req =
+            serve::parse_request(body_with(3), fmt, 65536, Sampling{}, opts);
+        SEPPIA_TEST_EQ(req.images.size(), std::size_t{3});
+        const int64_t total = prompt_image_tokens(req);
+        SEPPIA_TEST_CHECK(total > 0 && total <= opts.max_total_tokens);
+        SEPPIA_TEST_EQ(negative_id_count(req), total);
+        for (const PromptImage& img : req.images) {
+            SEPPIA_TEST_CHECK(img.rgb != nullptr);
+            SEPPIA_TEST_EQ(img.rgb->size(),
+                           std::size_t(img.width_px) * std::size_t(img.height_px) * 3);
+            const std::uint64_t h =
+                image::hash_pixels(img.width_px, img.height_px, *img.rgb);
+            const int count = image::tokens(img.height_px, img.width_px);
+            for (int k = 0; k < count; ++k) {
+                SEPPIA_TEST_EQ(req.prompt_ids[static_cast<std::size_t>(img.token_pos + k)],
+                               image::token_id(h, k));
+            }
+        }
+    }
+
+    {
+        serve::ImageOptions floor_opts = opts;
+        floor_opts.max_total_tokens = 128;
+        const serve::ChatRequest req =
+            serve::parse_request(body_with(3), fmt, 65536, Sampling{}, floor_opts);
+        SEPPIA_TEST_EQ(req.images.size(), std::size_t{2});
+        SEPPIA_TEST_EQ(prompt_image_tokens(req), int64_t{128});
+        SEPPIA_TEST_EQ(negative_id_count(req), int64_t{128});
+    }
+
+    {
+        serve::ImageOptions single_opts = opts;
+        single_opts.max_total_tokens = 256;
+        const serve::ChatRequest req =
+            serve::parse_request(body_with(1), fmt, 65536, Sampling{}, single_opts);
+        SEPPIA_TEST_EQ(req.images.size(), std::size_t{1});
+        const int64_t total = prompt_image_tokens(req);
+        SEPPIA_TEST_CHECK(total > 0 && total <= 256);
+        SEPPIA_TEST_EQ(negative_id_count(req), total);
+    }
+
+    {
+        serve::ImageOptions zero_opts = opts;
+        zero_opts.max_total_tokens = 0;
+        bool rejected_zero_total = false;
+        try {
+            (void)serve::parse_request(body_with(1), fmt, 65536, Sampling{}, zero_opts);
+        } catch (const serve::BadRequest&) {
+            rejected_zero_total = true;
+        }
+        SEPPIA_TEST_CHECK(rejected_zero_total);
+    }
 }
 
 void test_adversarial_http_and_sse_boundaries() {
@@ -1331,6 +1477,7 @@ int main() {
         test_http_endpoints_and_completions();
         test_queue_full_503();
         test_max_images_truncation();
+        test_max_total_image_tokens();
         test_adversarial_http_and_sse_boundaries();
         test_qwen_tool_calls_http();
         test_inkling_tool_calls_http();

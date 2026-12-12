@@ -2,6 +2,7 @@
 
 #include "core/heap.h"
 #include "core/memory.h"
+#include "kernels/moe/cache.h"
 #include "kernels/moe/moe.h"
 #include "models/inkling2/arch.h"
 #include "seppia/types.h"
@@ -14,6 +15,7 @@
 #include <memory>
 #include <span>
 #include <utility>
+#include <vector>
 
 namespace seppia::models::inkling2 {
 
@@ -52,6 +54,7 @@ struct Layer {
 
     weights::Expert experts{};
     kernels::moe::ExpertLora experts_lora{};
+    kernels::moe::cache::Table expert_cache{};
 };
 
 struct Weights {
@@ -67,10 +70,13 @@ struct Weights {
     uint64_t model_hash = 0;
     cuda::Heap heap;
     cuda::MappedHost embed_host;
+    std::vector<cuda::PinnedHost> expert_pinned;
+    int expert_cache_slots = 0;
 };
 
 std::unique_ptr<Weights> load_weights(
     const std::filesystem::path& model_path, const weights::Policy& policy, Stream stream,
-    std::span<const std::pair<std::filesystem::path, float>> loras = {});
+    std::span<const std::pair<std::filesystem::path, float>> loras = {},
+    std::size_t vram_budget_bytes = 0, int cap_ctx_tokens = 65536);
 
 }

@@ -239,9 +239,21 @@ Options options_from_env(Options base) {
         base.drafter.min_confidence = parse::number<float>("SEPPIA_MIN_CONFIDENCE", v, v);
         base.drafter.min_confidence_explicit = true;
     }
+    if (const std::string v = env::str("SEPPIA_STEP_COST_RATIO"); !v.empty()) {
+        base.drafter.step_cost_ratio = parse::number<float>("SEPPIA_STEP_COST_RATIO", v, v);
+    }
+    if (!env::str("SEPPIA_ADAPTIVE_WIDTH").empty()) {
+        base.drafter.adaptive_width = parse_env_bool("SEPPIA_ADAPTIVE_WIDTH");
+    }
+    if (!env::str("SEPPIA_WIDTH_BANDIT").empty()) {
+        base.drafter.width_bandit = parse_env_bool("SEPPIA_WIDTH_BANDIT");
+    }
     if (const std::string v = env::str("SEPPIA_DRAFT_TOKENS"); !v.empty()) {
         base.drafter.max_tokens = parse::number<int>("SEPPIA_DRAFT_TOKENS", v, v);
         base.drafter.max_tokens_explicit = true;
+    }
+    if (const std::string v = env::str("SEPPIA_DRAFT_RING"); !v.empty()) {
+        base.drafter.ring_tokens = parse::number<int>("SEPPIA_DRAFT_RING", v, v);
     }
     if (const std::string v = env::str("SEPPIA_EMBED_HOST"); !v.empty()) {
         if (parse::ascii_lower(v) == "auto") {
@@ -346,8 +358,17 @@ void validate_options(const Options& options) {
         options.drafter.min_confidence < 0.0f || options.drafter.min_confidence > 1.0f) {
         throw std::invalid_argument("drafter.min_confidence must be in [0, 1]");
     }
+    if (options.drafter.step_cost_ratio != -1.0f &&
+        (!std::isfinite(options.drafter.step_cost_ratio) ||
+         options.drafter.step_cost_ratio < 0.0f || options.drafter.step_cost_ratio > 2.0f)) {
+        throw std::invalid_argument(
+            "drafter.step_cost_ratio must be -1 (auto) or in [0, 2]");
+    }
     if (options.drafter.max_tokens < 1 || options.drafter.max_tokens > k_max_draft_tokens) {
         throw std::invalid_argument("drafter.max_tokens must be in [1, 16]");
+    }
+    if (options.drafter.ring_tokens < 0) {
+        throw std::invalid_argument("drafter.ring_tokens must be >= 0 (0 = checkpoint default)");
     }
     if (options.tier.min_park_tokens < 0) {
         throw std::invalid_argument("tier.min_park_tokens must be non-negative");

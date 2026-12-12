@@ -8,6 +8,8 @@
 
 #include <cuda_runtime.h>
 
+#include <algorithm>
+#include <cmath>
 #include <cstddef>
 #include <stdexcept>
 #include <utility>
@@ -18,6 +20,60 @@ namespace {
 constexpr std::size_t k_auto_fit_margin_bytes = std::size_t{512} << 20;
 
 }  // namespace
+
+StageMetrics compare_full_logits(std::span<const float> ref, std::span<const float> cand) {
+    if (ref.size() != cand.size() || ref.empty()) {
+        throw std::runtime_error("logit vector size mismatch");
+    }
+    double max_r = -INFINITY;
+    double max_c = -INFINITY;
+    std::size_t arg_r = 0;
+    std::size_t arg_c = 0;
+    for (std::size_t i = 0; i < ref.size(); ++i) {
+        const double vr = static_cast<double>(ref[i]);
+        const double vc = static_cast<double>(cand[i]);
+        if (vr > max_r) {
+            max_r = vr;
+            arg_r = i;
+        }
+        if (vc > max_c) {
+            max_c = vc;
+            arg_c = i;
+        }
+    }
+    double sum_r = 0.0;
+    double sum_c = 0.0;
+    for (std::size_t i = 0; i < ref.size(); ++i) {
+        sum_r += std::exp(static_cast<double>(ref[i]) - max_r);
+        sum_c += std::exp(static_cast<double>(cand[i]) - max_c);
+    }
+    const double lse_r = max_r + std::log(sum_r);
+    const double lse_c = max_c + std::log(sum_c);
+
+    StageMetrics st;
+    double sq_err = 0.0;
+    double dot = 0.0;
+    double nr = 0.0;
+    double nc = 0.0;
+    for (std::size_t i = 0; i < ref.size(); ++i) {
+        const double vr = static_cast<double>(ref[i]);
+        const double vc = static_cast<double>(cand[i]);
+        const double lp = vr - lse_r;
+        const double lq = vc - lse_c;
+        st.kl += std::exp(lp) * (lp - lq);
+        const double d = vc - vr;
+        sq_err += d * d;
+        st.max_diff = std::max(st.max_diff, std::fabs(d));
+        dot += vr * vc;
+        nr += vr * vr;
+        nc += vc * vc;
+    }
+    st.kl = std::max(0.0, st.kl);
+    st.rmse = std::sqrt(sq_err / static_cast<double>(ref.size()));
+    st.cosine = (nr > 0.0 && nc > 0.0) ? (dot / std::sqrt(nr * nc)) : 0.0;
+    st.top1 = arg_r == arg_c;
+    return st;
+}
 
 LogitsSession::LogitsSession(const Options& options) {
     CUDA_CHECK(cudaSetDevice(options.device_index));

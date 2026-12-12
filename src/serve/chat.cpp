@@ -332,7 +332,7 @@ void ChatService::complete(const httplib::Request& req, httplib::Response& res, 
 
     auto job = std::make_shared<Job>(std::move(request.prompt_ids), request.max_new_tokens,
                                      request.sampling, std::move(request.images),
-                                     request.checkpoint_split);
+                                     request.checkpoint_split, request.gen_prompt_tokens);
     if (!scheduler_.submit(job)) {
         res.set_header("Retry-After", "1");
         send_protocol_error(res, protocol, 503, "server busy: request queue is full");

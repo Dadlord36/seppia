@@ -830,10 +830,36 @@ RenderedPrompt ChatFormat::render(const Json& messages, const Json& tools, const
         appended_gen_prompt = true;
     }
     prompt.ids = encode_prompt(*data_, prompt.text);
-    if ((d.add_generation_prompt || appended_gen_prompt) && data_->turn_open_id >= 0 && prompt.ids.size() > 1) {
+    if (d.add_generation_prompt || appended_gen_prompt) {
+        try {
+            Json no_gen = context;
+            no_gen["add_generation_prompt"] = false;
+            const std::string text_no_gen = data_->chat_template.render(no_gen);
+            if (prompt.text.starts_with(text_no_gen) && text_no_gen.size() < prompt.text.size()) {
+                const std::string_view suffix =
+                    std::string_view(prompt.text).substr(text_no_gen.size());
+                const std::vector<int32_t> suffix_ids =
+                    encode_prompt(*data_, std::string(suffix));
+                const std::size_t common = suffix_ids.size() <= prompt.ids.size()
+                                               ? prompt.ids.size() - suffix_ids.size()
+                                               : 0;
+                if (!suffix_ids.empty() && suffix_ids.size() <= 16 &&
+                    suffix_ids.size() <= prompt.ids.size() &&
+                    std::equal(suffix_ids.begin(), suffix_ids.end(),
+                               prompt.ids.begin() + static_cast<std::ptrdiff_t>(common))) {
+                    prompt.gen_prompt_tokens = static_cast<int>(suffix_ids.size());
+                }
+            }
+        } catch (const TemplateError&) {
+            prompt.gen_prompt_tokens = 0;
+        }
+    }
+    if (prompt.gen_prompt_tokens == 0 && (d.add_generation_prompt || appended_gen_prompt) &&
+        data_->turn_open_id >= 0 && prompt.ids.size() > 1) {
         constexpr std::size_t k_max_gen_prompt_scan = 32;
-        const std::size_t lo =
-            prompt.ids.size() > k_max_gen_prompt_scan ? prompt.ids.size() - k_max_gen_prompt_scan : 1;
+        const std::size_t lo = prompt.ids.size() > k_max_gen_prompt_scan
+                                   ? prompt.ids.size() - k_max_gen_prompt_scan
+                                   : 1;
         for (std::size_t i = prompt.ids.size(); i-- > lo;) {
             if (prompt.ids[i] == data_->turn_open_id) {
                 prompt.gen_prompt_tokens = static_cast<int>(prompt.ids.size() - i);

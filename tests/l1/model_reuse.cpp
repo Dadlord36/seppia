@@ -85,7 +85,33 @@ int main() {
             SEPPIA_TEST_CHECK(park_out.tokens == none_out.tokens);
         }
 
-        std::printf("PASS model_reuse: %s (%zu tokens)\n",
+        const std::vector<int32_t> prompt_c = make_random_ids(205, 600);
+    const std::size_t gen_tail = 4;
+    (void)run_generate(*park_engine, prompt_c, 16, greedy, {}, gen_tail);
+    std::vector<int32_t> steer = prompt_c;
+    steer.resize(prompt_c.size() - gen_tail);
+    steer.insert(steer.end(), suffix.begin(), suffix.end());
+    const GenOut steer_out = run_generate(*park_engine, steer, 24, greedy);
+    SEPPIA_TEST_EQ(steer_out.stats.reuse, ReuseMode::checkpoint);
+    SEPPIA_TEST_EQ(steer_out.stats.reused_tokens, static_cast<int>(prompt_c.size() - gen_tail));
+
+    const std::vector<int32_t> suffix2 = make_random_ids(206, 24);
+    std::vector<int32_t> steer2 = prompt_c;
+    steer2.resize(prompt_c.size() - gen_tail);
+    steer2.insert(steer2.end(), suffix2.begin(), suffix2.end());
+    const GenOut steer2_out = run_generate(*park_engine, steer2, 24, greedy);
+    SEPPIA_TEST_EQ(steer2_out.stats.reuse, ReuseMode::parked);
+    SEPPIA_TEST_EQ(steer2_out.stats.reused_tokens, static_cast<int>(prompt_c.size() - gen_tail));
+
+    auto steer_engine = open_engine(opt);
+    const GenOut steer_ref = run_generate(*steer_engine, steer, 24, greedy);
+    SEPPIA_TEST_EQ(steer_ref.stats.reuse, ReuseMode::none);
+    if (!sealed_kv) {
+        SEPPIA_TEST_CHECK(steer_out.tokens == steer_ref.tokens);
+    }
+    steer_engine.reset();
+
+    std::printf("PASS model_reuse: %s (%zu tokens)\n",
                     sealed_kv ? "extend == checkpoint == parked (exact & prefix, seal ring-wrap)"
                               : "none == extend == checkpoint == parked (exact & prefix)",
                     ext_out.tokens.size());

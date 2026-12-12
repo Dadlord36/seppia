@@ -1,0 +1,31 @@
+{
+ "cases": [
+  {
+   "name": "chat_hash",
+   "file": "case_chat_hash.json",
+   "ablated": false,
+   "kv_format": "seal2"
+  },
+  {
+   "name": "code_lru",
+   "file": "case_code_lru.json",
+   "ablated": false,
+   "kv_format": "seal2"
+  },
+  {
+   "name": "geo_qa",
+   "file": "case_geo_qa.json",
+   "ablated": false,
+   "kv_format": "seal2"
+  },
+  {
+   "name": "math_word",
+   "file": "case_math_word.json",
+   "ablated": false,
+   "kv_format": "seal2"
+  }
+ ],
+ "dense_format": "q6_k",
+ "max_ctx": 8192,
+ "prefill_chunk": 2048
+}

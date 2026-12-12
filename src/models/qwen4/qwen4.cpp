@@ -7,6 +7,7 @@
 #include "core/log.h"
 #include "core/bump.h"
 #include "core/math.h"
+#include "core/os.h"
 #include "models/common/weight_helpers.h"
 #include "core/perf.h"
 #include "models/common/registry.h"
@@ -198,6 +199,9 @@ Qwen4Runtime::Qwen4Runtime(const RuntimeConfig& cfg, edit::Plan edit_plan)
     state_->num_full = num_full_layers(model_);
     state_->num_gdn = num_gdn_layers(model_);
     verify_widths_ = {1, 2, 3, 4, 5, 6, 7, 8};
+    if (const std::string route_log = env::str("SEPPIA_ROUTE_LOG"); !route_log.empty()) {
+        route_recorder_ = make_route_recorder(route_log, model_.num_layers);
+    }
     tap_slot_.assign(static_cast<std::size_t>(model_.num_layers), -1);
 
     weights_ = load_weights(cfg_, model_, stream_.get());
@@ -259,6 +263,24 @@ draft::SharedWeights Qwen4Runtime::shared_drafter_weights() const noexcept {
 
 bool Qwen4Runtime::has_native_mtp() const noexcept {
     return weights_ != nullptr && weights_->has_mtp_tensors;
+}
+
+bool Qwen4Runtime::experts_are_iq() const noexcept {
+    if (weights_ == nullptr) return false;
+    for (const LayerWeights& lw : weights_->layers) {
+        switch (lw.moe.experts.w13_format) {
+            case kernels::ExpertFormat::iq1_m:
+            case kernels::ExpertFormat::iq2_xxs:
+            case kernels::ExpertFormat::iq2_xs:
+            case kernels::ExpertFormat::iq2_s:
+            case kernels::ExpertFormat::iq3_xxs:
+            case kernels::ExpertFormat::iq3_s:
+                return true;
+            default:
+                break;
+        }
+    }
+    return false;
 }
 
 std::unique_ptr<draft::Drafter> Qwen4Runtime::make_native_drafter(

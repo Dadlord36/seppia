@@ -119,24 +119,121 @@ __global__ void seed_kernel(Table t) {
     if (tid == 0) *t.stats = Stats{};
 }
 
-__global__ void resize_kernel(Table t, int new_live) {
+__global__ void __launch_bounds__(k_max_experts)
+resize_kernel(Table t, int new_live) {
     const int tid = static_cast<int>(threadIdx.x);
     const int old_live = static_cast<int>(t.ctl[3]);
     if (new_live < old_live) {
-        if (tid >= new_live && tid < old_live) {
-            const int e = t.slot_expert[tid];
-            if (e >= 0) t.expert_slot[e] = -1;
-            t.slot_expert[tid] = -1;
-            t.slot_stamp[tid] = 0;
+        __shared__ int32_t sh_expert[k_max_experts];
+        __shared__ uint32_t sh_stamp[k_max_experts];
+        __shared__ int32_t sh_victim[k_max_experts];
+        __shared__ int32_t sh_pair_kept[k_max_experts];
+        __shared__ int32_t sh_pair_tail[k_max_experts];
+        __shared__ int sh_pairs;
+        for (int s = tid; s < old_live; s += static_cast<int>(blockDim.x)) {
+            sh_expert[s] = t.slot_expert[s];
+            sh_stamp[s] = t.slot_stamp[s];
+            sh_victim[s] = 0;
+        }
+        __syncthreads();
+        if (tid == 0) {
+            const int drop = old_live - new_live;
+            for (int v = 0; v < drop; ++v) {
+                int best = -1;
+                uint64_t best_key = ~uint64_t{0};
+                int best_tail = -1;
+                for (int s = 0; s < old_live; ++s) {
+                    if (sh_victim[s] != 0) continue;
+                    const uint64_t key = sh_expert[s] < 0
+                                             ? uint64_t{0}
+                                             : static_cast<uint64_t>(sh_stamp[s]) + 1;
+                    const int tail = s >= new_live ? 1 : 0;
+                    if (best < 0 || key < best_key ||
+                        (key == best_key && tail > best_tail)) {
+                        best = s;
+                        best_key = key;
+                        best_tail = tail;
+                    }
+                }
+                sh_victim[best] = 1;
+            }
+            int np = 0;
+            int kept = 0;
+            for (int s = new_live; s < old_live; ++s) {
+                if (sh_victim[s] != 0 || sh_expert[s] < 0) continue;
+                while (kept < new_live && sh_victim[kept] == 0) ++kept;
+                if (kept >= new_live) break;
+                sh_pair_kept[np] = kept;
+                sh_pair_tail[np] = s;
+                ++np;
+                ++kept;
+            }
+            sh_pairs = np;
+        }
+        __syncthreads();
+        for (int p = 0; p < sh_pairs; ++p) {
+            const int kept_slot = sh_pair_kept[p];
+            const int tail_slot = sh_pair_tail[p];
+            for (int pi = 0; pi < t.plane_count; ++pi) {
+                const Plane& pl = t.planes[pi];
+                if (pl.dst == nullptr || pl.stride_bytes == 0) continue;
+                std::byte* a = pl.dst + static_cast<std::size_t>(kept_slot) * pl.stride_bytes;
+                std::byte* b = pl.dst + static_cast<std::size_t>(tail_slot) * pl.stride_bytes;
+                for (std::size_t i = static_cast<std::size_t>(tid); i < pl.stride_bytes;
+                     i += blockDim.x) {
+                    const std::byte tmp = a[i];
+                    a[i] = b[i];
+                    b[i] = tmp;
+                }
+            }
+        }
+        __syncthreads();
+        if (tid == 0) {
+            for (int p = 0; p < sh_pairs; ++p) {
+                const int v = sh_pair_kept[p];
+                const int s = sh_pair_tail[p];
+                const int e_v = sh_expert[v];
+                const int e_s = sh_expert[s];
+                const uint32_t st_v = sh_stamp[v];
+                const uint32_t st_s = sh_stamp[s];
+                t.slot_expert[v] = e_s;
+                t.slot_stamp[v] = st_s;
+                if (e_s >= 0) t.expert_slot[e_s] = v;
+                t.slot_expert[s] = e_v;
+                t.slot_stamp[s] = st_v;
+                if (e_v >= 0) t.expert_slot[e_v] = s;
+            }
+            for (int s = 0; s < new_live; ++s) {
+                if (sh_victim[s] == 0) continue;
+                bool paired = false;
+                for (int p = 0; p < sh_pairs; ++p) {
+                    if (sh_pair_kept[p] == s) {
+                        paired = true;
+                        break;
+                    }
+                }
+                if (paired) continue;
+                const int e = t.slot_expert[s];
+                if (e >= 0) t.expert_slot[e] = -1;
+                t.slot_expert[s] = -1;
+                t.slot_stamp[s] = 0;
+            }
+            for (int s = new_live; s < old_live; ++s) {
+                const int e = t.slot_expert[s];
+                if (e >= 0) t.expert_slot[e] = -1;
+                t.slot_expert[s] = -1;
+                t.slot_stamp[s] = 0;
+            }
+            t.ctl[3] = static_cast<uint32_t>(new_live);
         }
     } else if (new_live > old_live) {
         if (tid >= old_live && tid < new_live) {
             t.slot_expert[tid] = -1;
             t.slot_stamp[tid] = 0;
         }
+        __syncthreads();
+        if (tid == 0) t.ctl[3] = static_cast<uint32_t>(new_live);
     }
-    __syncthreads();
-    if (tid == 0) t.ctl[3] = static_cast<uint32_t>(new_live);
 }
 
 __global__ void __launch_bounds__(k_max_experts)
@@ -519,6 +616,22 @@ void stage_batch(int experts, const TileDesc* miss_tiles, const int32_t* miss_n,
     CUDA_CHECK(cudaGetLastError());
     const unsigned grid = static_cast<unsigned>((sms > 0 && sms < k_fill_max_blocks) ? sms : k_fill_max_blocks);
     stage_fill_kernel<<<grid, k_fill_threads, 0, stream>>>(stage, miss_experts, start, batch_count);
+    CUDA_CHECK(cudaGetLastError());
+}
+
+__global__ void route_hit_mask_kernel(const int32_t* __restrict__ expert_slot,
+                                      const int32_t* __restrict__ idx, int n, uint8_t* __restrict__ out) {
+    const int i = static_cast<int>(blockIdx.x) * static_cast<int>(blockDim.x) +
+                  static_cast<int>(threadIdx.x);
+    if (i < n) out[i] = expert_slot[idx[i]] >= 0 ? uint8_t{1} : uint8_t{0};
+}
+
+void route_hit_mask(const Table& t, const int32_t* idx, int n, uint8_t* out_mask,
+                    cudaStream_t stream) {
+    SEPPIA_CHECK(idx != nullptr && out_mask != nullptr && t.expert_slot != nullptr && n >= 0,
+                 "moe::cache::route_hit_mask: invalid input");
+    if (n == 0) return;
+    route_hit_mask_kernel<<<(n + 255) / 256, 256, 0, stream>>>(t.expert_slot, idx, n, out_mask);
     CUDA_CHECK(cudaGetLastError());
 }
 

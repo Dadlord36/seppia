@@ -7,6 +7,7 @@
 
 #include "core/cuda_check.h"
 #include "core/check.h"
+#include "core/log.h"
 #include "core/perf.h"
 #include "seppia/kv.h"
 
@@ -206,10 +207,31 @@ Session::PrefillOutcome Session::prepare_and_prefill(const Prompt& prompt, Cance
     const std::size_t live_matched =
         can_extend ? tokens_in_state_.size() : (can_checkpoint ? checkpoint_ids_.size() : 0);
 
+    bool miss_log = false;
+    std::size_t miss_ckpt_sz = 0;
+    std::size_t miss_ckpt_common = 0;
+    std::size_t miss_tis_sz = 0;
+    std::size_t miss_tis_common = 0;
+    int miss_parked = 0;
+    if (!can_extend && !can_checkpoint && (has_checkpoint_ || !tokens_in_state_.empty())) {
+        auto common_prefix = [](std::span<const int32_t> a, std::span<const int32_t> b) {
+            const std::size_t lim = std::min(a.size(), b.size());
+            std::size_t i = 0;
+            while (i < lim && a[i] == b[i]) ++i;
+            return i;
+        };
+        miss_log = true;
+        miss_ckpt_sz = checkpoint_ids_.size();
+        miss_tis_sz = tokens_in_state_.size();
+        if (has_checkpoint_) miss_ckpt_common = common_prefix(checkpoint_ids_, ids);
+        miss_tis_common = common_prefix(tokens_in_state_, ids);
+    }
+
     std::optional<tier::PrefixMatch> parked_match;
     if (store_ != nullptr) {
         const int min_tokens = std::max(min_park_tokens_, static_cast<int>(live_matched) + 1);
         parked_match = store_->find_prefix(ids, min_tokens);
+        if (parked_match.has_value()) miss_parked = parked_match->matched_tokens;
     }
 
     int start = 0;
@@ -314,10 +336,22 @@ Session::PrefillOutcome Session::prepare_and_prefill(const Prompt& prompt, Cance
         reuse = ReuseMode::none;
     }
 
+    if (reuse == ReuseMode::none && start == 0 && miss_log) {
+        char fields[256];
+        std::snprintf(fields, sizeof(fields),
+                      "reuse miss n=%zu ckpt=%zu ckpt_common=%zu tis=%zu tis_common=%zu parked=%d",
+                      n, miss_ckpt_sz, miss_ckpt_common, miss_tis_sz, miss_tis_common, miss_parked);
+        log::info(fields);
+    }
+
     const int reused_tokens = start;
     if (static_cast<std::size_t>(start) < n) {
         const int min_split = std::max(min_park_tokens_, kv::k_seal_sink_tokens);
-        const int split = prompt.checkpoint_split;
+        const int split_from_gen =
+            prompt.gen_prompt_tokens > 0
+                ? static_cast<int>(n - std::min(prompt.gen_prompt_tokens, n - 1))
+                : 0;
+        const int split = prompt.checkpoint_split > 0 ? prompt.checkpoint_split : split_from_gen;
         bool use_split = split > 0 && static_cast<std::size_t>(split) < n && split >= min_split;
         if (use_split) {
             for (const PromptImage& img : prompt.images) {
@@ -329,6 +363,9 @@ Session::PrefillOutcome Session::prepare_and_prefill(const Prompt& prompt, Cance
         }
 
         auto save_checkpoint_at = [&](std::size_t ckpt_len) {
+            if (has_checkpoint_ && !checkpoint_parked_) {
+                (void)park_checkpoint();
+            }
             wait_pending_park();
             runtime_.save_device_checkpoint();
             if (drafter_ != nullptr) runtime_.save_drafter_checkpoint(*drafter_);

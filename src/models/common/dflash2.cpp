@@ -38,10 +38,10 @@ namespace {
 
 constexpr std::size_t k_blas_ws_bytes = std::size_t{4} << 20;
 constexpr float k_draft_temp_scale = 0.80f;
-constexpr float k_default_step_cost_ratio = 0.095f;
+constexpr float k_default_step_cost_ratio = 0.15f;
 constexpr float k_default_c0_ratio = 0.80f;
 constexpr int k_min_selector_top_k = 16;
-constexpr int k_suffix_t1_min_len = 8;
+constexpr int k_hybrid_strong_match = 16;
 
 struct DraftView {
     const Config* cfg = nullptr;
@@ -53,7 +53,6 @@ struct DraftView {
     int map_strips = 0;
     int max_tokens = 0;
     float min_confidence = 0.0f;
-    float step_cost_ratio = 0.0f;
     float c0_ratio = 0.0f;
     nn::Embedding embed{};
     nn::LmHead lm_head{};
@@ -491,8 +490,8 @@ void run_draft_graph(const DraftView& v, nn::Ctx& c) {
                                    v.params->draft_tokens, &v.params->draft_count,
                                    v.params->draft_confidences, v.min_confidence, c.stream,
                                    &v.params->top_k, &v.params->top_p, &v.params->seed,
-                                   v.params->sparse_ids, v.params->sparse_probs, v.step_cost_ratio,
-                                   v.c0_ratio);
+                                   v.params->sparse_ids, v.params->sparse_probs,
+                                   &v.params->step_cost_ratio, v.c0_ratio);
         }
     }
 }
@@ -702,11 +701,27 @@ class HybridDFlash2 final : public models::SuffixHybridMixin<DFlash2> {
         inner_.set_sampling(top_k, top_p);
     }
 
+    void set_step_cost_ratio(float multiplier) noexcept override {
+        inner_.set_step_cost_ratio(multiplier);
+    }
+
+    bool adaptive_width_enabled() const noexcept override {
+        return inner_.adaptive_width_enabled();
+    }
+
+    bool width_bandit_enabled() const noexcept override {
+        return inner_.width_bandit_enabled();
+    }
+
+    float configured_step_cost_ratio() const noexcept override {
+        return inner_.configured_step_cost_ratio();
+    }
+
     std::optional<draft::SuffixMatch> lookup_override(float temperature) const noexcept {
-        if (temperature <= 0.0f) return strong_suffix_match(0.0f);
+        (void)temperature;
         const draft::SuffixMatch m =
             suffix_.lookup(std::min(inner_.max_tokens(), draft::k_suffix_max_tokens));
-        if (m.count >= 2 && m.match_len >= k_suffix_t1_min_len) return m;
+        if (m.count >= 2 && m.match_len >= k_hybrid_strong_match) return m;
         return std::nullopt;
     }
 
@@ -739,13 +754,22 @@ class HybridDFlash2 final : public models::SuffixHybridMixin<DFlash2> {
         }
         return k;
     }
-
     int wide_draft_tokens(std::span<int32_t> out_tokens,
                           float temperature) const noexcept override {
         if (tree_mode_enabled_ && inner_.supports_tree_mode()) {
             return lookup_tree_wide(out_tokens);
         }
-        return SuffixHybridMixin::wide_draft_tokens(out_tokens, temperature);
+        if (temperature > 0.0f) return 0;
+        const int limit = std::min(wide_max_tokens_, aimd_.window_tokens());
+        const int cap = static_cast<int>(
+            std::min<std::size_t>(out_tokens.size(), static_cast<std::size_t>(limit)));
+        if (cap < draft::k_suffix_aimd_min_tokens) return 0;
+        const draft::SuffixWideMatch m =
+            suffix_.lookup_wide(out_tokens.first(static_cast<std::size_t>(cap)));
+        if (m.match_len < k_hybrid_strong_match || m.count < draft::k_suffix_aimd_min_tokens) {
+            return 0;
+        }
+        return m.count;
     }
 
     void on_wide_round(int proposed_tokens, int accepted_tokens) noexcept override {
@@ -985,13 +1009,25 @@ DFlash2::DFlash2(const draft::Settings& settings, const gpu::Facts& facts, bool 
                        std::fabs(settings.min_confidence - 0.8f) > 1e-6f)
                           ? settings.min_confidence
                           : 0.0f),
-      step_cost_ratio_((settings.min_confidence_explicit && settings.min_confidence <= 0.0f)
-                           ? 0.0f
-                           : k_default_step_cost_ratio),
+      step_cost_ratio_(settings.step_cost_ratio >= 0.0f
+                           ? settings.step_cost_ratio
+                           : ((settings.min_confidence_explicit &&
+                               settings.min_confidence <= 0.0f)
+                                  ? 0.0f
+                                  : k_default_step_cost_ratio)),
       c0_ratio_(k_default_c0_ratio),
+      adaptive_width_(settings.adaptive_width),
+      width_bandit_(settings.width_bandit),
+      bandit_ratio_(step_cost_ratio_),
       last_stream_(stream) {
     const std::filesystem::path dir = resolve_dflash2_path(settings, model_path);
     cfg_ = load_config(dir);
+    if (settings.ring_tokens > 0) {
+        SEPPIA_CHECK(settings.ring_tokens >= cfg_.block_size,
+                     "dflash2: ring_tokens must be >= block_size");
+        cfg_.sliding_window = settings.ring_tokens;
+        cfg_.use_sliding_window = true;
+    }
     ring_slots_ = cfg_.effective_ring_slots(max_ctx_tokens);
     max_tokens_ = (settings.max_tokens_explicit || settings.max_tokens != 7)
                       ? std::clamp(settings.max_tokens, 1, cfg_.num_draft_tokens())
@@ -1589,7 +1625,6 @@ void DFlash2::run_draft_pass(nn::Ctx& c, int tier_idx, bool tree_mode) const {
     dv.map_strips = st.map_strips;
     dv.max_tokens = max_tokens_;
     dv.min_confidence = min_confidence_;
-    dv.step_cost_ratio = step_cost_ratio_;
     dv.c0_ratio = c0_ratio_;
     dv.embed = {shared_.embed, shared_.embed_norm_dev, &paths_, cfg_.rms_norm_eps};
     dv.lm_head = {shared_.unembed, &facts_, &paths_, k_blas_ws_bytes};
@@ -1632,7 +1667,7 @@ void DFlash2::ensure_graph(Stream stream) {
                                     sizeof(__nv_bfloat16);
     CUDA_CHECK(cudaMemsetAsync(commit_taps_stage_dev_, 0, stage_bytes, stream));
     kernels::set_advance_params(params_dev_, 0, nullptr, cfg_.mask_token_id, cfg_.block_size, 0, 0,
-                                0.0f, stream);
+                                0.0f, stream, 0, 1.0f, 0ULL, effective_step_cost_ratio());
     for (int r = 1; r <= cfg_.block_size; ++r) {
         nn::Ctx warm = nn::Ctx::over(scratch_base_, scratch_bytes_, stream);
         run_commit_chunk(warm, commit_taps_stage_dev_, r, &params_dev_->commit_start_pos, 0);
@@ -1747,8 +1782,8 @@ void DFlash2::launch_draft(int32_t anchor_token, const int32_t* anchor_dev, int 
     suffix_hint_ = {};
     kernels::set_params(params_dev_, anchor_token, anchor_dev, cfg_.mask_token_id, cfg_.block_size,
                         static_cast<int64_t>(token_pos), eff_temp, stream, sampling_top_k_,
-                        sampling_top_p_, seed, use_tree ? tree_temp_ : 0.0f, tree_depth_decay_,
-                        tree_max_width_, hint);
+                        sampling_top_p_, seed, effective_step_cost_ratio(),
+                        use_tree ? tree_temp_ : 0.0f, tree_depth_decay_, tree_max_width_, hint);
     if (use_tree) {
         if (use_cuda_graphs_ && graph_ready_) {
             ensure_tree_graph(stream);
@@ -1862,6 +1897,7 @@ draft::Proposal DFlash2::advance(std::span<const int32_t> verified_tokens,
                                         static_cast<int64_t>(commit_start),
                                         static_cast<int64_t>(next_pos), eff_temp, stream,
                                         sampling_top_k_, sampling_top_p_, seed,
+                                        effective_step_cost_ratio(),
                                         use_tree ? tree_temp_ : 0.0f, tree_depth_decay_,
                                         tree_max_width_, hint);
         } else {
@@ -1880,6 +1916,7 @@ draft::Proposal DFlash2::advance(std::span<const int32_t> verified_tokens,
                                         cfg_.block_size, static_cast<int64_t>(commit_start),
                                         static_cast<int64_t>(next_pos), eff_temp, stream,
                                         sampling_top_k_, sampling_top_p_, seed,
+                                        effective_step_cost_ratio(),
                                         use_tree ? tree_temp_ : 0.0f, tree_depth_decay_,
                                         tree_max_width_, hint);
         }
@@ -1954,6 +1991,19 @@ void DFlash2::set_suffix_hint(int match_len, std::span<const int32_t> tokens) no
     }
 }
 
+void DFlash2::set_step_cost_ratio(float multiplier) noexcept {
+    if (width_bandit_) {
+        bandit_ratio_ = std::clamp(multiplier, 0.03f, 0.5f);
+    } else {
+        adaptive_mult_ = std::clamp(multiplier, 0.5f, 2.0f);
+    }
+}
+
+float DFlash2::effective_step_cost_ratio() const noexcept {
+    if (width_bandit_) return bandit_ratio_;
+    return adaptive_width_ ? std::clamp(step_cost_ratio_ * adaptive_mult_, 0.03f, 0.5f)
+                           : step_cost_ratio_;
+}
 void DFlash2::save_checkpoint(Stream stream) {
     last_stream_ = stream;
     CUDA_CHECK(

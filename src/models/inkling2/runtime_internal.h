@@ -25,6 +25,7 @@
 #include <cstdint>
 #include <functional>
 #include <memory>
+#include <optional>
 #include <span>
 #include <string_view>
 #include <vector>
@@ -408,6 +409,8 @@ class Inkling2Runtime final : public ModelRuntime {
     std::unique_ptr<VisionEncoder> vision_;
     draft::Drafter* drafter_ = nullptr;
     PrunedUnembed pruned_unembed_{};
+    mutable std::optional<cuda::MappedHost> embed_bf16_host_;
+    mutable weights::Dense embed_bf16_dense_{};
 
     cuda::DeviceBuffer segments_buf_;
     const int* seg_sliding_single_ = nullptr;

@@ -510,10 +510,23 @@ void add_engine_flags(ArgParser& ap, EngineFlags& f) {
     ap.advanced_option("--min-confidence", "F",
                        "minimum draft token probability threshold [0, 1] (0 disables adaptive cutoff)",
                        &f.min_confidence);
+    ap.advanced_option("--step-cost-ratio", "F",
+                       "DFlash2 adaptive width step-cost ratio [0, 2] (default: auto, 0.15)",
+                       &f.step_cost_ratio);
+    ap.advanced_flag("--adaptive-width",
+                     "DFlash2 AIMD adaptive verify width from rolling acceptance (default: off)",
+                     &f.adaptive_width);
+    ap.advanced_flag("--width-bandit",
+                     "DFlash2 bandit verify-width controller (epsilon-greedy arms, default: off)",
+                     &f.width_bandit);
     ap.advanced_option("--draft-tokens", "N",
                        "maximum speculative draft tokens per round [1, 16] "
                        "(clamped per drafter: <=7 for dspark/mtp/suffix, <=block_size-1 for dflash2)",
                        &f.draft_tokens);
+    ap.advanced_option("--draft-ring", "N",
+                       "DFlash2 token ring / sliding-window override in tokens "
+                       "(default: checkpoint value)",
+                       &f.draft_ring);
     ap.advanced_option("--draft-shortlist", "PATH", "custom uint32 draft shortlist binary for DSpark",
                        &f.draft_shortlist);
     ap.advanced_option("--ple-path", "PATH", "external PLE n-gram table checkpoint", &f.ple_path);
@@ -601,9 +614,17 @@ Options build_engine_options(const ArgParser& ap, const EngineFlags& f, bool def
         opt.drafter.min_confidence = static_cast<float>(f.min_confidence);
         opt.drafter.min_confidence_explicit = true;
     }
+    if (ap.given("--step-cost-ratio")) {
+        opt.drafter.step_cost_ratio = static_cast<float>(f.step_cost_ratio);
+    }
+    if (f.adaptive_width) opt.drafter.adaptive_width = true;
+    if (f.width_bandit) opt.drafter.width_bandit = true;
     if (ap.given("--draft-tokens")) {
         opt.drafter.max_tokens = f.draft_tokens;
         opt.drafter.max_tokens_explicit = true;
+    }
+    if (ap.given("--draft-ring")) {
+        opt.drafter.ring_tokens = f.draft_ring;
     }
     if (ap.given("--embed-host")) {
         const std::string v = parse::ascii_lower(f.embed_host);
@@ -827,6 +848,7 @@ void add_flags(ArgParser& ap, ValidateFlags& f) {
     ap.option("--temperature", "F", "sampling temperature for --gen-tokens (default: 0.0)", &f.temperature);
     ap.option("--json", "PATH", "write JSON report to PATH", &f.json_out);
     ap.flag("--generate", "compare full Engine::generate() greedy tokens", &f.generate_mode);
+    ap.flag("--capture-golden", "capture golden cases into --golden DIR from --prompts", &f.capture_golden);
     ap.option("--path", "N", "validate N-token greedy path against width-1 logits", &f.path_tokens);
     ap.option("--tie-margin", "X", "allowed logit gap on --path / --verify-path (default: 0.5)", &f.tie_margin);
     ap.option("--max-gap-rate", "R", "allowed gaps per 10,000 tokens above --tie-margin", &f.max_gap_rate);
@@ -834,7 +856,7 @@ void add_flags(ArgParser& ap, ValidateFlags& f) {
     ap.option("--max-mean-kl", "X", "mean KL limit (default: 0.01)", &f.max_mean_kl);
     ap.option("--min-top1", "F", "minimum top-1 agreement (default: 0.95)", &f.min_top1);
     ap.exclusive({"--record-logits", "--compare-logits", "--verify-path", "--gen-tokens", "--generate",
-                  "--path"});
+                  "--path", "--capture-golden"});
 }
 
 void check_flags(const ArgParser& ap, const ValidateFlags& f) {

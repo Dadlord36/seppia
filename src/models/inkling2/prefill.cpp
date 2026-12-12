@@ -268,6 +268,8 @@ void Inkling2Runtime::run_dense_prefill(nn::Ctx& c, const weights::Dense& w, con
             }
             return;
         }
+        perf::state().note("dense_prefill_fp8_failed",
+                           "fp8 dense prefill fell back to bf16 GEMM");
     } else if (try_i8) {
         auto sc = c.scope();
         const int w_pad_rows = math::align_up(w.rows, 16);
@@ -307,6 +309,8 @@ void Inkling2Runtime::run_dense_prefill(nn::Ctx& c, const weights::Dense& w, con
             }
         }
         if (ok) return;
+        perf::state().note("dense_prefill_int8_failed",
+                           "int8 dense prefill fell back to bf16 GEMM");
     }
 
     auto bf_scope = c.scope();
@@ -617,9 +621,7 @@ void Inkling2Runtime::prefill_visit_attn(
 
             at.rel = rel16.data;
             at.rel_proj = layer.rel_proj;
-            gpu::Paths attn_paths = paths;
-            attn_paths.sliding_prefill = gpu::SlidingPrefillPath::whole_chunk;
-            attn::prefill(at, cfg_.facts, attn_paths, c.stream);
+            attn::prefill(at, cfg_.facts, paths, c.stream);
         }
     }
 
@@ -686,7 +688,8 @@ void Inkling2Runtime::prefill_visit_moe(nn::Ctx& c, int v, int t_len, const Laye
     moe_layer.router_bias = layer.router_bias;
     moe_layer.facts = &cfg_.facts;
     moe_layer.paths = &paths;
-    moe_layer.prefill(c, xm, router_logits.data, moe_sum);
+    moe_layer.prefill(c, xm, router_logits.data, moe_sum, {},
+                      layer.expert_cache.is_backed() ? &layer.expert_cache : nullptr);
     if (!c.is_measuring()) {
         dense::static_conv(reinterpret_cast<const uint16_t*>(moe_sum.data), k_hidden, t_len,
                            k_hidden, layer.mlp_conv, state_->conv_mlp_at(v), y2, c.stream);

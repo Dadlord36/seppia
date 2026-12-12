@@ -15,15 +15,15 @@ constexpr int k_append_nw = 4;
 constexpr int k_append_nt = k_append_nw * 32;
 constexpr int k_score_nw = 8;
 constexpr int k_score_nt = k_score_nw * 32;
-constexpr int k_score_blocks_per_warp = 4;
+constexpr int k_score_blocks_per_warp = 8;
 constexpr int k_score_blocks_per_cta = k_score_nw * k_score_blocks_per_warp;
-constexpr int k_score_max_x_ctas = 128;
+constexpr int k_score_max_x_ctas = 512;
 constexpr int k_score_tc_nw = 4;
 constexpr int k_score_tc_nt = k_score_tc_nw * 32;
 constexpr int k_score_tc_bm = 16;
 constexpr int k_score_tc_bn = 64;
 constexpr int k_score_tc_min_m = 7;
-constexpr int k_score_tc_max_x_decode = 256;
+constexpr int k_score_tc_max_x_decode = 512;
 constexpr int k_score_tc_q_slots = 4;
 constexpr int k_score_tc_dch = k_qsa_head_dim / 8;
 constexpr int k_score_pf_nw = 8;
@@ -38,7 +38,7 @@ constexpr int k_topk_smem_eq_cap = 2048;
 constexpr int k_topk_multi_max_m = 16;
 constexpr int k_fused_topk_nt = 512;
 constexpr int k_fused_topk_nw = k_fused_topk_nt / 32;
-constexpr int k_fused_max_parts = 16;
+constexpr int k_fused_max_parts = 32;
 constexpr int k_fused_part_min_blocks = 16384;
 constexpr std::size_t k_fused_done_bytes = 128;
 constexpr std::size_t k_fused_aux_bytes_per_row =
@@ -1789,7 +1789,8 @@ void qsa_index_select(const QsaIndexSelect& args, Stream stream) {
             qsa_score_blocks_tc_prefill_kernel<<<grid, k_score_pf_nt, 0, s>>>(
                 static_cast<const uint16_t*>(args.q_idx), args.k_pool_fp8, args.m, args.q_heads,
                 args.compress_ratio, args.pos0, args.pos_dev, max_blocks, scores);
-        } else if (args.m >= k_score_tc_min_m) {
+        } else if (args.m >= k_score_tc_min_m ||
+                   max_blocks > k_fused_part_min_blocks) {
             const int grid_y = (args.m + k_score_tc_bm - 1) / k_score_tc_bm;
             const int raw_x = (grid_blocks + k_score_tc_bn - 1) / k_score_tc_bn;
             const int x_blocks =
