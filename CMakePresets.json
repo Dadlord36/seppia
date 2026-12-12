@@ -51,6 +51,15 @@
       }
     },
     {
+      "name": "sm89-ptx",
+      "inherits": "sm89",
+      "displayName": "RTX 4090 PTX-only compile check (no ptxas/SASS)",
+      "binaryDir": "${sourceDir}/build/sm89-ptx",
+      "cacheVariables": {
+        "CMAKE_CUDA_ARCHITECTURES": "89-virtual"
+      }
+    },
+    {
       "name": "sm120",
       "inherits": "dev",
       "displayName": "RTX 5090 (sm_120 / sm_120a)",
@@ -128,6 +137,13 @@
       "name": "sm89-seppia",
       "displayName": "RTX 4090 (sm_89) seppia binary only",
       "configurePreset": "sm89",
+      "targets": ["seppia"],
+      "jobs": 16
+    },
+    {
+      "name": "sm89-ptx-seppia",
+      "displayName": "PTX-only compile check (ptxas skipped, not for running)",
+      "configurePreset": "sm89-ptx",
       "targets": ["seppia"],
       "jobs": 16
     },
