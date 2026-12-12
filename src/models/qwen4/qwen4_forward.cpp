@@ -1921,6 +1921,7 @@ PrefillResult Qwen4Runtime::prefill(const PrefillRequest& req, draft::Drafter* d
         state_->cur_pos = pos0 + n;
         log::progress("prefill",
                       "done=" + std::to_string(done) + " total=" + std::to_string(total));
+        if (req.on_progress) req.on_progress(done);
     }
 
     if (has_images) {

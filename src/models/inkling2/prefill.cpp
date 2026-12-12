@@ -109,6 +109,7 @@ PrefillResult Inkling2Runtime::prefill(const PrefillRequest& req, draft::Drafter
         state_->length = req.start_pos + processed;
         log::progress("prefill",
                       "done=" + std::to_string(processed) + " total=" + std::to_string(total));
+        if (req.on_progress) req.on_progress(processed);
     }
 
     state_->save_checkpoint(scratch_->checkpoint_ptr, stream_.get());

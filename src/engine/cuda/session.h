@@ -7,6 +7,7 @@
 #include "seppia/tier.h"
 
 #include <cstddef>
+#include <functional>
 #include <cstdint>
 #include <optional>
 #include <span>
@@ -35,7 +36,10 @@ class Session {
     Session(models::ModelRuntime& runtime, draft::Drafter* drafter, tier::Store* store,
             int min_park_tokens) noexcept;
 
-    PrefillOutcome prepare_and_prefill(const Prompt& prompt, CancelToken cancel);
+    PrefillOutcome prepare_and_prefill(
+        const Prompt& prompt, CancelToken cancel,
+        const std::function<void(int reused_tokens, int done_tokens, int total_tokens)>&
+            on_progress = {});
     void note_decoded(std::span<const int32_t> materialized_tokens, bool drafter_synced);
     void forget_state() noexcept;
     bool park_checkpoint();

@@ -119,7 +119,9 @@ void Session::reset_all() {
     drafter_in_step_ = true;
 }
 
-Session::PrefillOutcome Session::prepare_and_prefill(const Prompt& prompt, CancelToken cancel) {
+Session::PrefillOutcome Session::prepare_and_prefill(
+    const Prompt& prompt, CancelToken cancel,
+    const std::function<void(int reused_tokens, int done_tokens, int total_tokens)>& on_progress) {
     const std::span<const int32_t> ids = prompt.ids;
     SEPPIA_CHECK(!ids.empty(), "Session::prepare_and_prefill: prompt is empty");
     const std::size_t n = ids.size();
@@ -280,7 +282,10 @@ Session::PrefillOutcome Session::prepare_and_prefill(const Prompt& prompt, Cance
     if (static_cast<std::size_t>(start) < n) {
         const std::size_t gen_len = std::min(prompt.gen_prompt_tokens, n - 1);
         const int boundary = static_cast<int>(n - gen_len);
+        const int prefill_total = static_cast<int>(n) - start;
+        if (on_progress) on_progress(start, 0, prefill_total);
         auto run_prefill = [&](int from, int to) {
+            const int base = from - start;
             const models::PrefillRequest req{
                 .tokens = ids.subspan(static_cast<std::size_t>(from),
                                       static_cast<std::size_t>(to - from)),
@@ -288,6 +293,12 @@ Session::PrefillOutcome Session::prepare_and_prefill(const Prompt& prompt, Cance
                 .start_pos = from,
                 .record_taps = drafter_ != nullptr && drafter_->has_taps(),
                 .cancel = cancel,
+                .on_progress = on_progress
+                                   ? std::function<void(int)>{[&on_progress, start, base,
+                                                              prefill_total](int done) {
+                                       on_progress(start, base + done, prefill_total);
+                                   }}
+                                   : std::function<void(int)>{},
             };
             return runtime_.prefill(req, drafter_);
         };

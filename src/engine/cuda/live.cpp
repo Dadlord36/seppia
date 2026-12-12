@@ -273,6 +273,24 @@ class LiveEngine final : public Engine {
             out = cached_stats_;
         }
         if (store_) out.parking = store_->stats();
+        {
+            std::lock_guard lock(progress_mu_);
+            out.progress = live_progress_;
+            if (progress_active_) {
+                const auto now = std::chrono::steady_clock::now();
+                out.progress.elapsed_s =
+                    std::chrono::duration<double>(now - progress_started_at_).count();
+                if (out.progress.phase == ProgressPhase::prefill) {
+                    out.progress.prefill_s = out.progress.elapsed_s;
+                } else if (out.progress.phase == ProgressPhase::decode) {
+                    out.progress.decode_s =
+                        std::chrono::duration<double>(now - decode_started_at_).count();
+                }
+                if (out.progress.ctx_used_tokens > 0) {
+                    out.used_ctx_tokens = out.progress.ctx_used_tokens;
+                }
+            }
+        }
         return out;
     }
 
@@ -316,9 +334,19 @@ class LiveEngine final : public Engine {
         GenerateStats stats{};
         stats.prompt_tokens = prompt_tokens;
         const auto t_req = std::chrono::steady_clock::now();
+        begin_progress(prompt_tokens);
 
         try {
-            const Session::PrefillOutcome pre = session_->prepare_and_prefill(prompt, cancel);
+            bool prefill_reported = false;
+            const Session::PrefillOutcome pre = session_->prepare_and_prefill(
+                prompt, cancel, [&](int reused, int done, int total) {
+                    prefill_reported = true;
+                    note_prefill_progress(reused, done, total);
+                });
+            if (!prefill_reported) {
+                note_prefill_progress(pre.reused_tokens, 0,
+                                      prompt_tokens - pre.reused_tokens);
+            }
             stats.reuse = pre.reuse;
             stats.reused_tokens = pre.reused_tokens;
             if (on_prefill) {
@@ -348,14 +376,18 @@ class LiveEngine final : public Engine {
             std::vector<int32_t> generated;
             generated.reserve(static_cast<std::size_t>(budget));
             auto emit_cb = [&](std::span<const int32_t> chunk) -> bool {
+                bool first_token = false;
+                std::chrono::steady_clock::time_point t_first{};
                 if (!saw_first && !chunk.empty()) {
-                    const auto t_first = std::chrono::steady_clock::now();
+                    t_first = std::chrono::steady_clock::now();
                     stats.ttft_s = std::chrono::duration<double>(t_first - t_req).count();
                     stats.prefill_s = stats.ttft_s;
                     decode_t0 = t_first;
                     saw_first = true;
+                    first_token = true;
                 }
                 generated.insert(generated.end(), chunk.begin(), chunk.end());
+                note_generated_progress(static_cast<int>(generated.size()), first_token, t_first);
                 return on_tokens ? on_tokens(chunk) : true;
             };
 
@@ -389,6 +421,7 @@ class LiveEngine final : public Engine {
             finalize_request_metrics(stats);
             return stats;
         } catch (...) {
+            finish_progress();
             session_->forget_state();
             refresh_vram_cache();
             throw;
@@ -428,6 +461,47 @@ class LiveEngine final : public Engine {
     }
 
   private:
+    void begin_progress(int prompt_tokens) {
+        std::lock_guard lock(progress_mu_);
+        live_progress_ = LiveProgress{
+            .phase = ProgressPhase::prefill,
+            .prompt_tokens = prompt_tokens,
+        };
+        progress_started_at_ = std::chrono::steady_clock::now();
+        decode_started_at_ = progress_started_at_;
+        progress_active_ = true;
+    }
+
+    void note_prefill_progress(int reused_tokens, int done_tokens, int total_tokens) {
+        std::lock_guard lock(progress_mu_);
+        if (!progress_active_) return;
+        live_progress_.reused_tokens = reused_tokens;
+        live_progress_.prefill_done_tokens = done_tokens;
+        live_progress_.prefill_total_tokens = total_tokens;
+        live_progress_.ctx_used_tokens = reused_tokens + done_tokens;
+    }
+
+    void note_generated_progress(int generated_tokens, bool first_token,
+                                 std::chrono::steady_clock::time_point first_at) {
+        std::lock_guard lock(progress_mu_);
+        if (!progress_active_) return;
+        if (first_token) {
+            live_progress_.phase = ProgressPhase::decode;
+            decode_started_at_ = first_at;
+            live_progress_.ttft_s =
+                std::chrono::duration<double>(first_at - progress_started_at_).count();
+            live_progress_.prefill_s = live_progress_.ttft_s;
+        }
+        live_progress_.generated_tokens = generated_tokens;
+        live_progress_.ctx_used_tokens = live_progress_.prompt_tokens + generated_tokens;
+    }
+
+    void finish_progress() {
+        std::lock_guard lock(progress_mu_);
+        live_progress_.phase = ProgressPhase::idle;
+        progress_active_ = false;
+    }
+
     void refresh_vram_cache() noexcept {
         std::size_t free_bytes = 0;
         std::size_t total_bytes = 0;
@@ -440,6 +514,7 @@ class LiveEngine final : public Engine {
     }
 
     void finalize_request_metrics(const GenerateStats& stats) {
+        finish_progress();
         perf::state().emit(perf::Summary{
             .kv_format = kv::name_of(kv_format_),
             .reuse_mode = name_of(stats.reuse),
@@ -469,6 +544,11 @@ class LiveEngine final : public Engine {
 
     mutable std::mutex stats_mu_;
     LiveStats cached_stats_{};
+    mutable std::mutex progress_mu_;
+    LiveProgress live_progress_{};
+    std::chrono::steady_clock::time_point progress_started_at_{};
+    std::chrono::steady_clock::time_point decode_started_at_{};
+    bool progress_active_ = false;
 };
 
 }  // namespace
