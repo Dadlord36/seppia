@@ -196,6 +196,8 @@ void Inkling2Runtime::run_dense_prefill(nn::Ctx& c, const weights::Dense& w, con
             }
             return;
         }
+        perf::state().note("dense_prefill_fp8_failed",
+                           "fp8 dense prefill fell back to bf16 GEMM");
     } else if (try_i8) {
         auto sc = c.scope();
         const int w_pad_rows = math::align_up(w.rows, 16);
@@ -250,6 +252,8 @@ void Inkling2Runtime::run_dense_prefill(nn::Ctx& c, const weights::Dense& w, con
             }
         }
         if (ok) return;
+        perf::state().note("dense_prefill_int8_failed",
+                           "int8 dense prefill fell back to bf16 GEMM");
     }
 
     auto bf_scope = c.scope();
@@ -550,9 +554,7 @@ void Inkling2Runtime::prefill_visit_attn(
 
             at.rel = rel16.data;
             at.rel_proj = layer.rel_proj;
-            gpu::Paths attn_paths = paths;
-            attn_paths.sliding_prefill = gpu::SlidingPrefillPath::whole_chunk;
-            attn::prefill(at, cfg_.facts, attn_paths, c.stream);
+            attn::prefill(at, cfg_.facts, paths, c.stream);
         }
     }
 

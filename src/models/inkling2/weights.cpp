@@ -22,6 +22,7 @@
 #include <optional>
 #include <stdexcept>
 #include <string>
+#include <thread>
 #include <vector>
 
 namespace seppia::models::inkling2 {
@@ -345,6 +346,86 @@ class Loader {
             const std::size_t copy_rows = std::min<std::size_t>(static_cast<std::size_t>(rows), src_rows);
             SEPPIA_CHECK(copy_rows >= static_cast<std::size_t>(pad_unembed ? k_vocab_unpadded : rows),
                          "weights: quantized dense matrix has too few rows");
+            if (*fmt == weights::DenseFormat::q8_0) {
+                const bool want_row_quant =
+                    (pad_unembed || role == TensorRole::attn_wo) &&
+                    (req_fmt == weights::DenseFormat::int8 ||
+                     req_fmt == weights::DenseFormat::fp8);
+                if (want_row_quant) {
+                    if (auto hit = try_load_cached(role, layer, rows, cols, req_fmt)) return *hit;
+                    weights::Dense d = alloc_row_quant(req_fmt, rows, cols);
+                    if (copy_rows < static_cast<std::size_t>(rows)) {
+                        CUDA_CHECK(cudaMemsetAsync(const_cast<void*>(d.data), 0,
+                                                   static_cast<std::size_t>(rows) * cols, stream_));
+                        CUDA_CHECK(cudaMemsetAsync(const_cast<void*>(d.scales), 0,
+                                                   static_cast<std::size_t>(rows) * sizeof(float),
+                                                   stream_));
+                    }
+                    const std::size_t slice_bytes =
+                        static_cast<std::size_t>(k_unembed_slice_rows) * cols * sizeof(uint16_t);
+                    void* stage_ptr = ensure_quant_stage(slice_bytes);
+                    std::vector<float> tmp(static_cast<std::size_t>(cols));
+                    std::vector<uint16_t> host_bf16(static_cast<std::size_t>(k_unembed_slice_rows) *
+                                                    cols);
+                    const unsigned nthreads =
+                        std::clamp(std::thread::hardware_concurrency(), 1u, 16u);
+                    for (std::size_t r0 = 0; r0 < copy_rows; r0 += k_unembed_slice_rows) {
+                        const std::size_t n =
+                            std::min<std::size_t>(k_unembed_slice_rows, copy_rows - r0);
+                        auto dequant_range = [&](std::size_t begin, std::size_t end) {
+                            std::vector<float> ttmp(static_cast<std::size_t>(cols));
+                            for (std::size_t r = begin; r < end; ++r) {
+                                model::dequant_row_f32(
+                                    t.storage,
+                                    t.data + (r0 + r) * *need_row, cols, ttmp.data(), 1.0f);
+                                for (int c = 0; c < cols; ++c) {
+                                    host_bf16[r * cols + c] =
+                                        f32_to_bf16(ttmp[static_cast<std::size_t>(c)]);
+                                }
+                            }
+                        };
+                        if (nthreads <= 1 || n < 4096) {
+                            dequant_range(0, n);
+                        } else {
+                            std::vector<std::thread> pool;
+                            const std::size_t chunk = (n + nthreads - 1) / nthreads;
+                            for (unsigned th = 0; th < nthreads; ++th) {
+                                const std::size_t begin = th * chunk;
+                                const std::size_t end = std::min(n, begin + chunk);
+                                if (begin < end) pool.emplace_back(dequant_range, begin, end);
+                            }
+                            for (std::thread& th : pool) th.join();
+                        }
+                        CUDA_CHECK(cudaMemcpyAsync(stage_ptr, host_bf16.data(),
+                                                   n * cols * sizeof(uint16_t),
+                                                   cudaMemcpyHostToDevice, stream_));
+                        quantize_rows(d, static_cast<int>(r0), stage_ptr, static_cast<int>(n));
+                    }
+                    (void)tmp;
+                    flush();
+                    quantized_.push_back(QuantizedRecord{role, layer, d});
+                    return d;
+                }
+                const std::size_t qs_bytes = static_cast<std::size_t>(rows) * cols;
+                const std::size_t total_bytes = static_cast<std::size_t>(rows) * *need_row;
+                void* d = heap_.alloc(total_bytes, 256);
+                auto* ds_dst = static_cast<uint8_t*>(d) + qs_bytes;
+                if (copy_rows < static_cast<std::size_t>(rows)) {
+                    CUDA_CHECK(cudaMemsetAsync(d, 0, total_bytes, stream_));
+                }
+                cuda::DeviceBuffer temp_stage(
+                    math::align_up(copy_rows * *need_row, std::size_t{256}));
+                uploader_.upload(
+                    std::array<cuda::UploadSlice, 1>{cuda::UploadSlice{
+                        t.mapped, t.file_offset, copy_rows * *need_row, temp_stage.data(),
+                        t.mapped ? nullptr : t.data}},
+                    stream_);
+                kernels::dense::split_q8_0(temp_stage.data(), copy_rows * (cols / 32), d, ds_dst,
+                                           stream_);
+                cuda::sync_setup(stream_);
+                return weights::Dense{d, ds_dst, nullptr, nullptr, rows, cols, 0,
+                                      weights::DenseFormat::q8_0};
+            }
             const std::size_t dst_bytes = static_cast<std::size_t>(rows) * *need_row;
             void* d = heap_.alloc(dst_bytes, 256);
             if (copy_rows < static_cast<std::size_t>(rows)) {

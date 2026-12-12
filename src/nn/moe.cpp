@@ -2,6 +2,8 @@
 
 #include "core/cuda/stream.h"
 #include "core/host/math.h"
+#include "core/host/os.h"
+#include "core/host/perf.h"
 #include "kernels/dense/dense.h"
 #include "nn/nn_internal.h"
 
@@ -72,12 +74,15 @@ void run_prefill_stage(Ctx& c, const weights::Expert& experts, weights::ExpertFo
                        const MissContext* miss, cudaStream_t aux_stream, std::uint16_t* out_bf16,
                        const kernels::moe::LaunchPolicy& policy, const kernels::moe::Shape& shape,
                        Fp8Fn fp8_fn, Q8Fn q8_fn, Int8Fn int8_fn, Bf16Fn bf16_fn) {
-    const bool use_fp8 = kernels::moe::wgemm_fp8_supported(fmt, layout, is_gate_up, policy, shape);
+    static const bool k_prefer_int8_wgemm =
+        env::flag("SEPPIA_MOE_PREFILL_INT8").value_or(shape.matches(2304, 1152, 128));
+    const bool fp8_ok = kernels::moe::wgemm_fp8_supported(fmt, layout, is_gate_up, policy, shape);
+    const bool int8_ok = kernels::moe::wgemm_int8_supported(fmt, layout, is_gate_up, policy, shape);
+    const bool use_fp8 = fp8_ok && !k_prefer_int8_wgemm;
     const bool use_q8 =
         !use_fp8 && kernels::moe::wgemm_q8_supported(fmt, layout, is_gate_up, policy, shape);
     const bool use_int8 =
-        !use_fp8 && !use_q8 && !policy.has_fp8 &&
-        kernels::moe::wgemm_int8_supported(fmt, layout, is_gate_up, policy, shape);
+        !use_q8 && int8_ok && (!use_fp8 || k_prefer_int8_wgemm);
 
     auto tmp = c.scope();
     const bool reserve_stage = (miss != nullptr && miss->cache != nullptr);
@@ -192,6 +197,8 @@ void run_prefill_stage(Ctx& c, const weights::Expert& experts, weights::ExpertFo
         });
     } else {
         if (c.is_measuring()) return;
+        perf::state().note("moe_prefill_bf16_fallback",
+                           "no fp8/q8/int8 wgemm path for this expert format/shape");
         dispatch([&](const weights::Expert& ex, const kernels::moe::RouteWork& rw) {
             bf16_fn(ex, in_bf16, tokens, rw, out_bf16, policy, c.stream);
         });

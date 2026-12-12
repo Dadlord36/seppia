@@ -110,7 +110,10 @@ Profile build_preset(const Facts& facts, Preset preset, Support support, const M
             break;
 
         case Preset::rtx_4090:
-            p.precision.dense = weights::DenseFormat::int8;
+            p.precision.dense =
+                (facts.has_fp8 && model.hidden == 2304 && model.experts == 128)
+                    ? weights::DenseFormat::fp8
+                    : weights::DenseFormat::int8;
             p.precision.kv = kv::Format::k8v4;
             p.precision.paths.moe_down_nvfp4 = MoeDownPath::split_k;
             p.precision.paths.moe_down_mxfp8 = MoeDownPath::split_k;
@@ -151,7 +154,10 @@ Profile build_preset(const Facts& facts, Preset preset, Support support, const M
                 p.is_embed_host = false;
                 p.has_vision = true;
             } else {
-                p.precision.dense = weights::DenseFormat::int8;
+                p.precision.dense =
+                    (facts.has_fp8 && model.hidden == 2304 && model.experts == 128)
+                        ? weights::DenseFormat::fp8
+                        : weights::DenseFormat::int8;
                 p.precision.kv = kv::Format::k8v4;
                 p.ctx = CtxLimit{CtxMode::auto_fit, 512000};
                 p.prefill_chunk_tokens = 2048;
