@@ -6,6 +6,8 @@
 #include "core/host/perf.h"
 #include "models/common/registry.h"
 #include "models/inkling2/runtime_internal.h"
+#include "core/host/convert.h"
+#include "models/common/nvfp4_reorder.h"
 #include "models/inkling2/kernels/draft/draft.h"
 #include "nn/head.h"
 
@@ -184,6 +186,83 @@ draft::SharedWeights Inkling2Runtime::shared_drafter_weights() const noexcept {
     draft::SharedWeights sw{};
     if (weights_ != nullptr) {
         sw.embed = weights_->embed;
+        if (sw.embed.format != weights::DenseFormat::bf16 && sw.embed.data != nullptr &&
+            !embed_bf16_host_.has_value()) {
+            const int rows = sw.embed.rows;
+            const int cols = sw.embed.cols;
+            const bool row_quant = sw.embed.format == weights::DenseFormat::int8 ||
+                                   sw.embed.format == weights::DenseFormat::fp8;
+            std::optional<weights::Storage> storage;
+            switch (sw.embed.format) {
+                case weights::DenseFormat::q8_0: storage = weights::Storage::q8_0; break;
+                case weights::DenseFormat::q4_0: storage = weights::Storage::q4_0; break;
+                case weights::DenseFormat::q5_0: storage = weights::Storage::q5_0; break;
+                case weights::DenseFormat::q4_k: storage = weights::Storage::q4_k; break;
+                case weights::DenseFormat::q5_k: storage = weights::Storage::q5_k; break;
+                case weights::DenseFormat::q6_k: storage = weights::Storage::q6_k; break;
+                case weights::DenseFormat::iq4_xs: storage = weights::Storage::iq4_xs; break;
+                case weights::DenseFormat::iq4_nl: storage = weights::Storage::iq4_nl; break;
+                case weights::DenseFormat::mxfp4: storage = weights::Storage::mxfp4; break;
+                default: break;
+            }
+            const std::size_t row_bytes =
+                row_quant ? static_cast<std::size_t>(cols)
+                          : (storage.has_value() && weights::storage_bytes(*storage, cols, 1).has_value()
+                                 ? *weights::storage_bytes(*storage, cols, 1)
+                                 : 0);
+            if (row_bytes > 0 && rows > 0 && cols > 0) {
+                const std::size_t data_bytes = static_cast<std::size_t>(rows) * row_bytes;
+                const std::size_t scale_bytes =
+                    row_quant ? static_cast<std::size_t>(rows) * sizeof(float) : 0;
+                auto staging = cuda::try_pin(data_bytes + scale_bytes);
+                auto mapped = staging ? cuda::try_map(static_cast<std::size_t>(rows) * cols * 2) : std::nullopt;
+                if (staging && mapped &&
+                    cudaMemcpy(staging->data(), sw.embed.data, data_bytes, cudaMemcpyDeviceToHost) == cudaSuccess &&
+                    (!row_quant || sw.embed.scales == nullptr ||
+                     cudaMemcpy(staging->data() + data_bytes, sw.embed.scales, scale_bytes,
+                                cudaMemcpyDeviceToHost) == cudaSuccess)) {
+                    auto* dst = static_cast<uint16_t*>(mapped->data());
+                    std::vector<float> tmp(static_cast<std::size_t>(cols));
+                    bool ok = true;
+                    for (int r = 0; r < rows && ok; ++r) {
+                        const std::size_t ro = static_cast<std::size_t>(r);
+                        if (sw.embed.format == weights::DenseFormat::int8) {
+                            const float s = staging->data() != nullptr && scale_bytes > 0
+                                                ? reinterpret_cast<const float*>(staging->data() + data_bytes)[ro]
+                                                : 1.0f;
+                            const int8_t* codes =
+                                reinterpret_cast<const int8_t*>(staging->data()) + ro * cols;
+                            for (int c = 0; c < cols; ++c) {
+                                dst[ro * cols + c] =
+                                    f32_to_bf16(static_cast<float>(codes[c]) * s);
+                            }
+                        } else if (sw.embed.format == weights::DenseFormat::fp8) {
+                            const float s = scale_bytes > 0
+                                                ? reinterpret_cast<const float*>(staging->data() + data_bytes)[ro]
+                                                : 1.0f;
+                            const uint8_t* codes =
+                                reinterpret_cast<const uint8_t*>(staging->data()) + ro * cols;
+                            for (int c = 0; c < cols; ++c) {
+                                dst[ro * cols + c] = f32_to_bf16(fp8_e4m3_to_f32(codes[c]) * s);
+                            }
+                        } else {
+                            model::dequant_row_f32(
+                                *storage, staging->data() + ro * row_bytes, cols, tmp.data(), 1.0f);
+                            for (int c = 0; c < cols; ++c) {
+                                dst[ro * cols + c] = f32_to_bf16(tmp[static_cast<std::size_t>(c)]);
+                            }
+                        }
+                    }
+                    if (ok) {
+                        embed_bf16_dense_ = weights::Dense{mapped->device_ptr(), nullptr, nullptr,
+                                                           nullptr, rows, cols, 0,
+                                                           weights::DenseFormat::bf16};
+                        embed_bf16_host_ = std::move(*mapped);
+                    }
+                }
+            }
+        }
+        if (embed_bf16_host_.has_value()) sw.embed = embed_bf16_dense_;
         sw.embed_norm_dev = weights_->embed_norm;
         sw.unembed = weights_->unembed;
         sw.valid_vocab_size = k_vocab_unpadded;
