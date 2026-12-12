@@ -184,12 +184,39 @@
     {
       "name": "dev",
       "configurePreset": "dev",
+      "description": "CPU tests only; GPU (l0/l1) tests need the sm89-l0/sm89-l1 presets",
       "output": {
         "outputOnFailure": true
       },
       "filter": {
         "include": {
           "label": "cpu"
+        }
+      }
+    },
+    {
+      "name": "sm89-l0",
+      "configurePreset": "sm89",
+      "description": "sm89 L0 kernel/primitive GPU tests",
+      "output": {
+        "outputOnFailure": true
+      },
+      "filter": {
+        "include": {
+          "label": "l0"
+        }
+      }
+    },
+    {
+      "name": "sm89-l1",
+      "configurePreset": "sm89",
+      "description": "sm89 L1 full-model GPU tests (needs SEPPIA_MODEL_PATH fixtures)",
+      "output": {
+        "outputOnFailure": true
+      },
+      "filter": {
+        "include": {
+          "label": "l1"
         }
       }
     },
