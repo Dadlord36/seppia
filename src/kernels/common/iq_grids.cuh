@@ -4,15 +4,12 @@
 
 namespace seppia::kernels {
 
-#if defined(__CUDA_ARCH__)
-extern __device__ const int8_t k_iq2xxs_grid[256][8];
-extern __device__ const int8_t k_iq2xs_grid[512][8];
-extern __device__ const int8_t k_iq2s_grid[1024][8];
-extern __device__ const int8_t k_iq1s_grid[2048][8];
-extern __device__ const int8_t k_iq3xxs_grid[256][4];
-extern __device__ const uint8_t k_iq2xs_ksigns[128];
+#if defined(__CUDACC__)
+#define SEPPIA_IQ_GRID_DEVICE __device__
 #else
-static const int8_t k_iq2xxs_grid[256][8] = {
+#define SEPPIA_IQ_GRID_DEVICE
+#endif
+static SEPPIA_IQ_GRID_DEVICE const int8_t k_iq2xxs_grid[256][8] = {
     {8, 8, 8, 8, 8, 8, 8, 8},
     {43, 8, 8, 8, 8, 8, 8, 8},
     {25, 25, 8, 8, 8, 8, 8, 8},
@@ -271,7 +268,7 @@ static const int8_t k_iq2xxs_grid[256][8] = {
     {8, 25, 8, 8, 25, 43, 43, 43},
 };
 
-static const int8_t k_iq2xs_grid[512][8] = {
+static SEPPIA_IQ_GRID_DEVICE const int8_t k_iq2xs_grid[512][8] = {
     {8, 8, 8, 8, 8, 8, 8, 8},
     {43, 8, 8, 8, 8, 8, 8, 8},
     {25, 25, 8, 8, 8, 8, 8, 8},
@@ -786,7 +783,7 @@ static const int8_t k_iq2xs_grid[512][8] = {
     {43, 43, 43, 43, 43, 43, 43, 43},
 };
 
-static const int8_t k_iq2s_grid[1024][8] = {
+static SEPPIA_IQ_GRID_DEVICE const int8_t k_iq2s_grid[1024][8] = {
     {8, 8, 8, 8, 8, 8, 8, 8},
     {43, 8, 8, 8, 8, 8, 8, 8},
     {25, 25, 8, 8, 8, 8, 8, 8},
@@ -1813,7 +1810,7 @@ static const int8_t k_iq2s_grid[1024][8] = {
     {43, 43, 43, 43, 43, 43, 43, 43},
 };
 
-static const int8_t k_iq1s_grid[2048][8] = {
+static SEPPIA_IQ_GRID_DEVICE const int8_t k_iq1s_grid[2048][8] = {
     {-1, -1, -1, -1, -1, -1, -1, -1},
     {1, -1, -1, -1, -1, -1, -1, -1},
     {0, 0, -1, -1, -1, -1, -1, -1},
@@ -3864,7 +3861,7 @@ static const int8_t k_iq1s_grid[2048][8] = {
     {1, 1, 1, 1, 1, 1, 1, 1},
 };
 
-static const int8_t k_iq3xxs_grid[256][4] = {
+static SEPPIA_IQ_GRID_DEVICE const int8_t k_iq3xxs_grid[256][4] = {
     {4, 4, 4, 4},
     {20, 4, 4, 4},
     {36, 4, 4, 4},
@@ -4123,7 +4120,7 @@ static const int8_t k_iq3xxs_grid[256][4] = {
     {4, 28, 52, 62},
 };
 
-static const uint8_t k_iq2xs_ksigns[128] = {
+static SEPPIA_IQ_GRID_DEVICE const uint8_t k_iq2xs_ksigns[128] = {
     0, 129, 130, 3, 132, 5, 6, 135, 136, 9, 10, 139, 12, 141, 142, 15,
     144, 17, 18, 147, 20, 149, 150, 23, 24, 153, 154, 27, 156, 29, 30, 159,
     160, 33, 34, 163, 36, 165, 166, 39, 40, 169, 170, 43, 172, 45, 46, 175,
@@ -4133,6 +4130,6 @@ static const uint8_t k_iq2xs_ksigns[128] = {
     96, 225, 226, 99, 228, 101, 102, 231, 232, 105, 106, 235, 108, 237, 238, 111,
     240, 113, 114, 243, 116, 245, 246, 119, 120, 249, 250, 123, 252, 125, 126, 255,
 };
-#endif
+#undef SEPPIA_IQ_GRID_DEVICE
 
 }  // namespace seppia::kernels
