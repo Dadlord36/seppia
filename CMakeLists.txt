@@ -512,6 +512,7 @@ if(SEPPIA_ENABLE_CUDA)
     src/models/qwen4/forward_linear.cpp
     src/models/qwen4/forward_prefill.cpp
     src/models/qwen4/kernels.cu
+    src/models/qwen4/load_alias.cpp
     src/models/qwen4/load.cpp
     src/models/qwen4/mtp.cpp
     src/models/qwen4/qwen4.cpp
