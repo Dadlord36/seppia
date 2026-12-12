@@ -9,7 +9,7 @@ namespace seppia::kernels {
 #else
 #define SEPPIA_IQ_GRID_DEVICE
 #endif
-static SEPPIA_IQ_GRID_DEVICE const int8_t k_iq2xxs_grid[256][8] = {
+static SEPPIA_IQ_GRID_DEVICE alignas(16) const int8_t k_iq2xxs_grid[256][8] = {
     {8, 8, 8, 8, 8, 8, 8, 8},
     {43, 8, 8, 8, 8, 8, 8, 8},
     {25, 25, 8, 8, 8, 8, 8, 8},
@@ -268,7 +268,7 @@ static SEPPIA_IQ_GRID_DEVICE const int8_t k_iq2xxs_grid[256][8] = {
     {8, 25, 8, 8, 25, 43, 43, 43},
 };
 
-static SEPPIA_IQ_GRID_DEVICE const int8_t k_iq2xs_grid[512][8] = {
+static SEPPIA_IQ_GRID_DEVICE alignas(16) const int8_t k_iq2xs_grid[512][8] = {
     {8, 8, 8, 8, 8, 8, 8, 8},
     {43, 8, 8, 8, 8, 8, 8, 8},
     {25, 25, 8, 8, 8, 8, 8, 8},
@@ -783,7 +783,7 @@ static SEPPIA_IQ_GRID_DEVICE const int8_t k_iq2xs_grid[512][8] = {
     {43, 43, 43, 43, 43, 43, 43, 43},
 };
 
-static SEPPIA_IQ_GRID_DEVICE const int8_t k_iq2s_grid[1024][8] = {
+static SEPPIA_IQ_GRID_DEVICE alignas(16) const int8_t k_iq2s_grid[1024][8] = {
     {8, 8, 8, 8, 8, 8, 8, 8},
     {43, 8, 8, 8, 8, 8, 8, 8},
     {25, 25, 8, 8, 8, 8, 8, 8},
@@ -1810,7 +1810,7 @@ static SEPPIA_IQ_GRID_DEVICE const int8_t k_iq2s_grid[1024][8] = {
     {43, 43, 43, 43, 43, 43, 43, 43},
 };
 
-static SEPPIA_IQ_GRID_DEVICE const int8_t k_iq1s_grid[2048][8] = {
+static SEPPIA_IQ_GRID_DEVICE alignas(16) const int8_t k_iq1s_grid[2048][8] = {
     {-1, -1, -1, -1, -1, -1, -1, -1},
     {1, -1, -1, -1, -1, -1, -1, -1},
     {0, 0, -1, -1, -1, -1, -1, -1},
@@ -3861,7 +3861,7 @@ static SEPPIA_IQ_GRID_DEVICE const int8_t k_iq1s_grid[2048][8] = {
     {1, 1, 1, 1, 1, 1, 1, 1},
 };
 
-static SEPPIA_IQ_GRID_DEVICE const int8_t k_iq3xxs_grid[256][4] = {
+static SEPPIA_IQ_GRID_DEVICE alignas(16) const int8_t k_iq3xxs_grid[256][4] = {
     {4, 4, 4, 4},
     {20, 4, 4, 4},
     {36, 4, 4, 4},
