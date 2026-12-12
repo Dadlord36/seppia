@@ -4,6 +4,7 @@
 
 #include <algorithm>
 #include <cstdint>
+#include <type_traits>
 
 namespace seppia::kernels::attn::detail {
 
@@ -515,24 +516,196 @@ inline void dispatch_seal_launch(const SealDecodeParams& p, const gpu::Facts& fa
     launch_seal_decode_impl<M, B_K, B_V, k_ev, Tree, k_lut_mode>(p, facts, use_pdl, stream);
 }
 
+void seal_decode_m1_44(const SealDecodeParams& p, bool use_tree, bool use_l2,
+                          const gpu::Facts& facts, bool use_pdl, Stream stream);
+void seal_decode_m1_42(const SealDecodeParams& p, bool use_tree, bool use_l2,
+                          const gpu::Facts& facts, bool use_pdl, Stream stream);
+void seal_decode_m1_33(const SealDecodeParams& p, bool use_tree, bool use_l2,
+                          const gpu::Facts& facts, bool use_pdl, Stream stream);
+void seal_decode_m1_22(const SealDecodeParams& p, bool use_tree, bool use_l2,
+                          const gpu::Facts& facts, bool use_pdl, Stream stream);
+void seal_decode_m2_44(const SealDecodeParams& p, bool use_tree, bool use_l2,
+                          const gpu::Facts& facts, bool use_pdl, Stream stream);
+void seal_decode_m2_42(const SealDecodeParams& p, bool use_tree, bool use_l2,
+                          const gpu::Facts& facts, bool use_pdl, Stream stream);
+void seal_decode_m2_33(const SealDecodeParams& p, bool use_tree, bool use_l2,
+                          const gpu::Facts& facts, bool use_pdl, Stream stream);
+void seal_decode_m2_22(const SealDecodeParams& p, bool use_tree, bool use_l2,
+                          const gpu::Facts& facts, bool use_pdl, Stream stream);
+void seal_decode_m3_44(const SealDecodeParams& p, bool use_tree, bool use_l2,
+                          const gpu::Facts& facts, bool use_pdl, Stream stream);
+void seal_decode_m3_42(const SealDecodeParams& p, bool use_tree, bool use_l2,
+                          const gpu::Facts& facts, bool use_pdl, Stream stream);
+void seal_decode_m3_33(const SealDecodeParams& p, bool use_tree, bool use_l2,
+                          const gpu::Facts& facts, bool use_pdl, Stream stream);
+void seal_decode_m3_22(const SealDecodeParams& p, bool use_tree, bool use_l2,
+                          const gpu::Facts& facts, bool use_pdl, Stream stream);
+void seal_decode_m4_44(const SealDecodeParams& p, bool use_tree, bool use_l2,
+                          const gpu::Facts& facts, bool use_pdl, Stream stream);
+void seal_decode_m4_42(const SealDecodeParams& p, bool use_tree, bool use_l2,
+                          const gpu::Facts& facts, bool use_pdl, Stream stream);
+void seal_decode_m4_33(const SealDecodeParams& p, bool use_tree, bool use_l2,
+                          const gpu::Facts& facts, bool use_pdl, Stream stream);
+void seal_decode_m4_22(const SealDecodeParams& p, bool use_tree, bool use_l2,
+                          const gpu::Facts& facts, bool use_pdl, Stream stream);
+void seal_decode_m5_44(const SealDecodeParams& p, bool use_tree, bool use_l2,
+                          const gpu::Facts& facts, bool use_pdl, Stream stream);
+void seal_decode_m5_42(const SealDecodeParams& p, bool use_tree, bool use_l2,
+                          const gpu::Facts& facts, bool use_pdl, Stream stream);
+void seal_decode_m5_33(const SealDecodeParams& p, bool use_tree, bool use_l2,
+                          const gpu::Facts& facts, bool use_pdl, Stream stream);
+void seal_decode_m5_22(const SealDecodeParams& p, bool use_tree, bool use_l2,
+                          const gpu::Facts& facts, bool use_pdl, Stream stream);
+void seal_decode_m6_44(const SealDecodeParams& p, bool use_tree, bool use_l2,
+                          const gpu::Facts& facts, bool use_pdl, Stream stream);
+void seal_decode_m6_42(const SealDecodeParams& p, bool use_tree, bool use_l2,
+                          const gpu::Facts& facts, bool use_pdl, Stream stream);
+void seal_decode_m6_33(const SealDecodeParams& p, bool use_tree, bool use_l2,
+                          const gpu::Facts& facts, bool use_pdl, Stream stream);
+void seal_decode_m6_22(const SealDecodeParams& p, bool use_tree, bool use_l2,
+                          const gpu::Facts& facts, bool use_pdl, Stream stream);
+void seal_decode_m7_44(const SealDecodeParams& p, bool use_tree, bool use_l2,
+                          const gpu::Facts& facts, bool use_pdl, Stream stream);
+void seal_decode_m7_42(const SealDecodeParams& p, bool use_tree, bool use_l2,
+                          const gpu::Facts& facts, bool use_pdl, Stream stream);
+void seal_decode_m7_33(const SealDecodeParams& p, bool use_tree, bool use_l2,
+                          const gpu::Facts& facts, bool use_pdl, Stream stream);
+void seal_decode_m7_22(const SealDecodeParams& p, bool use_tree, bool use_l2,
+                          const gpu::Facts& facts, bool use_pdl, Stream stream);
+void seal_decode_m8_44(const SealDecodeParams& p, bool use_tree, bool use_l2,
+                          const gpu::Facts& facts, bool use_pdl, Stream stream);
+void seal_decode_m8_42(const SealDecodeParams& p, bool use_tree, bool use_l2,
+                          const gpu::Facts& facts, bool use_pdl, Stream stream);
+void seal_decode_m8_33(const SealDecodeParams& p, bool use_tree, bool use_l2,
+                          const gpu::Facts& facts, bool use_pdl, Stream stream);
+void seal_decode_m8_22(const SealDecodeParams& p, bool use_tree, bool use_l2,
+                          const gpu::Facts& facts, bool use_pdl, Stream stream);
+
+template <int B_K, int B_V>
+inline void seal_launch_m(std::integral_constant<int, 1>, const SealDecodeParams& p,
+                              bool use_tree, bool use_l2, const gpu::Facts& facts, bool use_pdl,
+                              Stream stream) {
+    if constexpr (B_K == 4 && B_V == 4) {
+        seal_decode_m1_44(p, use_tree, use_l2, facts, use_pdl, stream);
+    } else if constexpr (B_K == 4 && B_V == 2) {
+        seal_decode_m1_42(p, use_tree, use_l2, facts, use_pdl, stream);
+    } else if constexpr (B_K == 3 && B_V == 3) {
+        seal_decode_m1_33(p, use_tree, use_l2, facts, use_pdl, stream);
+    } else {
+        seal_decode_m1_22(p, use_tree, use_l2, facts, use_pdl, stream);
+    }
+}
+
+template <int B_K, int B_V>
+inline void seal_launch_m(std::integral_constant<int, 2>, const SealDecodeParams& p,
+                              bool use_tree, bool use_l2, const gpu::Facts& facts, bool use_pdl,
+                              Stream stream) {
+    if constexpr (B_K == 4 && B_V == 4) {
+        seal_decode_m2_44(p, use_tree, use_l2, facts, use_pdl, stream);
+    } else if constexpr (B_K == 4 && B_V == 2) {
+        seal_decode_m2_42(p, use_tree, use_l2, facts, use_pdl, stream);
+    } else if constexpr (B_K == 3 && B_V == 3) {
+        seal_decode_m2_33(p, use_tree, use_l2, facts, use_pdl, stream);
+    } else {
+        seal_decode_m2_22(p, use_tree, use_l2, facts, use_pdl, stream);
+    }
+}
+
+template <int B_K, int B_V>
+inline void seal_launch_m(std::integral_constant<int, 3>, const SealDecodeParams& p,
+                              bool use_tree, bool use_l2, const gpu::Facts& facts, bool use_pdl,
+                              Stream stream) {
+    if constexpr (B_K == 4 && B_V == 4) {
+        seal_decode_m3_44(p, use_tree, use_l2, facts, use_pdl, stream);
+    } else if constexpr (B_K == 4 && B_V == 2) {
+        seal_decode_m3_42(p, use_tree, use_l2, facts, use_pdl, stream);
+    } else if constexpr (B_K == 3 && B_V == 3) {
+        seal_decode_m3_33(p, use_tree, use_l2, facts, use_pdl, stream);
+    } else {
+        seal_decode_m3_22(p, use_tree, use_l2, facts, use_pdl, stream);
+    }
+}
+
+template <int B_K, int B_V>
+inline void seal_launch_m(std::integral_constant<int, 4>, const SealDecodeParams& p,
+                              bool use_tree, bool use_l2, const gpu::Facts& facts, bool use_pdl,
+                              Stream stream) {
+    if constexpr (B_K == 4 && B_V == 4) {
+        seal_decode_m4_44(p, use_tree, use_l2, facts, use_pdl, stream);
+    } else if constexpr (B_K == 4 && B_V == 2) {
+        seal_decode_m4_42(p, use_tree, use_l2, facts, use_pdl, stream);
+    } else if constexpr (B_K == 3 && B_V == 3) {
+        seal_decode_m4_33(p, use_tree, use_l2, facts, use_pdl, stream);
+    } else {
+        seal_decode_m4_22(p, use_tree, use_l2, facts, use_pdl, stream);
+    }
+}
+
+template <int B_K, int B_V>
+inline void seal_launch_m(std::integral_constant<int, 5>, const SealDecodeParams& p,
+                              bool use_tree, bool use_l2, const gpu::Facts& facts, bool use_pdl,
+                              Stream stream) {
+    if constexpr (B_K == 4 && B_V == 4) {
+        seal_decode_m5_44(p, use_tree, use_l2, facts, use_pdl, stream);
+    } else if constexpr (B_K == 4 && B_V == 2) {
+        seal_decode_m5_42(p, use_tree, use_l2, facts, use_pdl, stream);
+    } else if constexpr (B_K == 3 && B_V == 3) {
+        seal_decode_m5_33(p, use_tree, use_l2, facts, use_pdl, stream);
+    } else {
+        seal_decode_m5_22(p, use_tree, use_l2, facts, use_pdl, stream);
+    }
+}
+
+template <int B_K, int B_V>
+inline void seal_launch_m(std::integral_constant<int, 6>, const SealDecodeParams& p,
+                              bool use_tree, bool use_l2, const gpu::Facts& facts, bool use_pdl,
+                              Stream stream) {
+    if constexpr (B_K == 4 && B_V == 4) {
+        seal_decode_m6_44(p, use_tree, use_l2, facts, use_pdl, stream);
+    } else if constexpr (B_K == 4 && B_V == 2) {
+        seal_decode_m6_42(p, use_tree, use_l2, facts, use_pdl, stream);
+    } else if constexpr (B_K == 3 && B_V == 3) {
+        seal_decode_m6_33(p, use_tree, use_l2, facts, use_pdl, stream);
+    } else {
+        seal_decode_m6_22(p, use_tree, use_l2, facts, use_pdl, stream);
+    }
+}
+
+template <int B_K, int B_V>
+inline void seal_launch_m(std::integral_constant<int, 7>, const SealDecodeParams& p,
+                              bool use_tree, bool use_l2, const gpu::Facts& facts, bool use_pdl,
+                              Stream stream) {
+    if constexpr (B_K == 4 && B_V == 4) {
+        seal_decode_m7_44(p, use_tree, use_l2, facts, use_pdl, stream);
+    } else if constexpr (B_K == 4 && B_V == 2) {
+        seal_decode_m7_42(p, use_tree, use_l2, facts, use_pdl, stream);
+    } else if constexpr (B_K == 3 && B_V == 3) {
+        seal_decode_m7_33(p, use_tree, use_l2, facts, use_pdl, stream);
+    } else {
+        seal_decode_m7_22(p, use_tree, use_l2, facts, use_pdl, stream);
+    }
+}
+
+template <int B_K, int B_V>
+inline void seal_launch_m(std::integral_constant<int, 8>, const SealDecodeParams& p,
+                              bool use_tree, bool use_l2, const gpu::Facts& facts, bool use_pdl,
+                              Stream stream) {
+    if constexpr (B_K == 4 && B_V == 4) {
+        seal_decode_m8_44(p, use_tree, use_l2, facts, use_pdl, stream);
+    } else if constexpr (B_K == 4 && B_V == 2) {
+        seal_decode_m8_42(p, use_tree, use_l2, facts, use_pdl, stream);
+    } else if constexpr (B_K == 3 && B_V == 3) {
+        seal_decode_m8_33(p, use_tree, use_l2, facts, use_pdl, stream);
+    } else {
+        seal_decode_m8_22(p, use_tree, use_l2, facts, use_pdl, stream);
+    }
+}
+
 template <int B_K, int B_V>
 inline void dispatch_seal_decode_m(const SealDecodeParams& p, int m, bool use_tree, bool use_l2,
                                    const gpu::Facts& facts, bool use_pdl, Stream stream) {
     dispatch_m<1, k_max_decode_m>(m, "attn::decode_seal: m must be in 1..8", [&](auto m_c) {
-        if constexpr (decltype(m_c)::value == 1) {
-            SEPPIA_CHECK(!use_tree, "attn::decode_seal: tree_mask requires m > 1");
-            dispatch_bool(use_l2, [&](auto l2_c) {
-                dispatch_seal_launch<B_K, B_V, 1, false, decltype(l2_c)::value>(
-                    p, facts, use_pdl, stream);
-            });
-        } else {
-            dispatch_bool(use_tree, [&](auto tree_c) {
-                dispatch_bool(use_l2, [&](auto l2_c) {
-                    dispatch_seal_launch<B_K, B_V, decltype(m_c)::value, decltype(tree_c)::value,
-                                         decltype(l2_c)::value>(p, facts, use_pdl, stream);
-                });
-            });
-        }
+        seal_launch_m<B_K, B_V>(m_c, p, use_tree, use_l2, facts, use_pdl, stream);
     });
 }
 
