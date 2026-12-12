@@ -74,20 +74,27 @@ void LogitModifier::begin(const PenaltyBuf& buf, const Sampling& sampling,
         ring_.reserve(static_cast<std::size_t>(repeat_last_n_));
     }
     if (repeat_last_n_ == -1 && !prompt_ids.empty()) {
+        constexpr std::size_t k_half = static_cast<std::size_t>(k_penalty_chunk_tokens) / 2;
         std::size_t off = 0;
+        std::size_t chunk_idx = 0;
         while (off < prompt_ids.size()) {
-            const std::size_t chunk =
-                std::min<std::size_t>(prompt_ids.size() - off,
-                                      static_cast<std::size_t>(k_penalty_chunk_tokens));
-            std::memcpy(buf_.tokens_host, prompt_ids.data() + off, chunk * sizeof(int32_t));
-            CUDA_CHECK(cudaMemcpyAsync(buf_.tokens_dev, buf_.tokens_host,
+            const std::size_t slot_off = (chunk_idx % 2) * k_half;
+            const std::size_t chunk = std::min(prompt_ids.size() - off, k_half);
+            if (chunk_idx >= 2 || tokens_host_dirty_) {
+                cuda::sync_download(stream);
+                tokens_host_dirty_ = false;
+            }
+            std::memcpy(buf_.tokens_host + slot_off, prompt_ids.data() + off,
+                        chunk * sizeof(int32_t));
+            CUDA_CHECK(cudaMemcpyAsync(buf_.tokens_dev + slot_off, buf_.tokens_host + slot_off,
                                        chunk * sizeof(int32_t), cudaMemcpyHostToDevice,
                                        stream));
-            kernels::head::update_token_counts(buf_.counts_dev, buf_.tokens_dev,
+            kernels::head::update_token_counts(buf_.counts_dev, buf_.tokens_dev + slot_off,
                                                static_cast<int>(chunk), 1, buf_.vocab, stream);
             off += chunk;
-            cuda::sync_download(stream);
+            ++chunk_idx;
         }
+        tokens_host_dirty_ = chunk_idx > 0;
     }
 }
 
@@ -122,8 +129,13 @@ void LogitModifier::commit(std::span<const int32_t> tokens, Stream stream) {
     if (!has_penalties_ || tokens.empty()) return;
     const int n = static_cast<int>(tokens.size());
     SEPPIA_CHECK(n * 2 <= k_penalty_chunk_tokens, "LogitModifier::commit: batch too large");
+    if (tokens_host_dirty_ && tokens_host_pos_ == 0) {
+        cuda::sync_download(stream);
+        tokens_host_dirty_ = false;
+    }
     if (tokens_host_pos_ + n * 2 > k_penalty_chunk_tokens) {
         cuda::sync_download(stream);
+        tokens_host_dirty_ = false;
         tokens_host_pos_ = 0;
     }
     int32_t* dst = buf_.tokens_host + tokens_host_pos_;
@@ -147,6 +159,7 @@ void LogitModifier::commit(std::span<const int32_t> tokens, Stream stream) {
     CUDA_CHECK(cudaMemcpyAsync(buf_.tokens_dev, dst,
                                static_cast<std::size_t>(total) * sizeof(int32_t),
                                cudaMemcpyHostToDevice, stream));
+    tokens_host_dirty_ = true;
     kernels::head::update_token_counts(buf_.counts_dev, buf_.tokens_dev, n, 1, buf_.vocab,
                                        stream);
     if (evicted > 0) {

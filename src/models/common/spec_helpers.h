@@ -41,7 +41,7 @@ inline kernels::head::SamplingParams to_sampling_params(const Sampling& s) noexc
     return p;
 }
 
-inline constexpr int k_penalty_chunk_tokens = 1024;
+inline constexpr int k_penalty_chunk_tokens = 16384;
 inline constexpr std::size_t k_penalty_align_bytes = 256;
 
 struct PenaltyBuf {
@@ -95,6 +95,7 @@ class LogitModifier {
     int repeat_last_n_ = 0;
     int tokens_host_pos_ = 0;
     int num_biases_ = 0;
+    bool tokens_host_dirty_ = false;
     std::vector<int32_t> ring_;
     std::size_t ring_head_ = 0;
 };
