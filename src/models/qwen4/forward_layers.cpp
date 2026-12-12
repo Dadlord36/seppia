@@ -37,7 +37,7 @@ nn::Tensor<__nv_bfloat16> Qwen4Runtime::run_hc_mix(nn::Ctx& c, const HcWeights& 
                                                    nn::Tensor<const __nv_bfloat16> pre_normed,
                                                    float* inject_out, bool xn_q8_ready,
                                                    bool emit_x_q8, uint16_t* taps, int num_taps,
-                                                   int tap_slot, bool& x_q8_ready) const {
+                                                   int tap_slot, bool& x_q8_ready, int seg_layer_idx) const {
     const int tokens = hc_state.rows;
     const int hidden = model_.hidden;
     const int hc_count = model_.hc_count > 0 ? model_.hc_count : k_hc_count;
@@ -55,11 +55,13 @@ nn::Tensor<__nv_bfloat16> Qwen4Runtime::run_hc_mix(nn::Ctx& c, const HcWeights& 
             const bool want_xn_q8 = hc_down_is_dp4a(hc, tokens);
             const kernels::dense::Q8Scratch q8_xn_buf =
                 want_xn_q8 ? kernels::dense::q8_1_scratch() : kernels::dense::Q8Scratch{};
+            seg_mark(*state_, seg_pair(seg_layer_idx, SEG_HC_NORM), c.stream, false);
             q8_xn = kernels_q4::grouped_rms_norm_bf16(
                 hc_state.data, hc.norm, xn_buf.data, tokens, hc_count, hidden, model_.rms_norm_eps,
                 c.stream, want_xn_q8 ? q8_xn_buf.qs : nullptr, want_xn_q8 ? q8_xn_buf.ds : nullptr);
         }
         xn = xn_buf;
+        seg_mark(*state_, seg_pair(seg_layer_idx, SEG_HC_NORM), c.stream, true);
     }
 
     const weights::Dense& down_w = hc.has_merged_down_inject() ? hc.down_inject : hc.down;
@@ -72,6 +74,7 @@ nn::Tensor<__nv_bfloat16> Qwen4Runtime::run_hc_mix(nn::Ctx& c, const HcWeights& 
     if (use_small_hc_mix) {
         auto hws = c.alloc_ws(kernels::dense::small_gemm_hc_mix_scratch_bytes(
             tokens, hc_dim, down_w.rows, hc_lowrank));
+        seg_mark(*state_, seg_pair(seg_layer_idx, SEG_HC_DOWN), c.stream, false);
         if (!c.is_measuring()) {
             const bool want_tap =
                 (taps != nullptr && num_taps > 0 && tap_slot >= 0 && tap_slot < num_taps);
@@ -83,6 +86,7 @@ nn::Tensor<__nv_bfloat16> Qwen4Runtime::run_hc_mix(nn::Ctx& c, const HcWeights& 
                 want_tap ? static_cast<std::size_t>(tap_slot) * hidden : 0u, hws.data, hws.bytes,
                 cfg_.facts, cfg_.profile.precision.paths, c.stream);
         }
+        seg_mark(*state_, seg_pair(seg_layer_idx, SEG_HC_DOWN), c.stream, true);
         return mixed;
     }
     const bool want_lo_q8 = kernels::dense::can_prepare_q8_1(hc.up, tokens);
@@ -94,6 +98,7 @@ nn::Tensor<__nv_bfloat16> Qwen4Runtime::run_hc_mix(nn::Ctx& c, const HcWeights& 
     const int lo_q8_slot = (use_fused_down || use_fused_up) ? 1 : 0;
     bool lo_q8 = false;
     nn::Tensor<__nv_bfloat16> lo{nullptr, tokens, hc_lowrank};
+    seg_mark(*state_, seg_pair(seg_layer_idx, SEG_HC_DOWN), c.stream, false);
     if (use_fused_down) {
         lo_q8 = true;
         if (!c.is_measuring()) {
@@ -116,9 +121,11 @@ nn::Tensor<__nv_bfloat16> Qwen4Runtime::run_hc_mix(nn::Ctx& c, const HcWeights& 
         if (hc.has_merged_down_inject()) {
             auto raw = run_linear_bf16_prepared(c, hc.down_inject, xn, q8_xn);
             if (!c.is_measuring()) {
+                seg_mark(*state_, seg_pair(seg_layer_idx, SEG_HC_SILU), c.stream, false);
                 lo_q8 = kernels_q4::hc_silu_div_and_inject(
                     raw.data, nullptr, lo.data, inject_out, tokens, hc_lowrank, hc_count, true,
                     c.stream, q8_lo.qs, q8_lo.ds);
+                seg_mark(*state_, seg_pair(seg_layer_idx, SEG_HC_SILU), c.stream, true);
             }
         } else {
             if (!q8_xn && inject_out != nullptr && hc.inject.data != nullptr) {
@@ -134,13 +141,17 @@ nn::Tensor<__nv_bfloat16> Qwen4Runtime::run_hc_mix(nn::Ctx& c, const HcWeights& 
                 raw_inj = run_linear_bf16_prepared(c, hc.inject, xn, q8_xn, &qx_hc);
             }
             if (!c.is_measuring()) {
+                seg_mark(*state_, seg_pair(seg_layer_idx, SEG_HC_SILU), c.stream, false);
                 lo_q8 = kernels_q4::hc_silu_div_and_inject(
                     raw_lo.data, raw_inj.data, lo.data, inject_out, tokens, hc_lowrank, hc_count,
                     false, c.stream, q8_lo.qs, q8_lo.ds);
+                seg_mark(*state_, seg_pair(seg_layer_idx, SEG_HC_SILU), c.stream, true);
             }
         }
     }
 
+    seg_mark(*state_, seg_pair(seg_layer_idx, SEG_HC_DOWN), c.stream, true);
+    seg_mark(*state_, seg_pair(seg_layer_idx, SEG_HC_UP), c.stream, false);
     if (use_fused_up) {
         if (!c.is_measuring()) {
             kernels::dense::GatedMixSpec spec{};
@@ -158,9 +169,12 @@ nn::Tensor<__nv_bfloat16> Qwen4Runtime::run_hc_mix(nn::Ctx& c, const HcWeights& 
                                            lo_q8, mixed.data, cfg_.facts,
                                            cfg_.profile.precision.paths, c.stream);
         }
+        seg_mark(*state_, seg_pair(seg_layer_idx, SEG_HC_UP), c.stream, true);
         x_q8_ready = emit_x_q8;
     } else {
         auto gate = run_linear_bf16_prepared(c, hc.up, lo, lo_q8, nullptr, lo_q8_slot);
+        seg_mark(*state_, seg_pair(seg_layer_idx, SEG_HC_UP), c.stream, true);
+        seg_mark(*state_, seg_pair(seg_layer_idx, SEG_HC_PREMIX), c.stream, false);
         if (!c.is_measuring()) {
             const kernels::dense::Q8Scratch q8_x =
                 emit_x_q8 ? kernels::dense::q8_1_scratch(0) : kernels::dense::Q8Scratch{};
@@ -168,6 +182,7 @@ nn::Tensor<__nv_bfloat16> Qwen4Runtime::run_hc_mix(nn::Ctx& c, const HcWeights& 
                                                 hc_count, c.stream, taps, num_taps, tap_slot,
                                                 q8_x.qs, q8_x.ds);
         }
+        seg_mark(*state_, seg_pair(seg_layer_idx, SEG_HC_PREMIX), c.stream, true);
     }
     return mixed;
 }
@@ -257,6 +272,7 @@ nn::Tensor<__nv_bfloat16> Qwen4Runtime::run_gdn_layer(nn::Ctx& c, const LayerWei
     const int val_dim = shape.value_dim();
     const int key_dim = shape.key_dim();
 
+    seg_mark(*state_, seg_pair(lw.idx, SEG_GDN_LIN), c.stream, false);
     auto out = c.alloc<__nv_bfloat16>(tokens, hidden);
     auto tmp = c.scope();
 
@@ -362,9 +378,13 @@ nn::Tensor<__nv_bfloat16> Qwen4Runtime::run_gdn_layer(nn::Ctx& c, const LayerWei
     bool norm_done = false;
     bool fused_conv_done = false;
     bool waited_ba = false;
+    seg_mark(*state_, seg_pair(lw.idx, SEG_GDN_LIN), c.stream, true);
     if (!is_prefill && !use_deferred && !c.is_measuring() && tokens == 1 &&
         shape.head_dim == 128 && shape.conv_k == 4 && state_->gdn_norm_counters != nullptr &&
         kernels::dense::can_prepare_q8_1(lw.gdn.out, 1)) {
+        seg_mark(*state_, seg_pair(lw.idx, SEG_GDN_CONV), c.stream, false);
+        seg_mark(*state_, seg_pair(lw.idx, SEG_GDN_REC), c.stream, false);
+        seg_mark(*state_, seg_pair(lw.idx, SEG_GDN_NORM), c.stream, false);
         if (par_ba) {
             state_->join_event.wait(gdn_main_stream);
             waited_ba = true;
@@ -380,8 +400,12 @@ nn::Tensor<__nv_bfloat16> Qwen4Runtime::run_gdn_layer(nn::Ctx& c, const LayerWei
             norm_done = true;
             fused_conv_done = true;
         }
+        seg_mark(*state_, seg_pair(lw.idx, SEG_GDN_CONV), c.stream, true);
+        seg_mark(*state_, seg_pair(lw.idx, SEG_GDN_REC), c.stream, true);
+        seg_mark(*state_, seg_pair(lw.idx, SEG_GDN_NORM), c.stream, true);
     }
 
+    seg_mark(*state_, seg_pair(lw.idx, SEG_GDN_CONV), c.stream, false);
     if (!c.is_measuring() && !fused_conv_done) {
         if (use_deferred) {
             kernels::gdn::conv1d_silu_deferred(
@@ -398,10 +422,12 @@ nn::Tensor<__nv_bfloat16> Qwen4Runtime::run_gdn_layer(nn::Ctx& c, const LayerWei
         }
     }
 
+    seg_mark(*state_, seg_pair(lw.idx, SEG_GDN_CONV), c.stream, true);
     const __nv_bfloat16* const q_ptr = qkv_conv.data;
     const __nv_bfloat16* const k_ptr = qkv_conv.data ? (qkv_conv.data + key_dim) : nullptr;
     const __nv_bfloat16* const v_ptr = qkv_conv.data ? (qkv_conv.data + 2 * key_dim) : nullptr;
 
+    seg_mark(*state_, seg_pair(lw.idx, SEG_GDN_REC), c.stream, false);
     if (!is_prefill) {
         if (!c.is_measuring() && !fused_conv_done) {
             const __nv_bfloat16* const a_ptr = merged_ba ? (ba.data + shape.v_heads) : a.data;
@@ -433,6 +459,7 @@ nn::Tensor<__nv_bfloat16> Qwen4Runtime::run_gdn_layer(nn::Ctx& c, const LayerWei
                     tokens, c.stream, nullptr, -1, 0, ba_stride);
             }
         }
+        seg_mark(*state_, seg_pair(lw.idx, SEG_GDN_REC), c.stream, true);
     } else {
         auto g_buf = c.alloc<float>(tokens, shape.v_heads);
         auto beta_buf = c.alloc<float>(tokens, shape.v_heads);
@@ -456,6 +483,7 @@ nn::Tensor<__nv_bfloat16> Qwen4Runtime::run_gdn_layer(nn::Ctx& c, const LayerWei
         }
     }
 
+    seg_mark(*state_, seg_pair(lw.idx, SEG_GDN_NORM), c.stream, false);
     if (!c.is_measuring() && !norm_done) {
         const bool use_strided_z = merged_qkvz && tokens > 1;
         if (!is_prefill && kernels::dense::can_prepare_q8_1(lw.gdn.out, tokens)) {
@@ -478,6 +506,7 @@ nn::Tensor<__nv_bfloat16> Qwen4Runtime::run_gdn_layer(nn::Ctx& c, const LayerWei
                                                  shape.rms_eps, core_out.data, c.stream);
         }
     }
+    seg_mark(*state_, seg_pair(lw.idx, SEG_GDN_NORM), c.stream, true);
     run_linear_bf16_prepared(c, lw.gdn.out, core_out, out, out_q8);
     return out;
 }
@@ -1026,13 +1055,16 @@ void Qwen4Runtime::run_moe_and_combine(nn::Ctx& c, const LayerWeights& lw,
             const bool split_fill = fork_shared && cache.active() && cache.up_planes > 0 &&
                                     cache.up_planes < cache.plane_count;
             auto launch_router = [&]() {
+                seg_mark(*state_, seg_pair(lw.idx, SEG_MOE_ROUTER), c.stream, false);
                 kernels::dense::router(rcall, cfg_.facts, cfg_.profile.precision.paths, c.stream);
                 if (route_recorder_ != nullptr && !graphs_enabled_ && cache.is_backed()) {
                     route_recorder_->record(c.stream, lw.idx, top_idx.data, tokens * shape.top_k,
                                             cache);
                 }
+                seg_mark(*state_, seg_pair(lw.idx, SEG_MOE_ROUTER), c.stream, true);
             };
             if (fork_shared) {
+                seg_mark(*state_, seg_pair(lw.idx, SEG_MOE_FILL1), main_stream, false);
                 state_->fork_event.record(main_stream);
                 state_->fork_event.wait(state_->aux_stream.get());
                 c.stream = state_->aux_stream.get();
@@ -1051,13 +1083,16 @@ void Qwen4Runtime::run_moe_and_combine(nn::Ctx& c, const LayerWeights& lw,
                 c.stream = main_stream;
                 run_shared();
                 state_->join_event.wait(main_stream);
+                seg_mark(*state_, seg_pair(lw.idx, SEG_MOE_FILL1), main_stream, true);
             } else {
                 launch_router();
+                seg_mark(*state_, seg_pair(lw.idx, SEG_MOE_FILL1), c.stream, false);
                 if (cache.active()) {
                     kernels::moe::cache::remap(cache, top_idx.data, tokens * shape.top_k,
                                                slot_idx.data, c.stream);
                     kernels::moe::cache::fill(cache, cfg_.facts.sms, c.stream);
                 }
+                seg_mark(*state_, seg_pair(lw.idx, SEG_MOE_FILL1), c.stream, true);
             }
             const auto* x_u16 = reinterpret_cast<const uint16_t*>(x.data);
             const float* exl3_slots_f32 = nullptr;
@@ -1077,10 +1112,13 @@ void Qwen4Runtime::run_moe_and_combine(nn::Ctx& c, const LayerWeights& lw,
                     state_->join_event.record(state_->aux_stream.get());
                 }
                 auto* act_u16 = reinterpret_cast<uint16_t*>(up_act.data);
+                seg_mark(*state_, seg_pair(lw.idx, SEG_MOE_UP), c.stream, false);
                 kernels::moe::up(x_u16, tokens, exec_idx, lw.moe.experts, act_u16, mpol, c.stream,
                                  shape);
+                seg_mark(*state_, seg_pair(lw.idx, SEG_MOE_UP), c.stream, true);
                 if (split_fill) state_->join_event.wait(main_stream);
 
+                seg_mark(*state_, seg_pair(lw.idx, SEG_MOE_DOWN), c.stream, false);
                 kernels::moe::Workspace mws{state_->moe_scratch, state_->moe_scratch_bytes,
                                             state_->moe_counters, state_->moe_counter_bytes};
                 kernels::moe::down(act_u16, tokens, exec_idx, top_wts.data, lw.moe.experts, nullptr,
@@ -1104,6 +1142,7 @@ void Qwen4Runtime::run_moe_and_combine(nn::Ctx& c, const LayerWeights& lw,
                     model_.rms_norm_eps, c.stream, emit_q8 ? q8.qs : nullptr,
                     emit_q8 ? q8.ds : nullptr, cvec_dir);
             }
+            seg_mark(*state_, seg_pair(lw.idx, SEG_MOE_DOWN), c.stream, true);
         } else {
             run_shared();
         }
@@ -1138,11 +1177,13 @@ void Qwen4Runtime::run_layer(nn::Ctx& c, int layer_idx, nn::Tensor<__nv_bfloat16
     const int hc_count = model_.hc_count > 0 ? model_.hc_count : k_hc_count;
     const int full_iv = model_.full_attn_interval > 0 ? model_.full_attn_interval : k_full_interval;
 
+    seg_mark(*state_, seg_pair(layer_idx, SEG_PLE), c.stream, false);
     if (lw.has_ple) {
         run_ple_layer(c, lw, hc_state, tokens, deferred, ple_tokens_dev);
         hc_norm_valid = false;
         hc_q8_valid = false;
     }
+    seg_mark(*state_, seg_pair(layer_idx, SEG_PLE), c.stream, true);
 
     const int prev_slot =
         (layer_idx > 0) ? tap_slot_[static_cast<std::size_t>(layer_idx - 1)] : -1;
@@ -1164,18 +1205,23 @@ void Qwen4Runtime::run_layer(nn::Ctx& c, int layer_idx, nn::Tensor<__nv_bfloat16
                                     lw.gdn.qkv_z.data ? nullptr : &lw.gdn.z,
                                     lw.gdn.ba.data ? &lw.gdn.ba : &lw.gdn.b}));
         bool x_q8_ready = false;
+        seg_mark(*state_, seg_pair(layer_idx, SEG_HC_ATTN_MIX), c.stream, false);
         auto x = run_hc_mix(c, lw.hc_attn, hc_state,
                             hc_norm_valid ? nn::Tensor<const __nv_bfloat16>(hc_norm)
                                           : nn::Tensor<const __nv_bfloat16>{},
                             inj.data, hc_q8_valid, want_attn_q8, attn_taps, num_taps_, prev_slot,
-                            x_q8_ready);
+                            x_q8_ready, layer_idx);
+        seg_mark(*state_, seg_pair(layer_idx, SEG_HC_ATTN_MIX), c.stream, true);
+        seg_mark(*state_, seg_pair(layer_idx, SEG_ATTN_CORE), c.stream, false);
         auto attn_out =
             lw.full_attn
                 ? run_qsa_layer(c, lw, full_attn_index(layer_idx, full_iv), x, x_q8_ready, pos0,
                                 pos_dev, mrope_thw, is_prefill, sparse_qsa, deferred)
                 : run_gdn_layer(c, lw, gdn_index(layer_idx, full_iv), x, x_q8_ready, is_prefill,
                                 deferred);
+        seg_mark(*state_, seg_pair(layer_idx, SEG_ATTN_CORE), c.stream, true);
         hc_q8_valid = false;
+        seg_mark(*state_, seg_pair(layer_idx, SEG_HC_POST_ATTN), c.stream, false);
         if (!c.is_measuring()) {
             const bool emit_mlp_q8 = !is_prefill && hc_down_is_dp4a(lw.hc_mlp, tokens);
             const kernels::dense::Q8Scratch q8 =
@@ -1185,6 +1231,7 @@ void Qwen4Runtime::run_layer(nn::Ctx& c, int layer_idx, nn::Tensor<__nv_bfloat16
                 hc_norm.data, tokens, hidden, hc_count, model_.rms_norm_eps, c.stream,
                 emit_mlp_q8 ? q8.qs : nullptr, emit_mlp_q8 ? q8.ds : nullptr);
         }
+        seg_mark(*state_, seg_pair(layer_idx, SEG_HC_POST_ATTN), c.stream, true);
         hc_norm_valid = true;
     }
 
@@ -1194,14 +1241,18 @@ void Qwen4Runtime::run_layer(nn::Ctx& c, int layer_idx, nn::Tensor<__nv_bfloat16
         const bool want_mlp_q8 =
             !is_prefill && any_dp4a_weight(tokens, {&lw.moe.shared_gate, &lw.moe.shared_up});
         bool x_q8_ready = false;
+        seg_mark(*state_, seg_pair(layer_idx, SEG_HC_MLP_MIX), c.stream, false);
         auto x = run_hc_mix(c, lw.hc_mlp, hc_state, hc_norm, inj.data, hc_q8_valid, want_mlp_q8,
-                            nullptr, 0, -1, x_q8_ready);
+                            nullptr, 0, -1, x_q8_ready, layer_idx);
+        seg_mark(*state_, seg_pair(layer_idx, SEG_HC_MLP_MIX), c.stream, true);
         bool next_q8 = false;
         const edit::Visit mlp_edit = edit_plan_.mlp_at(layer_idx);
         const float* const cvec_dir = mlp_edit.has_steer() ? mlp_edit.steer_vec : nullptr;
+        seg_mark(*state_, seg_pair(layer_idx, SEG_MOE), c.stream, false);
         run_moe_and_combine(c, lw, x, x_q8_ready, hc_state, inj.data, next_norm_w,
                             next_norm_w ? hc_norm : nn::Tensor<__nv_bfloat16>{}, want_next_hc_q8,
                             next_q8, is_prefill, cvec_dir);
+        seg_mark(*state_, seg_pair(layer_idx, SEG_MOE), c.stream, true);
         hc_norm_valid = (next_norm_w != nullptr);
         hc_q8_valid = hc_norm_valid && next_q8;
     }

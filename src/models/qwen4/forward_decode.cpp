@@ -78,6 +78,7 @@ void Qwen4Runtime::emit_decode_full(nn::Ctx& c, int m, bool deferred_commit, boo
     const int32_t* const tok_dev = is_tree ? tree_spec_dev->tokens : state_->dev_tokens;
 
     nn::Tensor<__nv_bfloat16> hc_state{state_->dev_hc_mid, m, hc_dim};
+    seg_mark(*state_, k_seg_per_layer * k_seg_layers + (SEG_EMBED - SEG_EMBED), c.stream, false);
     {
         auto sc = c.scope();
         nn::Tensor<__nv_bfloat16> emb_out{};
@@ -95,6 +96,7 @@ void Qwen4Runtime::emit_decode_full(nn::Ctx& c, int m, bool deferred_commit, boo
         }
     }
 
+    seg_mark(*state_, k_seg_per_layer * k_seg_layers + (SEG_EMBED - SEG_EMBED), c.stream, true);
     auto hc_norm = c.alloc<__nv_bfloat16>(m, hc_dim);
     bool hc_norm_valid = false;
     bool hc_q8_valid = false;
@@ -104,6 +106,7 @@ void Qwen4Runtime::emit_decode_full(nn::Ctx& c, int m, bool deferred_commit, boo
                   next_layer_wants_hc_q8(il, model_.num_layers, true, m), 0, state_->dev_pos,
                   nullptr, false, sparse_qsa, def_ptr, state_->dev_taps, tok_dev);
     }
+    seg_mark(*state_, k_seg_per_layer * k_seg_layers + (SEG_HEAD - SEG_EMBED), c.stream, false);
     if (!c.is_measuring()) {
         seal_step_all_layers(m, c.stream);
     }
@@ -157,12 +160,20 @@ void Qwen4Runtime::emit_decode_full(nn::Ctx& c, int m, bool deferred_commit, boo
     } else {
         make_lm_head().forward(c, final_h, {state_->dev_logits, m, model_.vocab_size});
     }
+    seg_mark(*state_, k_seg_per_layer * k_seg_layers + (SEG_HEAD - SEG_EMBED), c.stream, true);
 }
 
 const float* Qwen4Runtime::run_decode_impl(int m, bool allow_graph, bool record_snapshots,
                                            HeadMode head_mode, int pruned_top_k,
                                            const kernels::TreeSpec* tree_spec_dev) {
     SEPPIA_CHECK(m >= 1 && m <= k_max_decode_m, "qwen4: decode width out of range");
+    struct SegActiveGuard {
+        State* st;
+        explicit SegActiveGuard(State& s) : st(&s) { st->seg_active = st->seg_on; }
+        ~SegActiveGuard() { st->seg_active = false; }
+    };
+    SegActiveGuard seg_guard{*state_};
+    state_->seg_accumulate();
     ensure_kv_capacity(state_->cur_pos + m);
 
     const bool is_tree = (tree_spec_dev != nullptr);
