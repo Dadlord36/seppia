@@ -352,6 +352,14 @@ if(SEPPIA_ENABLE_CUDA)
 
   seppia_static_library(seppia_kernels_attn
     src/kernels/attn/decode_lb.cu
+    src/kernels/attn/decode_lb_m1.cu
+    src/kernels/attn/decode_lb_m2.cu
+    src/kernels/attn/decode_lb_m3.cu
+    src/kernels/attn/decode_lb_m4.cu
+    src/kernels/attn/decode_lb_m5.cu
+    src/kernels/attn/decode_lb_m6.cu
+    src/kernels/attn/decode_lb_m7.cu
+    src/kernels/attn/decode_lb_m8.cu
     src/kernels/attn/decode_m1.cu
     src/kernels/attn/decode_seal.cu
     src/kernels/attn/decode_seal_low.cu
