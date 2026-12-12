@@ -27,7 +27,8 @@
         "SEPPIA_ENABLE_CUDA": "ON",
         "CMAKE_CUDA_ARCHITECTURES": "86;89;120",
         "SEPPIA_BUILD_TESTS": "ON",
-        "SEPPIA_BUILD_CLI": "ON"
+        "SEPPIA_BUILD_CLI": "ON",
+        "SEPPIA_USE_CCACHE": "ON"
       }
     },
     {
@@ -45,7 +46,8 @@
       "displayName": "RTX 4090 (sm_89)",
       "binaryDir": "${sourceDir}/build/sm89",
       "cacheVariables": {
-        "CMAKE_CUDA_ARCHITECTURES": "89"
+        "CMAKE_CUDA_ARCHITECTURES": "89",
+        "SEPPIA_USE_CCACHE": "ON"
       }
     },
     {

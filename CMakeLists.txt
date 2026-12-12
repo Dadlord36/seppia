@@ -1,5 +1,18 @@
 cmake_minimum_required(VERSION 3.28)
 
+option(SEPPIA_USE_CCACHE "Use ccache/sccache as compiler launcher when available" OFF)
+if(SEPPIA_USE_CCACHE)
+  find_program(_seppia_launcher NAMES ccache sccache)
+  if(_seppia_launcher)
+    set(CMAKE_C_COMPILER_LAUNCHER "${_seppia_launcher}")
+    set(CMAKE_CXX_COMPILER_LAUNCHER "${_seppia_launcher}")
+    set(CMAKE_CUDA_COMPILER_LAUNCHER "${_seppia_launcher}")
+    message(STATUS "seppia: using compiler launcher ${_seppia_launcher}")
+  else()
+    message(WARNING "SEPPIA_USE_CCACHE=ON but neither ccache nor sccache found in PATH")
+  endif()
+endif()
+
 project(seppia LANGUAGES C CXX)
 
 option(SEPPIA_ENABLE_CUDA "Build CUDA backend, kernels, and GPU tests" ON)
