@@ -1,6 +1,7 @@
 #include "core/cuda_check.h"
 #include "core/check.h"
 #include "core/math.h"
+#include "kernels/common/pdl.cuh"
 #include "kernels/moe/cache.h"
 
 #include <cuda_runtime.h>
@@ -238,6 +239,7 @@ resize_kernel(Table t, int new_live) {
 
 __global__ void __launch_bounds__(k_max_experts)
 remap_kernel(Table t, const int32_t* __restrict__ idx, int n, int32_t* __restrict__ out_idx) {
+    pdl_wait();
     __shared__ RemapSmem sh;
     const int tid = static_cast<int>(threadIdx.x);
     const int stride = static_cast<int>(blockDim.x);
@@ -624,6 +626,7 @@ void stage_batch(int experts, const TileDesc* miss_tiles, const int32_t* miss_n,
 
 __global__ void route_hit_mask_kernel(const int32_t* __restrict__ expert_slot,
                                       const int32_t* __restrict__ idx, int n, uint8_t* __restrict__ out) {
+    pdl_wait();
     const int i = static_cast<int>(blockIdx.x) * static_cast<int>(blockDim.x) +
                   static_cast<int>(threadIdx.x);
     if (i < n) out[i] = expert_slot[idx[i]] >= 0 ? uint8_t{1} : uint8_t{0};
