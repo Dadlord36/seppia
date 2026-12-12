@@ -1733,6 +1733,7 @@ std::size_t cache_layer(Weights& w, LayerWeights& lw, int experts, int slots, in
     std::array<void*, cache::k_max_planes> dst{};
     std::size_t layer_slot_bytes = 0;
     const int floor_clamped = std::min(floor_slots, slots);
+    int up_planes = 0;
     for (std::size_t i = 0; i < src.size(); ++i) {
         if (src[i] == nullptr) continue;
         const std::size_t stride = total[i] / e;
@@ -1757,6 +1758,7 @@ std::size_t cache_layer(Weights& w, LayerWeights& lw, int experts, int slots, in
         }
         t.planes[static_cast<std::size_t>(t.plane_count++)] = cache::Plane{
             static_cast<const std::byte*>(src[i]), static_cast<std::byte*>(dst[i]), stride};
+        if (i < 3) ++up_planes;
     }
     ex.w13 = dst[0] != nullptr ? dst[0] : ex.w13;
     ex.w13_scale = dst[1] != nullptr ? dst[1] : ex.w13_scale;
@@ -1764,6 +1766,7 @@ std::size_t cache_layer(Weights& w, LayerWeights& lw, int experts, int slots, in
     ex.w2 = dst[3] != nullptr ? dst[3] : ex.w2;
     ex.w2_scale = dst[4] != nullptr ? dst[4] : ex.w2_scale;
     ex.w2_factor = dst[5] != nullptr ? static_cast<const float*>(dst[5]) : ex.w2_factor;
+    t.up_planes = up_planes;
     cache::seed(t, stream);
     lw.moe.cache = t;
     w.moe_cache_slot_bytes += layer_slot_bytes;

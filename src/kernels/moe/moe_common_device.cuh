@@ -579,6 +579,25 @@ __device__ __forceinline__ void decode_row_chunk32(const uint8_t* row_data, cons
             out_bf16x2[i] = pack_bf16x2(static_cast<float>(src[2 * i]) * sc,
                                         static_cast<float>(src[2 * i + 1]) * sc);
         }
+    } else if constexpr (k_fmt == ExpertFormat::q8_0) {
+        const uint16_t* hw = reinterpret_cast<const uint16_t*>(
+            row_data + static_cast<std::size_t>(chunk32) * 34);
+        uint16_t h[17];
+#pragma unroll
+        for (int k = 0; k < 17; ++k) h[k] = hw[k];
+        const float d = quant_f16_to_f32(h[0]);
+#pragma unroll
+        for (int i = 0; i < 16; ++i) {
+            const uint32_t lo_b = static_cast<uint32_t>(h[1 + i] & 0xFFu) << 24;
+            const uint32_t hi_b = static_cast<uint32_t>(h[1 + i] & 0xFF00u) << 16;
+            const float lo = __uint_as_float(
+                                 static_cast<uint32_t>(static_cast<int32_t>(lo_b) >> 24) + 0x4B000100u) -
+                             8388864.0f;
+            const float hi = __uint_as_float(
+                                 static_cast<uint32_t>(static_cast<int32_t>(hi_b) >> 24) + 0x4B000100u) -
+                             8388864.0f;
+            out_bf16x2[i] = pack_bf16x2(lo * d, hi * d);
+        }
     } else {
         float vals[32];
         auto dq32 = [&](auto tag) {
@@ -587,7 +606,6 @@ __device__ __forceinline__ void decode_row_chunk32(const uint8_t* row_data, cons
         };
         if constexpr (k_fmt == ExpertFormat::q4_0) dq32(BlockQ4_0{});
         else if constexpr (k_fmt == ExpertFormat::q5_0) dq32(BlockQ5_0{});
-        else if constexpr (k_fmt == ExpertFormat::q8_0) dq32(BlockQ8_0{});
         else if constexpr (k_fmt == ExpertFormat::iq4_nl) dq32(BlockIQ4_NL{});
         else if constexpr (k_fmt == ExpertFormat::mxfp4) dq32(BlockMXFP4{});
         else if constexpr (k_fmt == ExpertFormat::q4_k ||

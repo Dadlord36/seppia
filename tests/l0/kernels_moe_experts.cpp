@@ -1318,6 +1318,7 @@ void run_moe_bench(const GpuContext& ctx) {
             if (fmt == weights::ExpertFormat::mxfp8) return static_cast<std::size_t>(cols);
             if (fmt == weights::ExpertFormat::iq4_xs) return static_cast<std::size_t>(cols / 256) * 136;
             if (fmt == weights::ExpertFormat::q4_k) return static_cast<std::size_t>(cols / 256) * 144;
+            if (fmt == weights::ExpertFormat::q8_0) return static_cast<std::size_t>(cols) + static_cast<std::size_t>(cols / 32) * 2;
             return static_cast<std::size_t>(cols) * 2;
         };
         auto scale_row_bytes = [](weights::ExpertFormat fmt, int cols) -> std::size_t {
@@ -1427,10 +1428,71 @@ void run_moe_bench(const GpuContext& ctx) {
                weights::ExpertFormat::q4_k, weights::GateUpLayout::split, 38);
     bench_pair("Qwen4 IQ4_XS/Q4_K", nn::moe_shape(ModelConfig::qwen4_35b_a3b()), weights::ExpertFormat::iq4_xs,
                weights::ExpertFormat::q4_k, weights::GateUpLayout::split, 54);
+    bench_pair("Qwen4 Q8_0/Q8_0", nn::moe_shape(ModelConfig::qwen4_35b_a3b()), weights::ExpertFormat::q8_0,
+               weights::ExpertFormat::q8_0, weights::GateUpLayout::split, 54);
     bench_pair("Inkling NVFP4", moe::Shape{}, weights::ExpertFormat::nvfp4,
                weights::ExpertFormat::nvfp4, weights::GateUpLayout::interleaved, 35);
     bench_pair("Inkling MXFP8", moe::Shape{}, weights::ExpertFormat::mxfp8,
                weights::ExpertFormat::mxfp8, weights::GateUpLayout::interleaved, 35);
+
+    {
+        constexpr int k_fill_experts = 256;
+        constexpr int k_fill_slots = 89;
+        constexpr std::size_t k_q8_w13 = 2228224;
+        constexpr std::size_t k_q8_w2 = 1114112;
+        auto src13 = cuda::try_map(static_cast<std::size_t>(k_fill_experts) * k_q8_w13);
+        auto src2 = cuda::try_map(static_cast<std::size_t>(k_fill_experts) * k_q8_w2);
+        SEPPIA_TEST_CHECK(src13.has_value() && src2.has_value());
+        cuda::DeviceBuffer pool13(static_cast<std::size_t>(k_fill_slots) * k_q8_w13);
+        cuda::DeviceBuffer pool2(static_cast<std::size_t>(k_fill_slots) * k_q8_w2);
+        cuda::DeviceBuffer tmem(moe::cache::bytes(k_fill_experts, k_fill_slots));
+        moe::cache::Table tbl = moe::cache::bind(tmem.data(), k_fill_experts, k_fill_slots);
+        tbl.planes[0] = moe::cache::Plane{static_cast<const std::byte*>(src13->device_ptr()),
+                                          static_cast<std::byte*>(pool13.data()), k_q8_w13};
+        tbl.planes[1] = moe::cache::Plane{static_cast<const std::byte*>(src2->device_ptr()),
+                                          static_cast<std::byte*>(pool2.data()), k_q8_w2};
+        tbl.plane_count = 2;
+        moe::cache::seed(tbl, ctx.stream.get());
+        CUDA_CHECK(cudaStreamSynchronize(ctx.stream.get()));
+        for (const int jobs : {1, 2, 4, 8}) {
+            const int sets = (k_fill_experts - k_fill_slots) / jobs;
+            std::vector<DeviceArray<int32_t>> didx;
+            std::vector<DeviceArray<int32_t>> dout;
+            didx.reserve(static_cast<std::size_t>(sets));
+            dout.reserve(static_cast<std::size_t>(sets));
+            for (int s = 0; s < sets; ++s) {
+                std::vector<int32_t> v(static_cast<std::size_t>(jobs));
+                for (int i = 0; i < jobs; ++i) {
+                    v[static_cast<std::size_t>(i)] = k_fill_slots + s * jobs + i;
+                }
+                didx.emplace_back(v);
+                dout.emplace_back(static_cast<std::size_t>(jobs));
+            }
+            auto do_fill = [&](int it) {
+                const int s = it % sets;
+                moe::cache::remap(tbl, didx[static_cast<std::size_t>(s)].get(), jobs,
+                                  dout[static_cast<std::size_t>(s)].get(), ctx.stream.get());
+                moe::cache::fill(tbl, ctx.facts.sms, ctx.stream.get());
+            };
+            const double strm_us = bench_stream_avg_us(ctx.stream.get(), 4, 48, do_fill, false);
+            const double graph_us = bench_stream_avg_us(ctx.stream.get(), 4, 48, do_fill, true);
+            const double moved =
+                static_cast<double>(jobs) * static_cast<double>(k_q8_w13 + k_q8_w2);
+            std::printf("Q8 fill jobs=%d: stream %.2f us (%.1f GB/s) graph %.2f us (%.1f GB/s)\n",
+                        jobs, strm_us, moved / (strm_us * 1e3), graph_us,
+                        moved / (graph_us * 1e3));
+            if (jobs == 8) {
+                auto do_remap = [&](int it) {
+                    const int s = it % sets;
+                    moe::cache::remap(tbl, didx[static_cast<std::size_t>(s)].get(), jobs,
+                                      dout[static_cast<std::size_t>(s)].get(), ctx.stream.get());
+                };
+                const double remap_us =
+                    bench_stream_avg_us(ctx.stream.get(), 4, 48, do_remap, false);
+                std::printf("Q8 remap-only jobs=8: %.2f us\n", remap_us);
+            }
+        }
+    }
 }
 
 void run_prefill_q8_bench(const GpuContext& ctx) {

@@ -316,6 +316,32 @@ void test_wide_fast_hit_and_miss() {
     SEPPIA_TEST_EQ(st.misses, 1ULL);
 }
 
+void test_fill_planes_split() {
+    Fixture fx;
+    DeviceArray<int32_t> d_idx(std::vector<int32_t>{14, 6});
+    DeviceArray<int32_t> d_out(2);
+    cache::remap(fx.t, d_idx.get(), 2, d_out.get(), fx.ctx.stream.get());
+    cache::fill_planes(fx.t, fx.ctx.facts.sms, 0, 1, fx.ctx.stream.get());
+    fx.ctx.sync();
+    const std::vector<int32_t> es = fx.expert_slot();
+    SEPPIA_TEST_CHECK(es[14] >= 0 && es[6] >= 0);
+    std::vector<uint8_t> w(k_stride);
+    for (const int e : {14, 6}) {
+        const int slot = es[static_cast<std::size_t>(e)];
+        CUDA_CHECK(cudaMemcpy(w.data(), static_cast<const uint8_t*>(fx.pool_w.data()) + slot * k_stride,
+                              k_stride, cudaMemcpyDeviceToHost));
+        for (std::size_t b = 0; b < k_stride; ++b) SEPPIA_TEST_CHECK(w[b] == pattern(e, b));
+        float f = 0.0f;
+        CUDA_CHECK(cudaMemcpy(&f, static_cast<const std::byte*>(fx.pool_f.data()) + slot * k_factor_stride,
+                              sizeof(f), cudaMemcpyDeviceToHost));
+        SEPPIA_TEST_CHECK(f != static_cast<float>(e) + 0.5f);
+    }
+    cache::fill_planes(fx.t, fx.ctx.facts.sms, 1, fx.t.plane_count, fx.ctx.stream.get());
+    fx.ctx.sync();
+    fx.expect_slot_holds(es[14], 14);
+    fx.expect_slot_holds(es[6], 6);
+}
+
 }  // namespace
 
 int main() {
@@ -324,6 +350,7 @@ int main() {
         Fixture fx;
         test_seed_and_hits(fx);
         test_lru_eviction(fx);
+        test_fill_planes_split();
         test_active_set_pinning(fx);
         test_split_tiles_preserves_cache(fx);
         test_resize_shrink_and_regrow(fx);

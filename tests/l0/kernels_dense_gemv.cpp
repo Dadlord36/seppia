@@ -1833,9 +1833,10 @@ void run_gemv_bench(const GpuContext& ctx) {
                     static_cast<double>(bytes) / (us * 1e3));
     };
     auto gemv_case = [&](const char* tag, F fmt, int rows, int cols, int m) {
-        const bool split = fmt == F::q8_0;
         const std::size_t db = dense_bytes(fmt, rows, cols);
-        const std::size_t sb = split ? static_cast<std::size_t>(rows) * (cols / 32) * 2 : 0;
+        const std::size_t sb = fmt == F::q8_0   ? static_cast<std::size_t>(rows) * (cols / 32) * 2
+                               : fmt == F::int8 ? static_cast<std::size_t>(rows) * sizeof(float)
+                                                  : 0;
         BenchPool pool(db, sb);
         dense::prepare_q8_1(x.get(), m, cols, dense::q8_1_needs_sum(fmt), s, 0);
         const double us = graph_avg_us(s, pool.slots * 4, [&](int it) {
@@ -1851,6 +1852,13 @@ void run_gemv_bench(const GpuContext& ctx) {
         gemv_case("q8_0 [9216,2048]", F::q8_0, 9216, 2048, m);
         gemv_case("q5_k [12288,2048]", F::q5_k, 12288, 2048, m);
         gemv_case("q6_k [248320,2048]", F::q6_k, 248320, 2048, m);
+        gemv_case("q8_0 head [248320,2048]", F::q8_0, 248320, 2048, m);
+        gemv_case("int8 [8192,2048]", F::int8, 8192, 2048, m);
+        gemv_case("int8 [4096,2048]", F::int8, 4096, 2048, m);
+        gemv_case("int8 [2048,4096]", F::int8, 2048, 4096, m);
+        gemv_case("int8 [512,2048]", F::int8, 512, 2048, m);
+        gemv_case("int8 [8192,256]", F::int8, 8192, 256, m);
+        gemv_case("int8 [2048,512]", F::int8, 2048, 512, m);
         {
             const int rows = 260;
             const int cols = 8192;

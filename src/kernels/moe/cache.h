@@ -44,6 +44,7 @@ struct Table {
     bool has_remapped = false;
     Plane planes[k_max_planes]{};
     int plane_count = 0;
+    int up_planes = 0;
 
     bool is_backed() const noexcept { return slots > 0; }
     bool active() const noexcept { return slots > 0 && (live_slots < experts || has_remapped); }
@@ -65,6 +66,7 @@ void stage_batch(int experts, const TileDesc* miss_tiles, const int32_t* miss_n,
                  TileDesc* out_tiles, int32_t* out_n, int32_t* batch_count,
                  const StagePlanes& stage, int sms, Stream stream);
 void fill(const Table& t, int sms, Stream stream);
+void fill_planes(const Table& t, int sms, int plane_begin, int plane_end, Stream stream);
 // Writes per-route residency mask (1 = expert resident before this call) for research tooling.
 void route_hit_mask(const Table& t, const int32_t* idx, int n, uint8_t* out_mask,
                     Stream stream);
