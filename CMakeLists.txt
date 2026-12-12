@@ -507,7 +507,10 @@ if(SEPPIA_ENABLE_CUDA)
   seppia_link(seppia_tier_cuda PUBLIC seppia_tier_host seppia_core_cuda)
 
   seppia_static_library(seppia_model_qwen4
-    src/models/qwen4/forward.cpp
+    src/models/qwen4/forward_decode.cpp
+    src/models/qwen4/forward_layers.cpp
+    src/models/qwen4/forward_linear.cpp
+    src/models/qwen4/forward_prefill.cpp
     src/models/qwen4/kernels.cu
     src/models/qwen4/load.cpp
     src/models/qwen4/mtp.cpp
