@@ -1593,20 +1593,20 @@ __device__ __forceinline__ void run_q8_stage(const unsigned char* ws, uint32_t a
                 const int idx1 = qs[2 * (l0 + 2) + gs];
                 const uint8_t s0 = k_iq2xs_ksigns[(aux >> (7 * l0)) & 127u];
                 const uint8_t s1 = k_iq2xs_ksigns[(aux >> (7 * (l0 + 2))) & 127u];
-                auto pack4 = [](const int8_t* g, uint8_t s, int shift) {
+                auto pack4 = [](uint32_t grow, uint8_t s, int shift) {
                     uint32_t p = 0;
                     #pragma unroll
                     for (int j = 0; j < 4; ++j) {
-                        const int v = ((s >> (shift + j)) & 1u) != 0u
-                                          ? -static_cast<int>(g[j])
-                                          : static_cast<int>(g[j]);
+                        const int gv =
+                            static_cast<int>(static_cast<int8_t>((grow >> (8 * j)) & 0xFFu));
+                        const int v = ((s >> (shift + j)) & 1u) != 0u ? -gv : gv;
                         p |= static_cast<uint32_t>(static_cast<uint8_t>(static_cast<int8_t>(v)))
                              << (8 * j);
                     }
                     return p;
                 };
-                b0[nt] = pack4(k_iq3xxs_grid[idx0], s0, gs * 4);
-                b1[nt] = pack4(k_iq3xxs_grid[idx1], s1, gs * 4);
+                b0[nt] = pack4(*reinterpret_cast<const uint32_t*>(k_iq3xxs_grid[idx0]), s0, gs * 4);
+                b1[nt] = pack4(*reinterpret_cast<const uint32_t*>(k_iq3xxs_grid[idx1]), s1, gs * 4);
             } else if constexpr (k_fmt == ExpertFormat::iq3_s) {
                 const int pair = ib >> 1;
                 const bool hi = (ib & 1) != 0;
@@ -1619,32 +1619,33 @@ __device__ __forceinline__ void run_q8_stage(const unsigned char* ws, uint32_t a
                                  ((qhb << (8 - 2 * l0 - gs)) & 256);
                 const int idx1 = static_cast<int>(qs[2 * (l0 + 2) + gs]) |
                                  ((qhb << (4 - 2 * l0 - gs)) & 256);
-                auto pack4 = [](const int8_t* g, uint8_t s, int shift) {
+                auto pack4 = [](uint32_t grow, uint8_t s, int shift) {
                     uint32_t p = 0;
                     #pragma unroll
                     for (int j = 0; j < 4; ++j) {
-                        const int v = ((s >> (shift + j)) & 1u) != 0u
-                                          ? -static_cast<int>(g[j])
-                                          : static_cast<int>(g[j]);
+                        const int gv =
+                            static_cast<int>(static_cast<int8_t>((grow >> (8 * j)) & 0xFFu));
+                        const int v = ((s >> (shift + j)) & 1u) != 0u ? -gv : gv;
                         p |= static_cast<uint32_t>(static_cast<uint8_t>(static_cast<int8_t>(v)))
                              << (8 * j);
                     }
                     return p;
                 };
-                b0[nt] = pack4(k_iq3s_grid[idx0], signs[l0], gs * 4);
-                b1[nt] = pack4(k_iq3s_grid[idx1], signs[l0 + 2], gs * 4);
+                b0[nt] = pack4(*reinterpret_cast<const uint32_t*>(k_iq3s_grid[idx0]), signs[l0], gs * 4);
+                b1[nt] = pack4(*reinterpret_cast<const uint32_t*>(k_iq3s_grid[idx1]), signs[l0 + 2],
+                               gs * 4);
             } else if constexpr (k_fmt == ExpertFormat::iq2_xxs ||
                                  k_fmt == ExpertFormat::iq2_xs ||
                                  k_fmt == ExpertFormat::iq2_s) {
                 const int l0 = c >> 1;
                 const int gs = c & 1;
-                auto pack_half = [](const int8_t* g, uint8_t s, int half) {
+                auto pack_half = [](uint64_t grow, uint8_t s, int half) {
                     uint32_t p = 0;
                     #pragma unroll
                     for (int j = 0; j < 4; ++j) {
-                        const int v = ((s >> (half * 4 + j)) & 1u) != 0u
-                                          ? -static_cast<int>(g[half * 4 + j])
-                                          : static_cast<int>(g[half * 4 + j]);
+                        const int gv = static_cast<int>(
+                            static_cast<int8_t>((grow >> (8 * (half * 4 + j))) & 0xFFu));
+                        const int v = ((s >> (half * 4 + j)) & 1u) != 0u ? -gv : gv;
                         p |= static_cast<uint32_t>(static_cast<uint8_t>(static_cast<int8_t>(v)))
                              << (8 * j);
                     }
@@ -1656,23 +1657,27 @@ __device__ __forceinline__ void run_q8_stage(const unsigned char* ws, uint32_t a
                     const int i1 = rb[4 + ib * 8 + l0 + 2];
                     const uint8_t s0 = k_iq2xs_ksigns[(aux >> (7 * l0)) & 127u];
                     const uint8_t s1 = k_iq2xs_ksigns[(aux >> (7 * (l0 + 2))) & 127u];
-                    b0[nt] = pack_half(k_iq2xxs_grid[i0], s0, gs);
-                    b1[nt] = pack_half(k_iq2xxs_grid[i1], s1, gs);
+                    b0[nt] = pack_half(*reinterpret_cast<const uint64_t*>(k_iq2xxs_grid[i0]), s0, gs);
+                    b1[nt] = pack_half(*reinterpret_cast<const uint64_t*>(k_iq2xxs_grid[i1]), s1, gs);
                 } else if constexpr (k_fmt == ExpertFormat::iq2_xs) {
                     const uint16_t q0 = *reinterpret_cast<const uint16_t*>(
                         rb + 4 + (ib * 4 + l0) * 2);
                     const uint16_t q1 = *reinterpret_cast<const uint16_t*>(
                         rb + 4 + (ib * 4 + l0 + 2) * 2);
-                    b0[nt] = pack_half(k_iq2xs_grid[q0 & 511u], k_iq2xs_ksigns[q0 >> 9], gs);
-                    b1[nt] = pack_half(k_iq2xs_grid[q1 & 511u], k_iq2xs_ksigns[q1 >> 9], gs);
+                    b0[nt] = pack_half(*reinterpret_cast<const uint64_t*>(k_iq2xs_grid[q0 & 511u]),
+                                       k_iq2xs_ksigns[q0 >> 9], gs);
+                    b1[nt] = pack_half(*reinterpret_cast<const uint64_t*>(k_iq2xs_grid[q1 & 511u]),
+                                       k_iq2xs_ksigns[q1 >> 9], gs);
                 } else {
                     const uint8_t qhb = rb[68 + ib];
                     const int i0 = static_cast<int>(rb[4 + ib * 4 + l0]) |
                                    ((qhb << (8 - 2 * l0)) & 0x300);
                     const int i1 = static_cast<int>(rb[4 + ib * 4 + l0 + 2]) |
                                    ((qhb << (8 - 2 * (l0 + 2))) & 0x300);
-                    b0[nt] = pack_half(k_iq2s_grid[i0], rb[36 + ib * 4 + l0], gs);
-                    b1[nt] = pack_half(k_iq2s_grid[i1], rb[36 + ib * 4 + l0 + 2], gs);
+                    b0[nt] = pack_half(*reinterpret_cast<const uint64_t*>(k_iq2s_grid[i0]),
+                                       rb[36 + ib * 4 + l0], gs);
+                    b1[nt] = pack_half(*reinterpret_cast<const uint64_t*>(k_iq2s_grid[i1]),
+                                       rb[36 + ib * 4 + l0 + 2], gs);
                 }
             } else {
                 const int ql_off = (kk & 1) ? 32 : 0;

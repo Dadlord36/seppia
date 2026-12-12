@@ -1322,6 +1322,7 @@ void run_moe_bench(const GpuContext& ctx) {
             if (fmt == weights::ExpertFormat::iq3_xxs) return static_cast<std::size_t>(cols / 256) * 98;
             if (fmt == weights::ExpertFormat::iq3_s) return static_cast<std::size_t>(cols / 256) * 110;
             if (fmt == weights::ExpertFormat::q6_k) return static_cast<std::size_t>(cols / 256) * 210;
+            if (fmt == weights::ExpertFormat::q4_k) return static_cast<std::size_t>(cols / 256) * 144;
             return static_cast<std::size_t>(cols) * 2;
         };
         auto scale_row_bytes = [](weights::ExpertFormat fmt, int cols) -> std::size_t {
@@ -1443,6 +1444,10 @@ void run_moe_bench(const GpuContext& ctx) {
                weights::ExpertFormat::nvfp4, weights::GateUpLayout::interleaved, 35);
     bench_pair("Inkling MXFP8", moe::Shape{}, weights::ExpertFormat::mxfp8,
                weights::ExpertFormat::mxfp8, weights::GateUpLayout::interleaved, 35);
+    bench_pair("Arb Q4_K generic", moe::Shape{1024, 512, 16, 8}, weights::ExpertFormat::q4_k,
+               weights::ExpertFormat::q4_k, weights::GateUpLayout::split, 14);
+    bench_pair("Arb Q6_K generic", moe::Shape{1024, 512, 16, 8}, weights::ExpertFormat::q6_k,
+               weights::ExpertFormat::q6_k, weights::GateUpLayout::split, 14);
 
     {
         constexpr int k_fill_experts = 256;
@@ -1507,17 +1512,29 @@ void run_moe_bench(const GpuContext& ctx) {
 void run_prefill_q8_bench(const GpuContext& ctx) {
     constexpr moe::Shape k_sh = nn::moe_shape(ModelConfig::qwen4_35b_a3b());
     const weights::GateUpLayout layout = weights::GateUpLayout::split;
-    if (!moe::wgemm_q8_supported(weights::ExpertFormat::iq4_xs, layout, true, nn::moe_policy(ctx.facts), k_sh)) return;
-    const std::size_t up_bytes = static_cast<std::size_t>(k_sh.experts) * 2 * k_sh.inter * (k_sh.hidden / 256) * 136;
-    const std::size_t dn_bytes = static_cast<std::size_t>(k_sh.experts) * k_sh.hidden * (k_sh.inter / 256) * 144;
+    struct Cfg {
+        weights::ExpertFormat up;
+        weights::ExpertFormat dn;
+        int up_blk;
+        int dn_blk;
+        const char* tag;
+    };
+    const Cfg cfgs[] = {{weights::ExpertFormat::iq4_xs, weights::ExpertFormat::q4_k, 136, 144, "iq4_xs/q4_k"},
+                        {weights::ExpertFormat::iq3_xxs, weights::ExpertFormat::iq3_xxs, 98, 98, "iq3_xxs"}};
+    for (const Cfg& cfg : cfgs) {
+    if (!moe::wgemm_q8_supported(cfg.up, layout, true, nn::moe_policy(ctx.facts), k_sh)) continue;
+    const std::size_t up_bytes =
+        static_cast<std::size_t>(k_sh.experts) * 2 * k_sh.inter * (k_sh.hidden / 256) * cfg.up_blk;
+    const std::size_t dn_bytes =
+        static_cast<std::size_t>(k_sh.experts) * k_sh.hidden * (k_sh.inter / 256) * cfg.dn_blk;
     DeviceArray<uint8_t> w13(up_bytes), w2(dn_bytes);
     CUDA_CHECK(cudaMemsetAsync(w13.get(), 0x3c, w13.bytes(), ctx.stream.get()));
     CUDA_CHECK(cudaMemsetAsync(w2.get(), 0x3c, w2.bytes(), ctx.stream.get()));
     weights::Expert ex{};
     ex.w13 = w13.get();
     ex.w2 = w2.get();
-    ex.w13_format = weights::ExpertFormat::iq4_xs;
-    ex.w2_format = weights::ExpertFormat::q4_k;
+    ex.w13_format = cfg.up;
+    ex.w2_format = cfg.dn;
     ex.gate_up = layout;
 
     Rng rng(4096);
@@ -1562,9 +1579,10 @@ void run_prefill_q8_bench(const GpuContext& ctx) {
         }, true);
         const double macs = static_cast<double>(tokens) * k_sh.top_k * 2.0 * k_sh.inter * k_sh.hidden;
         char label[64];
-        std::snprintf(label, sizeof(label), "iq4_xs/q4_k T=%d", tokens);
+        std::snprintf(label, sizeof(label), "%s T=%d", cfg.tag, tokens);
         std::printf("%-26s | %9.1f | %9.1f | %8.1f | %8.1f\n", label, up_us, dn_us,
                     2.0 * macs / (up_us * 1e6), macs / (dn_us * 1e6));
+    }
     }
 }
 

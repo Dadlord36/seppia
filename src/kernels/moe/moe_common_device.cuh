@@ -645,36 +645,44 @@ __device__ __forceinline__ void decode_row_chunk32(const uint8_t* row_data, cons
             const uint8_t* blk = row_data + static_cast<std::size_t>(sb) * sizeof(BlockQ6_K);
             const int half = sub >> 2;
             const int q_idx = sub & 3;
-            const uint8_t* ql = blk + half * 64 + ((q_idx & 1) ? 32 : 0);
-            const uint8_t* qh = blk + 128 + half * 32;
-            const auto* sc_base = reinterpret_cast<const int8_t*>(blk + 192) + half * 8 + q_idx * 2;
-            const float d = quant_f16_to_f32(load_u16_unaligned(blk + 208));
+            const uint16_t* qlw =
+                reinterpret_cast<const uint16_t*>(blk + half * 64 + ((q_idx & 1) ? 32 : 0));
+            const uint16_t* qhw = reinterpret_cast<const uint16_t*>(blk + 128 + half * 32);
+            const uint16_t scw =
+                *reinterpret_cast<const uint16_t*>(blk + 192 + half * 8 + q_idx * 2);
+            const int8_t sc0 = static_cast<int8_t>(scw & 0xFFu);
+            const int8_t sc1 = static_cast<int8_t>(scw >> 8);
+            const float d = quant_f16_to_f32(*reinterpret_cast<const uint16_t*>(blk + 208));
             const bool hi_nib = q_idx >= 2;
             const int qh_shift = q_idx * 2;
 #pragma unroll
             for (int l = 0; l < 32; ++l) {
-                const int is = l >> 4;
-                const uint8_t lo4 = hi_nib ? static_cast<uint8_t>(ql[l] >> 4)
-                                           : static_cast<uint8_t>(ql[l] & 0x0Fu);
-                const uint8_t hi2 = static_cast<uint8_t>((qh[l] >> qh_shift) & 3u);
+                const uint8_t qlb = static_cast<uint8_t>(qlw[l >> 1] >> (8 * (l & 1)));
+                const uint8_t qhb = static_cast<uint8_t>(qhw[l >> 1] >> (8 * (l & 1)));
+                const uint8_t lo4 = hi_nib ? static_cast<uint8_t>(qlb >> 4)
+                                           : static_cast<uint8_t>(qlb & 0x0Fu);
+                const uint8_t hi2 = static_cast<uint8_t>((qhb >> qh_shift) & 3u);
                 const int q = static_cast<int>(lo4 | (hi2 << 4)) - 32;
-                vals[l] = d * static_cast<float>(sc_base[is]) * static_cast<float>(q);
+                vals[l] = d * static_cast<float>((l >> 4) ? sc1 : sc0) * static_cast<float>(q);
             }
         } else if constexpr (k_fmt == ExpertFormat::iq4_xs) {
             const int sb = chunk32 >> 3;
             const int ib = chunk32 & 7;
             const uint8_t* blk = row_data + static_cast<std::size_t>(sb) * sizeof(BlockIQ4_XS);
-            const float d = quant_f16_to_f32(load_u16_unaligned(blk));
-            const uint16_t scales_h = load_u16_unaligned(blk + 2);
-            const uint8_t* scales_l = blk + 4;
-            const int ls = static_cast<int>(((scales_l[ib >> 1] >> (4 * (ib & 1))) & 0x0Fu) |
+            const float d = quant_f16_to_f32(*reinterpret_cast<const uint16_t*>(blk));
+            const uint16_t scales_h = *reinterpret_cast<const uint16_t*>(blk + 2);
+            const uint8_t slb = static_cast<uint8_t>(
+                (*reinterpret_cast<const uint16_t*>(blk + 4 + ((ib >> 1) & ~1))) >>
+                (8 * ((ib >> 1) & 1)));
+            const int ls = static_cast<int>(((slb >> (4 * (ib & 1))) & 0x0Fu) |
                                             (((scales_h >> (2 * ib)) & 3u) << 4));
             const float dl = d * static_cast<float>(ls - 32);
-            const uint8_t* q = blk + 8 + ib * 16;
+            const uint16_t* qw = reinterpret_cast<const uint16_t*>(blk + 8 + ib * 16);
 #pragma unroll
             for (int j = 0; j < 16; ++j) {
-                vals[j] = dl * static_cast<float>(iq4nl_value(q[j] & 0x0Fu));
-                vals[j + 16] = dl * static_cast<float>(iq4nl_value(q[j] >> 4));
+                const uint8_t qb = static_cast<uint8_t>(qw[j >> 1] >> (8 * (j & 1)));
+                vals[j] = dl * static_cast<float>(iq4nl_value(qb & 0x0Fu));
+                vals[j + 16] = dl * static_cast<float>(iq4nl_value(qb >> 4));
             }
         } else if constexpr (k_fmt == ExpertFormat::iq3_s) {
             const int sb = chunk32 >> 3;
