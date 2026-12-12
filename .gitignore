@@ -14,5 +14,11 @@ build-*/
 work/*
 !work/*.toml
 results/*/*.log
+/*.log
+/*.err
+/*.status
+/serve_*
+/nsys*
+/routes_*.bin
 results/S0-01/ingine_draft_shortlist.bin
 .env

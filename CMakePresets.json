@@ -27,7 +27,8 @@
         "SEPPIA_ENABLE_CUDA": "ON",
         "CMAKE_CUDA_ARCHITECTURES": "86;89;120",
         "SEPPIA_BUILD_TESTS": "ON",
-        "SEPPIA_BUILD_CLI": "ON"
+        "SEPPIA_BUILD_CLI": "ON",
+        "SEPPIA_USE_CCACHE": "ON"
       }
     },
     {
@@ -45,7 +46,17 @@
       "displayName": "RTX 4090 (sm_89)",
       "binaryDir": "${sourceDir}/build/sm89",
       "cacheVariables": {
-        "CMAKE_CUDA_ARCHITECTURES": "89"
+        "CMAKE_CUDA_ARCHITECTURES": "89",
+        "SEPPIA_USE_CCACHE": "ON"
+      }
+    },
+    {
+      "name": "sm89-ptx",
+      "inherits": "sm89",
+      "displayName": "RTX 4090 PTX-only compile check (no ptxas/SASS)",
+      "binaryDir": "${sourceDir}/build/sm89-ptx",
+      "cacheVariables": {
+        "CMAKE_CUDA_ARCHITECTURES": "89-virtual"
       }
     },
     {
@@ -109,15 +120,32 @@
     },
     {
       "name": "dev",
-      "configurePreset": "dev"
+      "configurePreset": "dev",
+      "jobs": 16
     },
     {
       "name": "sm86",
-      "configurePreset": "sm86"
+      "configurePreset": "sm86",
+      "jobs": 16
     },
     {
       "name": "sm89",
-      "configurePreset": "sm89"
+      "configurePreset": "sm89",
+      "jobs": 16
+    },
+    {
+      "name": "sm89-seppia",
+      "displayName": "RTX 4090 (sm_89) seppia binary only",
+      "configurePreset": "sm89",
+      "targets": ["seppia"],
+      "jobs": 16
+    },
+    {
+      "name": "sm89-ptx-seppia",
+      "displayName": "PTX-only compile check (ptxas skipped, not for running)",
+      "configurePreset": "sm89-ptx",
+      "targets": ["seppia"],
+      "jobs": 16
     },
     {
       "name": "sm120",
@@ -156,12 +184,39 @@
     {
       "name": "dev",
       "configurePreset": "dev",
+      "description": "CPU tests only; GPU (l0/l1) tests need the sm89-l0/sm89-l1 presets",
       "output": {
         "outputOnFailure": true
       },
       "filter": {
         "include": {
           "label": "cpu"
+        }
+      }
+    },
+    {
+      "name": "sm89-l0",
+      "configurePreset": "sm89",
+      "description": "sm89 L0 kernel/primitive GPU tests",
+      "output": {
+        "outputOnFailure": true
+      },
+      "filter": {
+        "include": {
+          "label": "l0"
+        }
+      }
+    },
+    {
+      "name": "sm89-l1",
+      "configurePreset": "sm89",
+      "description": "sm89 L1 full-model GPU tests (needs SEPPIA_MODEL_PATH fixtures)",
+      "output": {
+        "outputOnFailure": true
+      },
+      "filter": {
+        "include": {
+          "label": "l1"
         }
       }
     },

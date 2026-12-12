@@ -3,8 +3,9 @@
 #include "core/check.h"
 #include "core/math.h"
 #include "kernels/common/expert_types.h"
+#include "seppia/types.h"
 
-#include <cuda_runtime.h>
+#include <vector_types.h>
 
 #include <cstddef>
 #include <cstdint>
@@ -228,96 +229,96 @@ inline RouteWork bind_route_work(const Workspace& ws, int max_prefill_tokens,
 }
 
 void up(const uint16_t* x_bf16, int m, const int32_t* idx, const Expert& expert,
-        uint16_t* out_bf16, const LaunchPolicy& policy, cudaStream_t stream,
+        uint16_t* out_bf16, const LaunchPolicy& policy, Stream stream,
         const Shape& shape = {}, const float2* delta_gu = nullptr);
 
 void down(const uint16_t* act_bf16, int m, const int32_t* idx, const float* wts,
           const Expert& expert, const float* conv_w, float* conv_state, float* out_f32,
           float* conv_hist_f32, const Workspace& ws, const LaunchPolicy& policy,
-          cudaStream_t stream, const Shape& shape = {});
+          Stream stream, const Shape& shape = {});
 
 void down_tree(const uint16_t* act_bf16, int m, const int32_t* idx, const float* wts,
                const Expert& expert, const float* conv_w, float* conv_state, float* out_f32,
                float* conv_hist_f32, const uint8_t* tree_mask, const Workspace& ws,
-               const LaunchPolicy& policy, cudaStream_t stream, const Shape& shape = {});
+               const LaunchPolicy& policy, Stream stream, const Shape& shape = {});
 
 void dequant_experts(const void* codes, const void* scales, const float* factor,
                      const int32_t* experts, int n, int rows, int cols, ExpertFormat format,
-                     uint16_t* out_bf16, cudaStream_t stream);
+                     uint16_t* out_bf16, Stream stream);
 
 void topk(const float* logits_f32, const float* bias_f32, int tokens, int32_t* idx, float* wts,
-          int32_t* counts, cudaStream_t stream, const Shape& shape = {}, bool use_softmax = false);
+          int32_t* counts, Stream stream, const Shape& shape = {}, bool use_softmax = false);
 
-void route(const int32_t* idx, int tokens, const RouteWork& work, cudaStream_t stream);
+void route(const int32_t* idx, int tokens, const RouteWork& work, Stream stream);
 
 void wgemm_gate_up(const Expert& expert, const uint16_t* x_bf16, int tokens, const RouteWork& work,
-                   uint16_t* act_bf16, const LaunchPolicy& policy, cudaStream_t stream,
+                   uint16_t* act_bf16, const LaunchPolicy& policy, Stream stream,
                    const float2* delta_gu = nullptr);
 
 void wgemm_down(const Expert& expert, const uint16_t* act_bf16, int tokens, const RouteWork& work,
-                uint16_t* down_bf16, const LaunchPolicy& policy, cudaStream_t stream);
+                uint16_t* down_bf16, const LaunchPolicy& policy, Stream stream);
 
 bool wgemm_fp8_supported(ExpertFormat format, GateUpLayout layout, bool is_up,
                          const LaunchPolicy& policy, const Shape& shape = {}) noexcept;
 
 void quantize_fp8(const uint16_t* x_bf16, int rows, int cols, uint8_t* out_fp8, float* out_scales,
-                  cudaStream_t stream);
+                  Stream stream);
 
 void wgemm_gate_up_fp8(const Expert& expert, const uint8_t* x_fp8, const float* x_scales,
                        int tokens, const RouteWork& work, uint16_t* act_bf16,
-                       const LaunchPolicy& policy, cudaStream_t stream);
+                       const LaunchPolicy& policy, Stream stream);
 
 void wgemm_down_fp8(const Expert& expert, const uint8_t* act_fp8, const float* act_scales,
                     int tokens, const RouteWork& work, uint16_t* down_bf16,
-                    const LaunchPolicy& policy, cudaStream_t stream);
+                    const LaunchPolicy& policy, Stream stream);
 
 bool wgemm_int8_supported(ExpertFormat format, GateUpLayout layout, bool is_up,
                           const LaunchPolicy& policy, const Shape& shape = {}) noexcept;
 
 void quantize_int8(const uint16_t* x_bf16, int rows, int cols, int8_t* out_i8, float* out_scales,
-                   cudaStream_t stream);
+                   Stream stream);
 
 void wgemm_gate_up_int8(const Expert& expert, const int8_t* x_i8, const float* x_scales,
                         int tokens, const RouteWork& work, uint16_t* act_bf16,
-                        const LaunchPolicy& policy, cudaStream_t stream);
+                        const LaunchPolicy& policy, Stream stream);
 
 void wgemm_down_int8(const Expert& expert, const int8_t* act_i8, const float* act_scales,
                      int tokens, const RouteWork& work, uint16_t* down_bf16,
-                     const LaunchPolicy& policy, cudaStream_t stream);
+                     const LaunchPolicy& policy, Stream stream);
 
 bool wgemm_q8_supported(ExpertFormat format, GateUpLayout layout, bool is_up,
                         const LaunchPolicy& policy, const Shape& shape = {}) noexcept;
 
 void quantize_q8(const uint16_t* x_bf16, int rows, int cols, int8_t* out_i8, float* out_ds,
-                 cudaStream_t stream);
+                 Stream stream);
 
 void wgemm_gate_up_q8(const Expert& expert, const int8_t* x_i8, const float* x_ds, int tokens,
                       const RouteWork& work, uint16_t* act_bf16, const LaunchPolicy& policy,
-                      cudaStream_t stream);
+                      Stream stream);
 
 void wgemm_down_q8(const Expert& expert, const int8_t* act_i8, const float* act_ds, int tokens,
                    const RouteWork& work, uint16_t* down_bf16, const LaunchPolicy& policy,
-                   cudaStream_t stream);
+                   Stream stream);
 
 void combine(const uint16_t* down_bf16, const float* wts, int tokens, uint16_t* out_bf16,
-             cudaStream_t stream, const Shape& shape = {});
+             Stream stream, const Shape& shape = {});
 
 void lora_gate_up_decode(const uint16_t* x_bf16, int m, const int32_t* idx, const ExpertLora& lora,
-                         float2* delta_gu, float* z_buf, const Shape& shape, cudaStream_t stream);
+                         float2* delta_gu, float* z_buf, const Shape& shape, Stream stream);
 
 void lora_gate_up_prefill(const uint16_t* x_bf16, int tokens, const int32_t* idx,
                           const RouteWork& work, const ExpertLora& lora, float2* delta_gu,
-                          float* z_buf, const Shape& shape, cudaStream_t stream);
+                          float* z_buf, const Shape& shape, Stream stream);
 
 void lora_down_decode(const uint16_t* act_bf16, int m, const int32_t* idx, const float* wts,
                       const ExpertLora& lora, const float* conv_w, float* conv_state,
                       float* out_f32, float* conv_hist_f32, const uint8_t* tree_mask,
-                      float* z_buf, float* z_sum, const Shape& shape, cudaStream_t stream);
+                      float* z_buf, float* z_sum, const Shape& shape, Stream stream);
 
 void lora_down_prefill(const uint16_t* act_bf16, int tokens, const int32_t* idx, const float* wts,
                        const RouteWork& work, const ExpertLora& lora, uint16_t* out_bf16,
                        int32_t* slot_to_pos, float* z_buf, float* z_sum, const Shape& shape,
-                       cudaStream_t stream);
+                       Stream stream);
 
 bool exl3_supports_v2(const Expert& expert, int m, const Shape& shape) noexcept;
 
@@ -325,19 +326,19 @@ std::size_t exl3_v2_scratch_bytes(int m, const Shape& shape) noexcept;
 
 const float* exl3_up_down_slots(const uint16_t* x_bf16, int m, const int32_t* idx, const float* wts,
                                 const Expert& expert, void* ws, std::size_t ws_bytes,
-                                const LaunchPolicy& policy, cudaStream_t stream,
+                                const LaunchPolicy& policy, Stream stream,
                                 const Shape& shape = {}, uint16_t* opt_act_bf16 = nullptr);
 
 bool exl3_prefill_v2_supported(const Expert& expert, const Shape& shape) noexcept;
 
 void exl3_prefill_rot_x(const uint16_t* x_bf16, int tokens, const void* w13_suh_f16,
-                        uint16_t* xh_f16, int hidden, cudaStream_t stream);
+                        uint16_t* xh_f16, int hidden, Stream stream);
 
 void exl3_wgemm_gate_up_v2(const Expert& expert, const uint16_t* xh_f16, int tokens,
-                           const RouteWork& work, uint16_t* act_xh_f16, cudaStream_t stream,
+                           const RouteWork& work, uint16_t* act_xh_f16, Stream stream,
                            uint16_t* opt_act_bf16 = nullptr);
 
 void exl3_wgemm_down_v2(const Expert& expert, const uint16_t* act_xh_f16, int tokens,
-                        const RouteWork& work, uint16_t* down_bf16, cudaStream_t stream);
+                        const RouteWork& work, uint16_t* down_bf16, Stream stream);
 
 }  // namespace seppia::kernels::moe

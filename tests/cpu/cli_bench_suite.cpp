@@ -1,6 +1,6 @@
 #include "cli/bench_suite.h"
 #include "core/os.h"
-#include "engine/fake.h"
+#include "fake_engine.h"
 #include "inkling2_chat_fixture.h"
 #include "test_support.h"
 

@@ -1,6 +1,7 @@
 #include "core/cuda_check.h"
 #include "core/check.h"
-#include "kernels/moe/moe_device.cuh"
+#include "kernels/moe/moe_common_device.cuh"
+#include "kernels/moe/moe_up_device.cuh"
 
 #include <algorithm>
 #include <cstddef>
