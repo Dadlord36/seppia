@@ -285,7 +285,14 @@ Session::PrefillOutcome Session::prepare_and_prefill(
         const int prefill_total = static_cast<int>(n) - start;
         if (on_progress) on_progress(start, 0, prefill_total);
         auto run_prefill = [&](int from, int to) {
-            const int base = from - start;
+            struct ProgressLink {
+                const std::function<void(int reused_tokens, int done_tokens,
+                                         int total_tokens)>* sink;
+                int reused_tokens;
+                int base_tokens;
+                int total_tokens;
+            };
+            const ProgressLink link{&on_progress, start, from - start, prefill_total};
             const models::PrefillRequest req{
                 .tokens = ids.subspan(static_cast<std::size_t>(from),
                                       static_cast<std::size_t>(to - from)),
@@ -294,9 +301,9 @@ Session::PrefillOutcome Session::prepare_and_prefill(
                 .record_taps = drafter_ != nullptr && drafter_->has_taps(),
                 .cancel = cancel,
                 .on_progress = on_progress
-                                   ? std::function<void(int)>{[&on_progress, start, base,
-                                                              prefill_total](int done) {
-                                       on_progress(start, base + done, prefill_total);
+                                   ? std::function<void(int)>{[&link](int done) {
+                                       (*link.sink)(link.reused_tokens,
+                                                    link.base_tokens + done, link.total_tokens);
                                    }}
                                    : std::function<void(int)>{},
             };

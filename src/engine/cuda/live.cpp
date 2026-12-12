@@ -16,6 +16,7 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
@@ -37,6 +38,12 @@ constexpr std::size_t k_auto_fit_margin_bytes = std::size_t{320} << 20;
 double seconds_since(std::chrono::steady_clock::time_point t0) noexcept {
     return std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
 }
+
+int64_t ns_since_epoch(std::chrono::steady_clock::time_point t) noexcept {
+    return std::chrono::duration_cast<std::chrono::nanoseconds>(t.time_since_epoch()).count();
+}
+
+constexpr double k_ns_to_s = 1e-9;
 
 
 
@@ -274,21 +281,33 @@ class LiveEngine final : public Engine {
         }
         if (store_) out.parking = store_->stats();
         {
-            std::lock_guard lock(progress_mu_);
-            out.progress = live_progress_;
-            if (progress_active_) {
-                const auto now = std::chrono::steady_clock::now();
-                out.progress.elapsed_s =
-                    std::chrono::duration<double>(now - progress_started_at_).count();
-                if (out.progress.phase == ProgressPhase::prefill) {
-                    out.progress.prefill_s = out.progress.elapsed_s;
-                } else if (out.progress.phase == ProgressPhase::decode) {
-                    out.progress.decode_s =
-                        std::chrono::duration<double>(now - decode_started_at_).count();
+            LiveProgress& pg = out.progress;
+            pg.phase = static_cast<ProgressPhase>(
+                live_phase_.load(std::memory_order_acquire));
+            pg.prompt_tokens = live_prompt_tokens_.load(std::memory_order_relaxed);
+            pg.reused_tokens = live_reused_tokens_.load(std::memory_order_relaxed);
+            pg.prefill_done_tokens = live_prefill_done_tokens_.load(std::memory_order_relaxed);
+            pg.prefill_total_tokens = live_prefill_total_tokens_.load(std::memory_order_relaxed);
+            pg.generated_tokens = live_generated_tokens_.load(std::memory_order_relaxed);
+            pg.ctx_used_tokens = live_ctx_used_tokens_.load(std::memory_order_relaxed);
+            const int64_t started_ns = progress_started_ns_.load(std::memory_order_relaxed);
+            if (pg.phase != ProgressPhase::idle && started_ns > 0) {
+                const int64_t now_ns =
+                    ns_since_epoch(std::chrono::steady_clock::now());
+                pg.elapsed_s = static_cast<double>(now_ns - started_ns) * k_ns_to_s;
+                if (pg.phase == ProgressPhase::prefill) {
+                    pg.prefill_s = pg.elapsed_s;
+                } else {
+                    pg.ttft_s =
+                        static_cast<double>(ttft_ns_.load(std::memory_order_relaxed)) *
+                        k_ns_to_s;
+                    pg.prefill_s = pg.ttft_s;
+                    pg.decode_s =
+                        static_cast<double>(now_ns -
+                                            decode_started_ns_.load(std::memory_order_relaxed)) *
+                        k_ns_to_s;
                 }
-                if (out.progress.ctx_used_tokens > 0) {
-                    out.used_ctx_tokens = out.progress.ctx_used_tokens;
-                }
+                if (pg.ctx_used_tokens > 0) out.used_ctx_tokens = pg.ctx_used_tokens;
             }
         }
         return out;
@@ -462,44 +481,47 @@ class LiveEngine final : public Engine {
 
   private:
     void begin_progress(int prompt_tokens) {
-        std::lock_guard lock(progress_mu_);
-        live_progress_ = LiveProgress{
-            .phase = ProgressPhase::prefill,
-            .prompt_tokens = prompt_tokens,
-        };
-        progress_started_at_ = std::chrono::steady_clock::now();
-        decode_started_at_ = progress_started_at_;
-        progress_active_ = true;
+        const int64_t now_ns = ns_since_epoch(std::chrono::steady_clock::now());
+        progress_started_ns_.store(now_ns, std::memory_order_relaxed);
+        decode_started_ns_.store(now_ns, std::memory_order_relaxed);
+        ttft_ns_.store(0, std::memory_order_relaxed);
+        live_prompt_tokens_.store(prompt_tokens, std::memory_order_relaxed);
+        live_reused_tokens_.store(0, std::memory_order_relaxed);
+        live_prefill_done_tokens_.store(0, std::memory_order_relaxed);
+        live_prefill_total_tokens_.store(0, std::memory_order_relaxed);
+        live_generated_tokens_.store(0, std::memory_order_relaxed);
+        live_ctx_used_tokens_.store(0, std::memory_order_relaxed);
+        live_phase_.store(static_cast<int>(ProgressPhase::prefill),
+                          std::memory_order_release);
     }
 
     void note_prefill_progress(int reused_tokens, int done_tokens, int total_tokens) {
-        std::lock_guard lock(progress_mu_);
-        if (!progress_active_) return;
-        live_progress_.reused_tokens = reused_tokens;
-        live_progress_.prefill_done_tokens = done_tokens;
-        live_progress_.prefill_total_tokens = total_tokens;
-        live_progress_.ctx_used_tokens = reused_tokens + done_tokens;
+        live_reused_tokens_.store(reused_tokens, std::memory_order_relaxed);
+        live_prefill_done_tokens_.store(done_tokens, std::memory_order_relaxed);
+        live_prefill_total_tokens_.store(total_tokens, std::memory_order_relaxed);
+        live_ctx_used_tokens_.store(reused_tokens + done_tokens,
+                                     std::memory_order_relaxed);
     }
 
     void note_generated_progress(int generated_tokens, bool first_token,
                                  std::chrono::steady_clock::time_point first_at) {
-        std::lock_guard lock(progress_mu_);
-        if (!progress_active_) return;
+        live_generated_tokens_.store(generated_tokens, std::memory_order_relaxed);
+        live_ctx_used_tokens_.store(
+            live_prompt_tokens_.load(std::memory_order_relaxed) + generated_tokens,
+            std::memory_order_relaxed);
         if (first_token) {
-            live_progress_.phase = ProgressPhase::decode;
-            decode_started_at_ = first_at;
-            live_progress_.ttft_s =
-                std::chrono::duration<double>(first_at - progress_started_at_).count();
-            live_progress_.prefill_s = live_progress_.ttft_s;
+            const int64_t first_ns = ns_since_epoch(first_at);
+            decode_started_ns_.store(first_ns, std::memory_order_relaxed);
+            ttft_ns_.store(first_ns - progress_started_ns_.load(std::memory_order_relaxed),
+                           std::memory_order_relaxed);
+            live_phase_.store(static_cast<int>(ProgressPhase::decode),
+                              std::memory_order_release);
         }
-        live_progress_.generated_tokens = generated_tokens;
-        live_progress_.ctx_used_tokens = live_progress_.prompt_tokens + generated_tokens;
     }
 
     void finish_progress() {
-        std::lock_guard lock(progress_mu_);
-        live_progress_.phase = ProgressPhase::idle;
-        progress_active_ = false;
+        live_phase_.store(static_cast<int>(ProgressPhase::idle),
+                          std::memory_order_release);
     }
 
     void refresh_vram_cache() noexcept {
@@ -544,11 +566,16 @@ class LiveEngine final : public Engine {
 
     mutable std::mutex stats_mu_;
     LiveStats cached_stats_{};
-    mutable std::mutex progress_mu_;
-    LiveProgress live_progress_{};
-    std::chrono::steady_clock::time_point progress_started_at_{};
-    std::chrono::steady_clock::time_point decode_started_at_{};
-    bool progress_active_ = false;
+    std::atomic<int> live_phase_{static_cast<int>(ProgressPhase::idle)};
+    std::atomic<int> live_prompt_tokens_{0};
+    std::atomic<int> live_reused_tokens_{0};
+    std::atomic<int> live_prefill_done_tokens_{0};
+    std::atomic<int> live_prefill_total_tokens_{0};
+    std::atomic<int> live_generated_tokens_{0};
+    std::atomic<int> live_ctx_used_tokens_{0};
+    std::atomic<int64_t> progress_started_ns_{0};
+    std::atomic<int64_t> decode_started_ns_{0};
+    std::atomic<int64_t> ttft_ns_{0};
 };
 
 }  // namespace
