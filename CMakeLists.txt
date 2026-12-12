@@ -265,6 +265,22 @@ seppia_library(seppia_serve src/serve)
 seppia_link(seppia_serve PUBLIC seppia_engine_host seppia_text seppia_image nlohmann_json::nlohmann_json)
 seppia_link(seppia_serve PRIVATE httplib::httplib)
 
+if(SEPPIA_BUILD_CLI OR SEPPIA_BUILD_TESTS)
+  seppia_static_library(seppia_cli_support
+    src/cli/args.cpp
+    src/cli/banner.cpp
+    src/cli/bench_suite.cpp
+    src/cli/history.cpp
+    src/cli/hud.cpp
+    src/cli/opencode.cpp
+    src/cli/ppl_eval.cpp
+    src/cli/sampling_defaults.cpp
+    src/cli/sfumato_ui.cpp
+    src/cli/warm.cpp
+  )
+  seppia_link(seppia_cli_support PUBLIC seppia_core_host seppia_serve seppia_text seppia_engine_host)
+endif()
+
 set(WEB_UI_H "${CMAKE_BINARY_DIR}/generated/serve/web_ui.h")
 get_target_property(_seppia_serve_type seppia_serve TYPE)
 if(EXISTS "${CMAKE_SOURCE_DIR}/web/index.html" AND NOT _seppia_serve_type STREQUAL "INTERFACE_LIBRARY")
@@ -503,31 +519,40 @@ if(SEPPIA_ENABLE_CUDA)
   )
 
   if(SEPPIA_BUILD_CLI)
-    file(GLOB _seppia_cli_sources CONFIGURE_DEPENDS "${PROJECT_SOURCE_DIR}/src/cli/*.cpp")
-    if(_seppia_cli_sources)
-      add_executable(seppia ${_seppia_cli_sources})
-      target_include_directories(seppia PRIVATE
-        ${PROJECT_SOURCE_DIR}/include
-        ${PROJECT_SOURCE_DIR}/src
-      )
-      target_link_libraries(seppia PRIVATE
-        seppia_serve
-        seppia_text
-        seppia_image
-        seppia_engine_cuda
-      )
-      if(WIN32)
-        target_sources(seppia PRIVATE src/cli/seppia.manifest)
-        target_link_libraries(seppia PRIVATE ws2_32)
-      elseif(UNIX AND NOT APPLE)
-        set_target_properties(seppia PROPERTIES
-          BUILD_RPATH "$ORIGIN"
-          INSTALL_RPATH "$ORIGIN/../lib;$ORIGIN"
-        )
-      endif()
-      seppia_apply_warnings(seppia)
-      install(TARGETS seppia RUNTIME DESTINATION bin)
+    add_executable(seppia
+      src/cli/bench.cpp
+      src/cli/doctor.cpp
+      src/cli/main.cpp
+      src/cli/ppl.cpp
+      src/cli/serve.cpp
+      src/cli/suffix_build.cpp
+      src/cli/validate.cpp
+      src/cli/warmup.cpp
+    )
+    if(TARGET seppia_cli_support)
+      target_link_libraries(seppia PRIVATE seppia_cli_support)
     endif()
+    target_include_directories(seppia PRIVATE
+      ${PROJECT_SOURCE_DIR}/include
+      ${PROJECT_SOURCE_DIR}/src
+    )
+    target_link_libraries(seppia PRIVATE
+      seppia_serve
+      seppia_text
+      seppia_image
+      seppia_engine_cuda
+    )
+    if(WIN32)
+      target_sources(seppia PRIVATE src/cli/seppia.manifest)
+      target_link_libraries(seppia PRIVATE ws2_32)
+    elseif(UNIX AND NOT APPLE)
+      set_target_properties(seppia PROPERTIES
+        BUILD_RPATH "$ORIGIN"
+        INSTALL_RPATH "$ORIGIN/../lib;$ORIGIN"
+      )
+    endif()
+    seppia_apply_warnings(seppia)
+    install(TARGETS seppia RUNTIME DESTINATION bin)
   endif()
 endif()
 
@@ -577,7 +602,7 @@ if(SEPPIA_BUILD_TESTS)
   seppia_add_test(cpu tier_host tests/cpu/tier_host.cpp seppia_tier_host)
   seppia_add_test(cpu serve_auth tests/cpu/serve_auth.cpp seppia_core_host)
   seppia_add_test(cpu draft_suffix tests/cpu/draft_suffix.cpp seppia_models_common_host seppia_core_host nlohmann_json::nlohmann_json)
-  target_sources(test_draft_suffix PRIVATE "${PROJECT_SOURCE_DIR}/src/cli/history.cpp")
+  target_link_libraries(test_draft_suffix PRIVATE seppia_cli_support)
   seppia_add_test(cpu disk_tier tests/cpu/tier_disk.cpp seppia_tier_host)
   seppia_add_test(cpu edit_parser tests/cpu/edit_parser.cpp seppia_edit_host)
   seppia_add_test(cpu model_name_map tests/cpu/model_name_map.cpp seppia_model_inkling2_host)
@@ -598,24 +623,19 @@ if(SEPPIA_BUILD_TESTS)
   seppia_add_test(cpu text_grammar tests/cpu/text_grammar.cpp seppia_text seppia_model_inkling2_host seppia_model_qwen4_host)
   seppia_add_test(cpu image_decode tests/cpu/image_decode.cpp seppia_image)
   seppia_add_test(cpu engine_options tests/cpu/engine_options.cpp seppia_engine_host seppia_model_qwen4_host seppia_models_common_host seppia_text nlohmann_json::nlohmann_json)
-  target_sources(test_engine_options PRIVATE "${PROJECT_SOURCE_DIR}/src/cli/args.cpp"
-                 "${PROJECT_SOURCE_DIR}/src/cli/warm.cpp" "${PROJECT_SOURCE_DIR}/src/cli/opencode.cpp")
+  target_link_libraries(test_engine_options PRIVATE seppia_cli_support)
   seppia_add_test(cpu cli_sampling_defaults tests/cpu/cli_sampling_defaults.cpp seppia_core_host nlohmann_json::nlohmann_json)
-  target_sources(test_cli_sampling_defaults PRIVATE "${PROJECT_SOURCE_DIR}/src/cli/sampling_defaults.cpp")
+  target_link_libraries(test_cli_sampling_defaults PRIVATE seppia_cli_support)
   seppia_add_test(cpu engine_scheduler tests/cpu/engine_scheduler.cpp seppia_engine_host)
   seppia_add_test(cpu serve_stats_http tests/cpu/serve_stats_http.cpp seppia_serve httplib::httplib nlohmann_json::nlohmann_json)
   seppia_add_test(cpu serve_openai_spec tests/cpu/serve_openai_spec.cpp seppia_serve seppia_models_common_host httplib::httplib nlohmann_json::nlohmann_json)
   seppia_add_test(cpu concurrency tests/cpu/concurrency.cpp seppia_serve seppia_tier_host seppia_models_common_host seppia_model_inkling2_host seppia_model_qwen4_host httplib::httplib nlohmann_json::nlohmann_json)
   seppia_add_test(cpu bench_suite tests/cpu/cli_bench_suite.cpp seppia_engine_host seppia_text nlohmann_json::nlohmann_json)
-  target_sources(test_bench_suite PRIVATE "${PROJECT_SOURCE_DIR}/src/cli/bench_suite.cpp")
+  target_link_libraries(test_bench_suite PRIVATE seppia_cli_support)
   seppia_add_test(cpu cli_ppl tests/cpu/cli_ppl.cpp seppia_core_host nlohmann_json::nlohmann_json)
   seppia_add_test(cpu cli_hud tests/cpu/cli_hud.cpp seppia_core_host seppia_serve)
-  target_sources(test_cli_hud PRIVATE
-    "${PROJECT_SOURCE_DIR}/src/cli/sfumato_ui.cpp"
-    "${PROJECT_SOURCE_DIR}/src/cli/banner.cpp"
-    "${PROJECT_SOURCE_DIR}/src/cli/hud.cpp"
-  )
-  target_sources(test_cli_ppl PRIVATE "${PROJECT_SOURCE_DIR}/src/cli/ppl_eval.cpp")
+  target_link_libraries(test_cli_hud PRIVATE seppia_cli_support)
+  target_link_libraries(test_cli_ppl PRIVATE seppia_cli_support)
 
   if(SEPPIA_ENABLE_CUDA)
     if(NOT WIN32)
