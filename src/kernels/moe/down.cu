@@ -80,7 +80,7 @@ moe_down_fused_generic_kernel(const uint16_t* __restrict__ act, const int32_t* _
 
 template <int kH, int kI, int kExperts, ExpertFormat k_fmt, bool k_loop,
           bool Tree = false>
-__global__ void __launch_bounds__((kI / 128) * 32, 1)
+__global__ void __launch_bounds__((kI / 128) * 32, (k_fmt == ExpertFormat::iq3_xxs) ? 6 : 1)
 moe_down_split_generic_kernel(const uint16_t* __restrict__ act, const int32_t* __restrict__ idx,
                               const float* __restrict__ wts, const uint8_t* __restrict__ w,
                               const void* __restrict__ ws, const float* __restrict__ wfactor,
