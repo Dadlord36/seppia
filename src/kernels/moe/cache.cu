@@ -479,10 +479,11 @@ stage_select_kernel(int experts, const TileDesc* __restrict__ miss_tiles,
     }
 }
 
-__global__ void __launch_bounds__(k_fill_threads) fill_kernel(Table t) {
+__global__ void __launch_bounds__(k_fill_threads) fill_kernel(Table t, int plane_begin,
+                                                            int plane_end) {
     const std::size_t jobs = t.ctl[2];
     if (jobs == 0) return;
-    for (int p = 0; p < t.plane_count; ++p) {
+    for (int p = plane_begin; p < plane_end; ++p) {
         copy_plane_jobs(t.planes[p], jobs, t.job_expert, t.job_slot);
     }
 }
@@ -511,6 +512,8 @@ void validate(const Table& t) {
                  "moe::cache: unbound table");
     SEPPIA_CHECK(t.plane_count >= 0 && t.plane_count <= k_max_planes,
                  "moe::cache: plane count out of range");
+    SEPPIA_CHECK(t.up_planes >= 0 && t.up_planes <= t.plane_count,
+                 "moe::cache: up plane count out of range");
 }
 
 }  // namespace
@@ -635,11 +638,18 @@ void route_hit_mask(const Table& t, const int32_t* idx, int n, uint8_t* out_mask
     CUDA_CHECK(cudaGetLastError());
 }
 
-void fill(const Table& t, int sms, cudaStream_t stream) {
+void fill_planes(const Table& t, int sms, int plane_begin, int plane_end, cudaStream_t stream) {
+    validate(t);
+    SEPPIA_CHECK(plane_begin >= 0 && plane_begin <= plane_end && plane_end <= t.plane_count,
+                 "moe::cache::fill_planes: plane range out of range");
     const unsigned grid = static_cast<unsigned>(
         (sms > 0 && sms < k_fill_max_blocks) ? sms : k_fill_max_blocks);
-    fill_kernel<<<grid, k_fill_threads, 0, stream>>>(t);
+    fill_kernel<<<grid, k_fill_threads, 0, stream>>>(t, plane_begin, plane_end);
     CUDA_CHECK(cudaGetLastError());
+}
+
+void fill(const Table& t, int sms, cudaStream_t stream) {
+    fill_planes(t, sms, 0, t.plane_count, stream);
 }
 
 }  // namespace seppia::kernels::moe::cache

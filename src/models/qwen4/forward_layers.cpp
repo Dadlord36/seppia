@@ -1028,6 +1028,8 @@ void Qwen4Runtime::run_moe_and_combine(nn::Ctx& c, const LayerWeights& lw,
                                         cache);
             }
             const int32_t* const exec_idx = cache.active() ? slot_idx.data : top_idx.data;
+            const bool split_fill = fork_shared && cache.active() && cache.up_planes > 0 &&
+                                    cache.up_planes < cache.plane_count;
             if (fork_shared) {
                 state_->fork_event.record(main_stream);
                 state_->fork_event.wait(state_->aux_stream.get());
@@ -1035,7 +1037,12 @@ void Qwen4Runtime::run_moe_and_combine(nn::Ctx& c, const LayerWeights& lw,
                 if (cache.active()) {
                     kernels::moe::cache::remap(cache, top_idx.data, tokens * shape.top_k,
                                                slot_idx.data, c.stream);
-                    kernels::moe::cache::fill(cache, cfg_.facts.sms, c.stream);
+                    if (split_fill) {
+                        kernels::moe::cache::fill_planes(cache, cfg_.facts.sms, 0,
+                                                         cache.up_planes, c.stream);
+                    } else {
+                        kernels::moe::cache::fill(cache, cfg_.facts.sms, c.stream);
+                    }
                 }
                 state_->join_event.record(state_->aux_stream.get());
                 c.stream = main_stream;
@@ -1057,9 +1064,18 @@ void Qwen4Runtime::run_moe_and_combine(nn::Ctx& c, const LayerWeights& lw,
                     x_u16, tokens, exec_idx, top_wts.data, lw.moe.experts, exl3_ws.data,
                     exl3_ws.bytes, mpol, c.stream, shape);
             } else {
+                if (split_fill) {
+                    state_->fork_event.record(main_stream);
+                    state_->fork_event.wait(state_->aux_stream.get());
+                    kernels::moe::cache::fill_planes(cache, cfg_.facts.sms, cache.up_planes,
+                                                     cache.plane_count,
+                                                     state_->aux_stream.get());
+                    state_->join_event.record(state_->aux_stream.get());
+                }
                 auto* act_u16 = reinterpret_cast<uint16_t*>(up_act.data);
                 kernels::moe::up(x_u16, tokens, exec_idx, lw.moe.experts, act_u16, mpol, c.stream,
                                  shape);
+                if (split_fill) state_->join_event.wait(main_stream);
 
                 kernels::moe::Workspace mws{state_->moe_scratch, state_->moe_scratch_bytes,
                                             state_->moe_counters, state_->moe_counter_bytes};
