@@ -311,6 +311,8 @@ if(SEPPIA_ENABLE_CUDA)
   endif()
 
   seppia_static_library(seppia_kernels_common
+    src/kernels/common/iq_grids.cu
+    src/kernels/common/iq3s_grid.cu
     src/kernels/common/l2.cu
   )
   target_link_libraries(seppia_kernels_common PUBLIC seppia_core_cuda)

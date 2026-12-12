@@ -5,7 +5,9 @@ Mirrors iq2xs_init_impl / iq3xs_init_impl in ggml-quants.c:
   IQ2 family (incl. IQ1_S/M grid): pos[i] = 2*((kgrid[k] >> 2*i) & 3) + 1, i=0..7
   IQ3_XXS:                        pos[i] = 2*((kgrid[k] >> 3*i) & 7) + 1, i=0..3
 Also emits ksigns_iq2xs[128] parsed from ggml-common.h.
-Output: src/kernels/common/iq_grids.cuh
+Outputs: src/kernels/common/iq_grids.cuh (extern __device__ decls for
+device pass, inline static tables for host) and iq_grids.cu (the single
+__device__ definitions, compiled once into seppia_kernels_common).
 """
 import re
 import pathlib
@@ -46,10 +48,18 @@ def grid3(kgrid, n):
     return out
 
 
-def emit(name, rows, width):
-    lines = [f"__device__ static const int8_t {name}[{len(rows)}][{width}] = {{"]
+def emit(name, rows, width, prefix):
+    lines = [f"{prefix} {name}[{len(rows)}][{width}] = {{"]
     for r in rows:
         lines.append("    {" + ", ".join(str(v) for v in r) + "},")
+    lines.append("};")
+    return lines
+
+
+def emit_ksigns(prefix):
+    lines = [f"{prefix} k_iq2xs_ksigns[128] = {{"]
+    for i in range(0, 128, 16):
+        lines.append("    " + ", ".join(str(v) for v in ksigns[i:i + 16]) + ",")
     lines.append("};")
     return lines
 
@@ -69,16 +79,29 @@ assert m, "ksigns not found"
 ksigns = [int(x) for x in re.findall(r"\d+", m.group(1))]
 assert len(ksigns) == 128, len(ksigns)
 
+OUT_CU = ROOT / "src" / "kernels" / "common" / "iq_grids.cu"
+
 lines = ["#pragma once", "", "#include <cstdint>", "", "namespace seppia::kernels {", "",
-         "#if defined(__CUDACC__)"]
+         "#if defined(__CUDA_ARCH__)"]
 for name, rows, width in tables:
-    lines += emit(name, rows, width)
+    lines.append(f"extern __device__ const int8_t {name}[{len(rows)}][{width}];")
+lines.append("extern __device__ const uint8_t k_iq2xs_ksigns[128];")
+lines.append("#else")
+for name, rows, width in tables:
+    lines += emit(name, rows, width, "static const int8_t")
     lines.append("")
-lines.append("__device__ static const uint8_t k_iq2xs_ksigns[128] = {")
-for i in range(0, 128, 16):
-    lines.append("    " + ", ".join(str(v) for v in ksigns[i:i + 16]) + ",")
-lines += ["};", "#endif", "", "}  // namespace seppia::kernels", ""]
+lines += emit_ksigns("static const uint8_t")
+lines += ["#endif", "", "}  // namespace seppia::kernels", ""]
 OUT.write_text("\n".join(lines))
+
+cu = ['#include "kernels/common/iq_grids.cuh"', "", "namespace seppia::kernels {", "",
+      "#if defined(__CUDA_ARCH__)"]
+for name, rows, width in tables:
+    cu += emit(name, rows, width, "__device__ const int8_t")
+    cu.append("")
+cu += emit_ksigns("__device__ const uint8_t")
+cu += ["#endif", "", "}  // namespace seppia::kernels", ""]
+OUT_CU.write_text("\n".join(cu))
 for name, rows, width in tables:
     print(name, len(rows), "x", width, "first", rows[0], "last", rows[-1])
 print("ksigns first16", ksigns[:16])
