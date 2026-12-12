@@ -94,6 +94,53 @@ void report_cache(const Weights& w) noexcept {
 
 }  // namespace
 
+void State::seg_accumulate() noexcept {
+    if (!seg_on) return;
+    for (int i = 0; i < k_seg_pairs; ++i) {
+        if (!seg_armed[i]) continue;
+        seg_armed[i] = false;
+        float ms = 0.0f;
+        if (cudaEventElapsedTime(&ms, seg_ev[i * 2], seg_ev[i * 2 + 1]) == cudaSuccess) {
+            seg_total_ms[i] += ms;
+            seg_count[i] += 1;
+        } else {
+            (void)cudaGetLastError();
+        }
+    }
+    if (++seg_queries % 32 == 0) seg_report();
+}
+
+void State::seg_report() const noexcept {
+    if (!seg_on) return;
+    static constexpr const char* k_seg_names[k_seg_per_layer] = {
+        "hc_attn_mix", "attn_core",  "hc_post_attn", "hc_mlp_mix", "moe",        "hc_post_mlp",
+        "hc_norm",     "hc_down",    "hc_silu",      "hc_up",      "hc_premix",  "gdn_lin",
+        "gdn_conv",    "gdn_rec",    "gdn_norm",     "moe_router", "moe_fill1",  "moe_up",
+        "moe_down",    "ple",        "-",            "-",          "embed",      "head"};
+    static constexpr const char* k_seg_tags[k_seg_layers] = {"L1", "L19", "L39"};
+    for (int slot = 0; slot < k_seg_layers; ++slot) {
+        for (int seg = 0; seg < k_seg_per_layer; ++seg) {
+            const int idx = slot * k_seg_per_layer + seg;
+            if (seg_count[idx] == 0) continue;
+            char msg[160];
+            std::snprintf(msg, sizeof(msg), "seg %s/%s avg %.2f us count %ld", k_seg_tags[slot],
+                          k_seg_names[seg],
+                          seg_total_ms[idx] * 1000.0 / static_cast<double>(seg_count[idx]),
+                          seg_count[idx]);
+            log::info(msg);
+        }
+    }
+    for (int seg = SEG_EMBED; seg <= SEG_HEAD; ++seg) {
+        const int idx = k_seg_per_layer * k_seg_layers + (seg - SEG_EMBED);
+        if (seg_count[idx] == 0) continue;
+        char msg[160];
+        std::snprintf(msg, sizeof(msg), "seg global/%s avg %.2f us count %ld", k_seg_names[seg],
+                      seg_total_ms[idx] * 1000.0 / static_cast<double>(seg_count[idx]),
+                      seg_count[idx]);
+        log::info(msg);
+    }
+}
+
 bool Weights::set_moe_cache_slots(int target_slots, Stream stream) {
     if (moe_cache_planes.empty() || moe_cache_max_slots <= 0) return false;
     target_slots = std::clamp(target_slots, moe_cache_floor_slots, moe_cache_max_slots);
@@ -202,6 +249,10 @@ Qwen4Runtime::Qwen4Runtime(const RuntimeConfig& cfg, edit::Plan edit_plan)
     if (const std::string route_log = env::str("SEPPIA_ROUTE_LOG"); !route_log.empty()) {
         route_recorder_ = make_route_recorder(route_log, model_.num_layers);
     }
+    if (env::str("SEPPIA_SEG_TIMERS") == "1") {
+        state_->seg_on = true;
+        for (auto& ev : state_->seg_ev) CUDA_CHECK(cudaEventCreate(&ev));
+    }
     tap_slot_.assign(static_cast<std::size_t>(model_.num_layers), -1);
 
     weights_ = load_weights(cfg_, model_, stream_.get());
@@ -246,6 +297,11 @@ Qwen4Runtime::~Qwen4Runtime() noexcept {
         cuda::drain_teardown(state_->aux_stream.get());
     }
     cuda::drain_teardown(stream_.get());
+    if (state_ && state_->seg_on) {
+        state_->seg_accumulate();
+        state_->seg_report();
+        for (auto& ev : state_->seg_ev) CUDA_CHECK(cudaEventDestroy(ev));
+    }
     if (weights_ != nullptr) report_cache(*weights_);
 }
 

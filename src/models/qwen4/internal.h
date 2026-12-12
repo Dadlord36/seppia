@@ -192,6 +192,38 @@ struct WideGraphPayload {
     __nv_bfloat16* final_h = nullptr;
 };
 
+inline constexpr int k_seg_per_layer = 24;
+inline constexpr int k_seg_layers = 3;
+inline constexpr int k_seg_pairs = k_seg_per_layer * k_seg_layers + 2;
+enum Seg : int {
+    SEG_HC_ATTN_MIX,
+    SEG_ATTN_CORE,
+    SEG_HC_POST_ATTN,
+    SEG_HC_MLP_MIX,
+    SEG_MOE,
+    SEG_HC_POST_MLP,
+    SEG_HC_NORM,
+    SEG_HC_DOWN,
+    SEG_HC_SILU,
+    SEG_HC_UP,
+    SEG_HC_PREMIX,
+    SEG_GDN_LIN,
+    SEG_GDN_CONV,
+    SEG_GDN_REC,
+    SEG_GDN_NORM,
+    SEG_MOE_ROUTER,
+    SEG_MOE_FILL1,
+    SEG_MOE_UP,
+    SEG_MOE_DOWN,
+    SEG_PLE,
+    SEG_EMBED = 22,
+    SEG_HEAD = 23,
+};
+
+inline int seg_slot_of(int layer) {
+    return layer == 1 ? 0 : layer == 19 ? 1 : layer == 39 ? 2 : -1;
+}
+
 struct State {
     kv::Format kv_fmt = kv::Format::fp8;
     int max_ctx = 0;
@@ -286,6 +318,17 @@ struct State {
     int32_t* gdn_norm_counters = nullptr;
     std::size_t gdn_norm_counter_bytes = 0;
 
+    bool seg_on = false;
+    bool seg_active = false;
+    bool seg_armed[k_seg_pairs] = {};
+    std::array<cudaEvent_t, k_seg_pairs * 2> seg_ev{};
+    double seg_total_ms[k_seg_pairs] = {};
+    long seg_count[k_seg_pairs] = {};
+    int seg_queries = 0;
+
+    void seg_accumulate() noexcept;
+    void seg_report() const noexcept;
+
     cuda::Arena decode_scratch;
     cuda::Arena prefill_scratch;
 
@@ -373,6 +416,27 @@ struct State {
     int last_set_m = 1;
     std::array<int32_t, k_max_decode_m> last_set_tokens{};
 };
+
+inline int seg_pair(int layer, int seg) {
+    const int slot = seg_slot_of(layer);
+    return slot < 0 ? -1 : slot * k_seg_per_layer + seg;
+}
+
+// Env-gated (SEPPIA_SEG_TIMERS=1) segment timers. Records only outside graph
+// capture (event handles cannot be shared across graphs); eager decode only.
+inline void seg_mark(State& st, int pair_idx, cudaStream_t stream, bool end) {
+    if (st.seg_on && st.seg_active && pair_idx >= 0) {
+        cudaStreamCaptureStatus status = cudaStreamCaptureStatusNone;
+        if (cudaStreamGetCaptureInfo(stream, &status, nullptr) != cudaSuccess) {
+            (void)cudaGetLastError();
+            return;
+        }
+        if (status == cudaStreamCaptureStatusNone) {
+            CUDA_CHECK(cudaEventRecord(st.seg_ev[pair_idx * 2 + (end ? 1 : 0)], stream));
+            if (!end) st.seg_armed[pair_idx] = true;
+        }
+    }
+}
 
 struct RouteRecorder {
     struct RoundMeta {
@@ -543,7 +607,7 @@ class Qwen4Runtime final : public ModelRuntime {
                                          nn::Tensor<const __nv_bfloat16> pre_normed,
                                          float* inject_out, bool xn_q8_ready, bool emit_x_q8,
                                          uint16_t* taps, int num_taps, int tap_slot,
-                                         bool& x_q8_ready) const;
+                                         bool& x_q8_ready, int seg_layer_idx = -1) const;
     struct DeferredStash {
         __nv_bfloat16* const* gdn_qkv = nullptr;
         __nv_bfloat16* const* gdn_conv_in = nullptr;
