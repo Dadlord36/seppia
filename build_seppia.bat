@@ -11,6 +11,6 @@ echo === CONFIGURE === >> "%LOG%"
 cmake --preset sm89 >> "%LOG%" 2>&1
 if errorlevel 1 ( echo CONFIGURE_FAILED > "%STATUS%" & exit /b 1 )
 echo === BUILD === >> "%LOG%"
-cmake --build --preset sm89 -j >> "%LOG%" 2>&1
+cmake --build --preset sm89 -j 16 >> "%LOG%" 2>&1
 if errorlevel 1 ( echo BUILD_FAILED > "%STATUS%" & exit /b 1 )
 echo BUILD_OK > "%STATUS%"
