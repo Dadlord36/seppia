@@ -247,7 +247,6 @@ seppia_link(seppia_image PUBLIC seppia_core_host)
 seppia_link(seppia_image PRIVATE seppia_stb seppia_webp)
 
 seppia_static_library(seppia_engine_host
-  src/engine/fake.cpp
   src/engine/options.cpp
   src/engine/scheduler.cpp
 )
@@ -582,12 +581,14 @@ install(FILES LICENSE THIRD_PARTY_NOTICES.txt DESTINATION .)
 if(SEPPIA_BUILD_TESTS)
   enable_testing()
 
-  add_library(seppia_test_support INTERFACE)
-  target_include_directories(seppia_test_support INTERFACE
+  add_library(seppia_test_support STATIC ${PROJECT_SOURCE_DIR}/tests/common/fake_engine.cpp)
+  target_include_directories(seppia_test_support PUBLIC
     ${PROJECT_SOURCE_DIR}/tests/common
     ${PROJECT_SOURCE_DIR}/include
     ${PROJECT_SOURCE_DIR}/src
   )
+  target_link_libraries(seppia_test_support PUBLIC seppia_engine_host seppia_image)
+  seppia_apply_warnings(seppia_test_support)
 
   function(seppia_add_test label name rel_src)
     set(_full_src "${PROJECT_SOURCE_DIR}/${rel_src}")

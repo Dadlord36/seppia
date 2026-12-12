@@ -1,5 +1,5 @@
 #include "core/log.h"
-#include "engine/fake.h"
+#include "fake_engine.h"
 #include "engine/scheduler.h"
 #include "inkling2_chat_fixture.h"
 #include "kernels/common/attr_cache.h"
