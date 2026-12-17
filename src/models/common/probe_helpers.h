@@ -75,6 +75,9 @@ inline void parse_common_json(const JsonProbeView& view, ModelConfig& cfg) {
         cfg.rotary_dim = static_cast<int>(partial_rotary * static_cast<float>(cfg.head_dim) + 0.5f);
     }
     cfg.rms_norm_eps = json_float(text, "rms_norm_eps", cfg.rms_norm_eps);
+    cfg.context_length = json_int(text, "max_position_embeddings",
+                                  json_int(text, "model_max_length",
+                                          json_int(root, "max_position_embeddings", cfg.context_length)));
     if (root.contains("vision_config") && root["vision_config"].is_object()) {
         cfg.has_vision = true;
     }
@@ -100,6 +103,7 @@ inline void parse_common_gguf(const gguf::File& file, std::string_view pfx, Mode
     }
     if (auto v = gguf_int(file, pfx, "vocab_size", 0); v > 0) cfg.vocab_size = v;
     cfg.rotary_dim = gguf_int(file, pfx, "rope.dimension_count", cfg.rotary_dim);
+    cfg.context_length = gguf_int(file, pfx, "context_length", cfg.context_length);
 }
 
 inline void finalize_standard_transformer(const JsonProbeView* view, ModelConfig& cfg) {

@@ -65,7 +65,16 @@ std::size_t free_vram_bytes() {
 int fit_ctx_or_throw(const ResolvedOptions& resolved, std::size_t margin_bytes, const char* caller,
                      const ModelConfig& model, std::optional<kv::Format> kv_override) {
     const gpu::Profile& profile = resolved.profile;
-    if (profile.ctx.mode != gpu::CtxMode::auto_fit) return profile.ctx.tokens;
+    int requested = profile.ctx.tokens;
+    if (model.context_length > 0 && requested > model.context_length) {
+        const std::string msg = "requested context " + std::to_string(requested) +
+                                " exceeds the model's native " + std::to_string(model.context_length) +
+                                "; clamping to native context";
+        perf::state().note("ctx_clamped_to_native", msg.c_str());
+        log::warn(msg);
+        requested = model.context_length;
+    }
+    if (profile.ctx.mode != gpu::CtxMode::auto_fit) return requested;
     std::size_t free_bytes = free_vram_bytes();
     if (resolved.options.vram_budget_bytes > 0 && resolved.free_vram_bytes >= free_bytes) {
         const std::size_t used = resolved.free_vram_bytes - free_bytes;
@@ -73,7 +82,7 @@ int fit_ctx_or_throw(const ResolvedOptions& resolved, std::size_t margin_bytes, 
         free_bytes = std::min(free_bytes, left + margin_bytes);
     }
     const kv::Format kv_fmt = kv_override.value_or(profile.precision.kv);
-    const int fitted = gpu::fit_ctx(free_bytes, margin_bytes, kv_fmt, profile.ctx.tokens, model);
+    const int fitted = gpu::fit_ctx(free_bytes, margin_bytes, kv_fmt, requested, model);
     if (fitted < 16) {
         throw std::runtime_error(std::string(caller) +
                                  ": insufficient free VRAM to fit minimum context");

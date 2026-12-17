@@ -26,10 +26,11 @@ namespace q4 = seppia::models::qwen4;
 
 void write_synthetic_qwen4_gguf(const std::filesystem::path& path) {
     test::GgufWriter w;
-    w.header(0, 27);
+    w.header(0, 29);
     w.kv_str("general.architecture", "qwen4exp");
     w.kv_u32("qwen4exp.embedding_length", 2048);
     w.kv_u32("qwen4exp.block_count", 40);
+    w.kv_u32("qwen4exp.context_length", 1048576);
     w.kv_u32("qwen4exp.attention.head_count", 16);
     w.kv_u32("qwen4exp.attention.head_count_kv", 2);
     w.kv_u32("qwen4exp.attention.key_length", 256);
@@ -47,6 +48,7 @@ void write_synthetic_qwen4_gguf(const std::filesystem::path& path) {
     w.kv_u32("qwen4exp.ssm.group_count", 16);
     w.kv_u32("qwen4exp.ssm.time_step_rank", 32);
     w.kv_u32("qwen4exp.ssm.state_size", 128);
+    w.kv_u32("qwen4exp.ssm.inner_size", 4096);
     w.kv_u32("qwen4exp.ssm.conv_kernel", 4);
     w.kv_u32("qwen4exp.attention.indexer.head_count", 4);
     w.kv_u32("qwen4exp.attention.indexer.key_length", 128);
@@ -63,6 +65,7 @@ void write_synthetic_qwen4_gguf(const std::filesystem::path& path) {
 void verify_qwen4_config(const ModelConfig& cfg) {
     SEPPIA_TEST_EQ(cfg.hidden, 2048);
     SEPPIA_TEST_EQ(cfg.num_layers, 40);
+    SEPPIA_TEST_EQ(cfg.context_length, 1048576);
     SEPPIA_TEST_EQ(cfg.full_visits, 10);
     SEPPIA_TEST_EQ(cfg.q_heads, 16);
     SEPPIA_TEST_EQ(cfg.kv_heads, 2);

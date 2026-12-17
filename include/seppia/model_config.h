@@ -61,6 +61,7 @@ struct ModelConfig {
     RopeKind rope_kind = RopeKind::neox;
     bool has_vision = false;
     bool has_mtp = false;
+    int context_length = 0;
 
     constexpr int gqa() const noexcept { return kv_heads > 0 ? q_heads / kv_heads : 0; }
     constexpr int kv_dim() const noexcept { return kv_heads * head_dim; }
@@ -123,6 +124,7 @@ struct ModelConfig {
             .rope_kind = RopeKind::neox,
             .has_vision = true,
             .has_mtp = true,
+            .context_length = 1048576,
         };
     }
 

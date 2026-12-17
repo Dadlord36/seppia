@@ -61,8 +61,12 @@ void parse_gguf(const gguf::File& file, std::string_view pfx, ModelConfig& cfg) 
     cfg.hc_lowrank = gguf_int(file, pfx, "hyper_connection.low_rank", cfg.hc_lowrank);
     cfg.full_attn_interval = gguf_int(file, pfx, "full_attention_interval", cfg.full_attn_interval);
     cfg.gdn_k_heads = gguf_int(file, pfx, "ssm.group_count", cfg.gdn_k_heads);
-    cfg.gdn_v_heads = gguf_int(file, pfx, "ssm.time_step_rank", cfg.gdn_v_heads);
-    cfg.gdn_head_dim = gguf_int(file, pfx, "ssm.state_size", cfg.gdn_head_dim);
+    const int ssm_state_size = gguf_int(file, pfx, "ssm.state_size", cfg.gdn_head_dim);
+    cfg.gdn_head_dim = ssm_state_size;
+    const int ssm_inner_size = gguf_int(file, pfx, "ssm.inner_size", 0);
+    cfg.gdn_v_heads = (ssm_inner_size > 0 && ssm_state_size > 0)
+                          ? (ssm_inner_size / ssm_state_size)
+                          : gguf_int(file, pfx, "ssm.time_step_rank", cfg.gdn_v_heads);
     cfg.gdn_conv_k = gguf_int(file, pfx, "ssm.conv_kernel", cfg.gdn_conv_k);
     cfg.indexer_q_heads = gguf_int(file, pfx, "attention.indexer.head_count", cfg.indexer_q_heads);
     cfg.indexer_head_dim = gguf_int(file, pfx, "attention.indexer.key_length", cfg.indexer_head_dim);
