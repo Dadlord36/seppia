@@ -394,7 +394,8 @@ s8tc_gemv_16r_splitk_fused_kernel(const uint8_t* __restrict__ w_tiles,
             if constexpr (OutF32) {
                 static_cast<float*>(out)[gr] = round_bf16(total);
             } else {
-                static_cast<uint16_t*>(out)[gr] = f32_to_bf16_bits(total);
+                store_dense_bf16(static_cast<uint16_t*>(out), static_cast<std::size_t>(gr), total,
+                                 epi);
             }
         }
         pdl_trigger();
