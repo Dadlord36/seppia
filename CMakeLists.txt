@@ -668,6 +668,7 @@ if(SEPPIA_ENABLE_CUDA)
     src/models/common/hybrid/kernels/ops.cu
     src/models/common/logprob_capture.cpp
     src/models/common/sampler.cpp
+    src/models/common/stage.cpp
     src/models/common/spec/make.cpp
     src/models/common/spec/suffix_drafter.cpp
     src/models/common/spill/forward.cpp
