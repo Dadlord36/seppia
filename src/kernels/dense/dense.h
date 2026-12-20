@@ -616,13 +616,28 @@ void head_logits(const void* x_bf16, const weights::Dense& w, float* out, Stream
 void quantize_act_fp8(const void* x_bf16, int rows, int cols, void* out_fp8, float* out_scales,
                       Stream stream);
 
-inline constexpr std::size_t mxfp8_swizzled_scale_bytes(int rows, int cols) noexcept {
-    if (rows <= 0 || cols <= 0 || (cols % 32) != 0) return 0;
+inline constexpr std::size_t swizzled_scale_128x4_bytes(int rows, int cols,
+                                                        int group_elems) noexcept {
+    if (rows <= 0 || cols <= 0 || group_elems <= 0 || (cols % group_elems) != 0) return 0;
     const std::size_t rows_pad = (static_cast<std::size_t>(rows) + 127u) & ~std::size_t{127u};
-    const std::size_t k_sf = static_cast<std::size_t>(cols >> 5);
+    const std::size_t k_sf = static_cast<std::size_t>(cols / group_elems);
     const std::size_t k_sf_pad = (k_sf + 3u) & ~std::size_t{3u};
     return rows_pad * k_sf_pad;
 }
+
+inline constexpr std::size_t mxfp8_swizzled_scale_bytes(int rows, int cols) noexcept {
+    return swizzled_scale_128x4_bytes(rows, cols, 32);
+}
+
+inline constexpr std::size_t nvfp4_swizzled_scale_bytes(int rows, int cols) noexcept {
+    return swizzled_scale_128x4_bytes(rows, cols, 16);
+}
+
+void quantize_bf16_to_nvfp4_swz(const void* x_bf16, int m, int k, float inv_act_scale,
+                                void* out_fp4, uint8_t* out_scales_swz, Stream stream);
+
+void swizzle_nvfp4_scales_128x4(const uint8_t* scales_flat, int rows, int cols, uint8_t* scales_swz,
+                                Stream stream);
 
 inline constexpr int mxfp8_cublaslt_min_m(const weights::Dense& w,
                                           const gpu::Facts& facts) noexcept {

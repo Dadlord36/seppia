@@ -498,6 +498,7 @@ if(SEPPIA_ENABLE_CUDA)
     src/kernels/dense/mix.cu
     src/kernels/dense/mix_fused_l2.cu
     src/kernels/dense/mx_decode.cu
+    src/kernels/dense/nvfp4_quant_120a.cu
     src/kernels/dense/q8_tc_gemm.cu
     src/kernels/dense/router.cu
     src/kernels/dense/rows.cu
