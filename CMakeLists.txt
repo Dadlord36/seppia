@@ -90,7 +90,7 @@ function(seppia_apply_warnings target)
       )
     else()
       target_compile_options(${target} PRIVATE
-        "$<$<COMPILE_LANGUAGE:CUDA>:-Xcompiler=-Werror=return-type,-Werror=switch>"
+        "$<$<COMPILE_LANGUAGE:CUDA>:-Xcompiler=-Werror=return-type,-Werror=switch,-Werror=unused-function>"
       )
     endif()
   endif()
@@ -1124,6 +1124,8 @@ if(SEPPIA_BUILD_TESTS)
     set_tests_properties(nn_ctx PROPERTIES LABELS "cpu;mt")
     seppia_add_test(cpu nn_ctx_exactness_invariants tests/cpu/nn_ctx_exactness_invariants.cpp seppia_nn)
     set_tests_properties(nn_ctx_exactness_invariants PROPERTIES LABELS "cpu;mt")
+    seppia_add_test(cpu dispatch_matrix tests/cpu/dispatch_matrix.cpp seppia_nn)
+    set_tests_properties(dispatch_matrix PROPERTIES LABELS "cpu;mt")
     seppia_add_test(l0 tier_disk_pinned tests/l0/tier_disk_pinned.cpp seppia_tier_cuda)
     seppia_add_test(l0 core_dma_batch tests/l0/core_dma_batch.cpp seppia_core_cuda seppia_kernels_blas seppia_gpu_cuda)
     seppia_add_test(l0 models_expert_tier tests/l0/models_expert_tier.cpp seppia_models_common seppia_gpu_cuda)

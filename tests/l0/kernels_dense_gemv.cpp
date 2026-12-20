@@ -3844,7 +3844,11 @@ int main(int argc, char** argv) {
             for (const F fmt : {F::nvfp4, F::mxfp8}) {
                 const DenseMat mat = make_dense(rng, rows, k, fmt, 0.2);
                 for (const int m : {1, 4}) {
-                    if (!dense::supports_mx_mma(mat.desc(), m, ctx.facts, ctx.paths)) continue;
+                    const bool expect_supported =
+                        ctx.facts.cc() >= 80 && ctx.paths.dense_m1 != gpu::DenseM1Path::cuda_core;
+                    SEPPIA_TEST_EQ(dense::supports_mx_mma(mat.desc(), m, ctx.facts, ctx.paths),
+                                   expect_supported);
+                    if (!expect_supported) continue;
                     std::vector<float> x = randn_bf16(rng, sz(m, k), 1.5);
                     if (m == 1) {
                         for (int j = 0; j < k; ++j) x[sz(j)] *= 3.0f;
