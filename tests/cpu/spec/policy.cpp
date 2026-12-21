@@ -977,6 +977,26 @@ void test_v24_a6_invariants_audit() {
     SEPPIA_TEST_EQ(dflash2::default_full_ring_cap(24 * k_gib), 0);
 }
 
+void test_choose_solo_verify_width_long_ctx() {
+    draft::DraftPolicy p(false);
+    SEPPIA_TEST_EQ(p.choose_solo_verify_width(4096, 16), 16);
+    SEPPIA_TEST_EQ(p.choose_solo_verify_width(8191, 8), 8);
+
+    const std::array<float, 15> low_probs{
+        0.35f, 0.20f, 0.15f, 0.10f, 0.10f, 0.05f, 0.05f, 0.05f,
+        0.05f, 0.05f, 0.05f, 0.05f, 0.05f, 0.05f, 0.05f};
+    const int w_long_low = p.choose_solo_verify_width(131072, 16, low_probs);
+    SEPPIA_TEST_CHECK(w_long_low == 2 || w_long_low == 4);
+    SEPPIA_TEST_CHECK(w_long_low <= 16);
+
+    const std::array<float, 15> high_probs{
+        0.98f, 0.98f, 0.98f, 0.98f, 0.98f, 0.98f, 0.98f, 0.98f,
+        0.98f, 0.98f, 0.98f, 0.98f, 0.98f, 0.98f, 0.98f};
+    const int w_long_hi = p.choose_solo_verify_width(16384, 16, high_probs);
+    SEPPIA_TEST_CHECK(w_long_hi >= 8 && w_long_hi <= 16);
+    SEPPIA_TEST_CHECK(p.choose_solo_verify_width(16384, 8, high_probs) <= 8);
+}
+
 }  // namespace
 
 int main() {
@@ -998,5 +1018,6 @@ int main() {
         test_draft_policy_chain_deterministic_timing_invariance();
         test_v24_a6_dflash2_helpers_and_wide_suffix();
         test_v24_a6_invariants_audit();
+        test_choose_solo_verify_width_long_ctx();
     });
 }

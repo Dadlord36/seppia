@@ -478,14 +478,15 @@ bool gqa_decode(const GqaDecode& args, Stream stream) {
     const int base_ctas_dense_m = std::max(1, m_groups * args.shape.kv_heads * q_groups);
     const int base_ctas_coop = std::max(1, args.m * args.shape.kv_heads * q_groups);
     const bool prefer_coop =
-        is_tree || (!is_sealed && args.m >= 2 && (eff_keys <= 4096)) ||
+        (is_tree && (!guaranteed_dense || !has_scratch || args.m < 2)) ||
+        (!is_sealed && args.m >= 2 && args.m < 8 && (eff_keys <= 4096)) ||
         (!has_scratch && args.m >= 2 && args.sms > 0 && base_ctas_dense_m < args.sms &&
          base_ctas_coop > base_ctas_dense_m);
     const bool use_tc_dense_m =
-        (!is_tree && guaranteed_dense && args.m >= 2 && !prefer_coop &&
+        (guaranteed_dense && args.m >= 2 && !prefer_coop &&
          (args.pos_dev != nullptr || eff_keys > scalar_cutoff));
     const bool use_tc_split =
-        is_tree || (!use_tc_dense_m && (args.pos_dev != nullptr || eff_keys > scalar_cutoff));
+        (!use_tc_dense_m && (is_tree || args.pos_dev != nullptr || eff_keys > scalar_cutoff));
 
     const bool host_direct_short =
         (args.pos_dev == nullptr && eff_keys <= k_direct_short_cutoff &&

@@ -3,6 +3,7 @@
 #include "kernels/head/head_device.cuh"
 
 #include <algorithm>
+#include <cmath>
 #include <cstdint>
 
 namespace seppia::kernels::head {
@@ -842,6 +843,23 @@ void verify_accept_tree_greedy(const int32_t* target_argmax, const TreeSpec* tre
     CUDA_CHECK(cudaGetLastError());
 }
 
+__global__ void __launch_bounds__(256, 4)
+apply_logit_softcap_kernel(float* __restrict__ logits, std::size_t elems, float scale,
+                           float softcap) {
+    const std::size_t idx =
+        static_cast<std::size_t>(blockIdx.x) * 256u + static_cast<std::size_t>(threadIdx.x);
+    const std::size_t stride = static_cast<std::size_t>(gridDim.x) * 256u;
+    if (softcap > 0.0f) {
+        for (std::size_t i = idx; i < elems; i += stride) {
+            logits[i] = softcap * tanhf(logits[i] * scale);
+        }
+    } else {
+        for (std::size_t i = idx; i < elems; i += stride) {
+            logits[i] *= scale;
+        }
+    }
+}
+
 void verify_accept_tree_topk(const int32_t* topk_ids, const float* topk_vals, int top_k,
                              const TreeSpec* tree_spec, const SamplingParams& params,
                              uint64_t rng_seed, uint64_t rng_counter, AcceptResult* accept_out,
@@ -853,6 +871,21 @@ void verify_accept_tree_topk(const int32_t* topk_ids, const float* topk_vals, in
     verify_accept_tree_topk_kernel<<<1, 32, 0, stream>>>(
         topk_ids, topk_vals, top_k, tree_spec, params.temperature, params.top_p, params.min_p,
         params.softcap, rng_seed, rng_counter, accept_out, commit_out, emitted_out);
+    CUDA_CHECK(cudaGetLastError());
+}
+
+void apply_logit_softcap(float* logits, std::size_t elems, float output_multiplier, float softcap,
+                         Stream stream) {
+    if (elems == 0) return;
+    const bool has_cap = softcap > 0.0f;
+    if (!has_cap && output_multiplier == 1.0f) return;
+    SEPPIA_CHECK(logits != nullptr, "head::apply_logit_softcap: null pointer");
+    SEPPIA_CHECK(std::isfinite(output_multiplier) && std::isfinite(softcap) && softcap >= 0.0f,
+                 "head::apply_logit_softcap: invalid scale or softcap");
+    const float scale = has_cap ? (output_multiplier / softcap) : output_multiplier;
+    const std::size_t blocks = std::min<std::size_t>((elems + 255u) / 256u, 4096u);
+    apply_logit_softcap_kernel<<<static_cast<unsigned>(blocks), 256u, 0, stream>>>(
+        logits, elems, scale, has_cap ? softcap : 0.0f);
     CUDA_CHECK(cudaGetLastError());
 }
 

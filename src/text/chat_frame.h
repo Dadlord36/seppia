@@ -155,6 +155,7 @@ class RecipientFramer {
 
     enum class HeaderPhase : uint8_t {
         idle,
+        role,
         prefix,
         recipient,
         modifier_key,
@@ -175,6 +176,7 @@ class RecipientFramer {
                                               std::string_view failed_piece, const FrameSink& sink);
     void emit_literal(std::string_view chunk, const FrameSink& sink);
     void commit_header(const FrameSink& sink);
+    void close_turn(const FrameSink& sink);
     void flush_inter_turn_whitespace(const FrameSink& sink);
     void clear_candidate() noexcept;
     void update_word_boundary(std::string_view emitted) noexcept;

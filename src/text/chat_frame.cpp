@@ -681,6 +681,42 @@ RecipientFramer::CandidateStep RecipientFramer::advance_candidate(std::string_vi
     if (candidate_buf_.size() + piece.size() > k_max_recipient_header_bytes) {
         return CandidateStep::rejected;
     }
+    if (header_phase_ == HeaderPhase::role) {
+        if (piece.size() == 1 && is_header_ident_byte(piece[0])) {
+            candidate_buf_.append(piece);
+            return CandidateStep::accepted;
+        }
+        if (!prefix_full_.empty() && prefix_full_.starts_with(piece)) {
+            candidate_buf_.append(piece);
+            is_matching_full_prefix_ = true;
+            match_offset_bytes_ = piece.size();
+            if (match_offset_bytes_ == prefix_full_.size()) {
+                header_phase_ = HeaderPhase::recipient;
+                recipient_offset_bytes_ = candidate_buf_.size();
+                recipient_bytes_ = 0;
+            } else {
+                header_phase_ = HeaderPhase::prefix;
+            }
+            return CandidateStep::accepted;
+        }
+        if (!prefix_bare_.empty() &&
+            candidate_buf_.size() + piece.size() <= prefix_bare_.size() &&
+            prefix_bare_.compare(0, candidate_buf_.size(), candidate_buf_) == 0 &&
+            prefix_bare_.compare(candidate_buf_.size(), piece.size(), piece) == 0) {
+            candidate_buf_.append(piece);
+            is_matching_full_prefix_ = false;
+            match_offset_bytes_ = candidate_buf_.size();
+            if (match_offset_bytes_ == prefix_bare_.size()) {
+                header_phase_ = HeaderPhase::recipient;
+                recipient_offset_bytes_ = candidate_buf_.size();
+                recipient_bytes_ = 0;
+            } else {
+                header_phase_ = HeaderPhase::prefix;
+            }
+            return CandidateStep::accepted;
+        }
+        return CandidateStep::rejected;
+    }
     if (header_phase_ == HeaderPhase::prefix) {
         const std::string_view target = is_matching_full_prefix_ ? prefix_full_ : prefix_bare_;
         if (match_offset_bytes_ + piece.size() > target.size() ||
@@ -771,7 +807,11 @@ void RecipientFramer::emit_candidate_head_and_queue_replay(std::string& replay_b
     } else if (state_ == State::turn_start) {
         state_ = State::body_content;
     }
-    if (sink.is_stopped() || failed.empty()) return;
+    if (sink.is_stopped()) return;
+    if (failed.empty()) {
+        if (!failed_piece.empty()) emit_literal(failed_piece, sink);
+        return;
+    }
     std::size_t first_len = 0;
     (void)decode_utf8_at(failed, 0, first_len);
     emit_literal(std::string_view(failed).substr(0, first_len), sink);
@@ -848,37 +888,48 @@ void RecipientFramer::scan_bytes(std::string_view input, const FrameSink& sink) 
     }
 }
 
+void RecipientFramer::close_turn(const FrameSink& sink) {
+    const std::string tail = sink.detok_flush();
+    if (!tail.empty()) {
+        feed(tail, sink);
+        sink.drain_pending_text();
+    }
+    if (sink.is_stopped()) return;
+    if (state_ == State::body_tool) {
+        sink.on_tool_end();
+        if (sink.is_stopped()) return;
+    }
+    if (!candidate_buf_.empty()) {
+        const std::string leftover = std::move(candidate_buf_);
+        clear_candidate();
+        if (state_ == State::after_tool) {
+            flush_inter_turn_whitespace(sink);
+            state_ = State::body_content;
+        } else if (state_ == State::turn_start) {
+            state_ = State::body_content;
+        }
+        if (!sink.is_stopped()) emit_literal(leftover, sink);
+    }
+    inter_turn_whitespace_.clear();
+    if (sink.is_stopped()) return;
+    sink.on_body_end();
+    state_ = State::turn_start;
+    is_after_word_char_ = false;
+    clear_candidate();
+    inter_turn_whitespace_.clear();
+}
+
 void RecipientFramer::feed_token(int32_t token, const FrameSink& sink) {
     const FormatData& fmt = *fmt_;
     if (fmt.turn_close_id >= 0 && token == fmt.turn_close_id) {
-        const std::string tail = sink.detok_flush();
-        if (!tail.empty()) {
-            feed(tail, sink);
-            sink.drain_pending_text();
+        close_turn(sink);
+        return;
+    }
+    if (fmt.turn_open_id >= 0 && token == fmt.turn_open_id) {
+        close_turn(sink);
+        if (!sink.is_stopped() && (!prefix_full_.empty() || !prefix_bare_.empty())) {
+            header_phase_ = HeaderPhase::role;
         }
-        if (sink.is_stopped()) return;
-        if (state_ == State::body_tool) {
-            sink.on_tool_end();
-        } else {
-            if (!candidate_buf_.empty()) {
-                const std::string leftover = std::move(candidate_buf_);
-                clear_candidate();
-                if (state_ == State::after_tool) {
-                    flush_inter_turn_whitespace(sink);
-                    state_ = State::body_content;
-                } else if (state_ == State::turn_start) {
-                    state_ = State::body_content;
-                }
-                if (!sink.is_stopped()) emit_literal(leftover, sink);
-            }
-            inter_turn_whitespace_.clear();
-        }
-        if (sink.is_stopped()) return;
-        sink.on_body_end();
-        state_ = State::turn_start;
-        is_after_word_char_ = false;
-        clear_candidate();
-        inter_turn_whitespace_.clear();
         return;
     }
 

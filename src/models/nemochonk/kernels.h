@@ -116,8 +116,6 @@ void compact_qsa_idx_pool(uint8_t* const* pools_host, int layers, int64_t pos0, 
 void concat_bf16_rows(const void* a_bf16, const void* b_bf16, void* dst_bf16, int rows, int dim,
                       Stream stream);
 
-void apply_logit_softcap_f32(float* logits_f32, std::size_t elems, float cap, Stream stream);
-
 void argmax_and_max_prob_f32(const float* logits_f32, int vocab, int32_t* out_id, float* out_prob,
                              Stream stream);
 

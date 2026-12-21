@@ -21,6 +21,7 @@
 #include "models/common/spec/policy.h"
 #include "models/deepseek/deepseek.h"
 #include "models/inkling2/inkling2.h"
+#include "models/muse_glimmer/muse_glimmer.h"
 #include "models/nemochonk/nemochonk.h"
 #include "models/qwen35/qwen35.h"
 #include "models/qwen4/qwen4.h"
@@ -56,6 +57,7 @@ void register_builtin_models() {
         models::qwen4::register_family();
         models::deepseek::register_family();
         models::nemochonk::register_family();
+        models::muse_glimmer::register_family();
     });
 }
 

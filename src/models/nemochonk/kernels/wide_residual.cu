@@ -572,17 +572,6 @@ concat_bf16_rows_kernel(const uint2* __restrict__ a, const uint2* __restrict__ b
         kernels::pdl_load_gpu_relaxed_u2(b + src_off);
 }
 
-__global__ void __launch_bounds__(k_wr_nt, 4)
-apply_logit_softcap_kernel(float* __restrict__ logits, std::size_t elems, float cap,
-                           float inv_cap) {
-    const std::size_t idx =
-        static_cast<std::size_t>(blockIdx.x) * k_wr_nt + static_cast<std::size_t>(threadIdx.x);
-    const std::size_t stride = static_cast<std::size_t>(gridDim.x) * k_wr_nt;
-    for (std::size_t i = idx; i < elems; i += stride) {
-        logits[i] = cap * tanhf(logits[i] * inv_cap);
-    }
-}
-
 __global__ void __launch_bounds__(k_wr_nt, 2)
 argmax_and_max_prob_kernel(const float* __restrict__ logits, int vocab, int32_t* __restrict__ out_id,
                            float* __restrict__ out_prob) {
@@ -1079,16 +1068,6 @@ void concat_bf16_rows(const void* a_bf16, const void* b_bf16, void* dst_bf16, in
     concat_bf16_rows_kernel<<<grid, k_wr_nt, 0, static_cast<cudaStream_t>(stream)>>>(
         static_cast<const uint2*>(a_bf16), static_cast<const uint2*>(b_bf16),
         static_cast<uint2*>(dst_bf16), n_vec);
-    CUDA_CHECK(cudaGetLastError());
-}
-
-void apply_logit_softcap_f32(float* logits_f32, std::size_t elems, float cap, Stream stream) {
-    if (elems == 0 || cap <= 0.0f) return;
-    SEPPIA_CHECK(logits_f32 != nullptr, "apply_logit_softcap_f32: null pointer");
-    const std::size_t blocks = std::min<std::size_t>((elems + k_wr_nt - 1) / k_wr_nt, 4096u);
-    apply_logit_softcap_kernel<<<static_cast<unsigned>(blocks), k_wr_nt, 0,
-                                 static_cast<cudaStream_t>(stream)>>>(
-        logits_f32, elems, cap, 1.0f / cap);
     CUDA_CHECK(cudaGetLastError());
 }
 

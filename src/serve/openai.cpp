@@ -136,8 +136,8 @@ std::vector<ImagePart> collect_images(const Json& messages) {
 }
 
 void expand_images(const std::vector<ImagePart>& parts, const ImageOptions& options,
-                   int32_t placeholder_id, std::vector<int32_t>& ids,
-                   std::vector<PromptImage>& images) {
+                   int32_t placeholder_id, int32_t image_start_id, int32_t image_end_id,
+                   std::vector<int32_t>& ids, std::vector<PromptImage>& images) {
     const auto placeholders = std::count(ids.begin(), ids.end(), placeholder_id);
     if (placeholders != static_cast<std::ptrdiff_t>(parts.size())) {
         throw BadRequest(
@@ -187,7 +187,10 @@ void expand_images(const std::vector<ImagePart>& parts, const ImageOptions& opti
     }
 
     std::vector<int32_t> expanded;
-    expanded.reserve(ids.size() + static_cast<std::size_t>(total_image_tokens));
+    const std::size_t extra_wrap =
+        static_cast<std::size_t>((image_start_id >= 0 ? 1 : 0) + (image_end_id >= 0 ? 1 : 0)) *
+        decoded.size();
+    expanded.reserve(ids.size() + static_cast<std::size_t>(total_image_tokens) + extra_wrap);
     std::size_t next = 0;
     for (const int32_t id : ids) {
         if (id != placeholder_id) {
@@ -195,12 +198,14 @@ void expand_images(const std::vector<ImagePart>& parts, const ImageOptions& opti
             continue;
         }
         image::Image& img = decoded[next++];
+        if (image_start_id >= 0) expanded.push_back(image_start_id);
         PromptImage entry;
         entry.token_pos = static_cast<int>(expanded.size());
         entry.height_px = img.height_px;
         entry.width_px = img.width_px;
         const int count = img.tokens();
         for (int k = 0; k < count; ++k) expanded.push_back(image::token_id(img.hash, k));
+        if (image_end_id >= 0) expanded.push_back(image_end_id);
         entry.rgb = std::make_shared<const std::vector<uint8_t>>(std::move(img.rgb));
         images.push_back(std::move(entry));
     }
@@ -647,7 +652,8 @@ ChatRequest parse_request(const Json& body, const text::ChatFormat& fmt, int max
     ChatRequest req;
     if (!image_parts.empty()) {
         const int32_t placeholder_id = fmt.image_placeholder_id();
-        expand_images(image_parts, image_options, placeholder_id, rendered.ids, req.images);
+        expand_images(image_parts, image_options, placeholder_id, fmt.image_start_id(),
+                      fmt.image_end_id(), rendered.ids, req.images);
     }
 
     const int64_t room = static_cast<int64_t>(max_model_len) - static_cast<int64_t>(rendered.ids.size());

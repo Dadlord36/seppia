@@ -18,7 +18,7 @@
 
 namespace seppia::nn {
 
-enum class QuantActKind : uint8_t { none = 0, mxfp8, fp8, int8, q8_small, q8_tc };
+enum class QuantActKind : uint8_t { none = 0, mxfp8, nvfp4, fp8, int8, q8_small, q8_tc };
 
 enum class LinearPath : uint8_t {
     bf16_row1,

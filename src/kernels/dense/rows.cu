@@ -956,6 +956,12 @@ void quantize_bf16_to_nvfp4_swz(const void*, int, int, float, void*, uint8_t*, S
     SEPPIA_CHECK(false,
                  "dense::quantize_bf16_to_nvfp4_swz: binary built without sm_120a/sm_120f support");
 }
+
+void swiglu_quantize_bf16_to_nvfp4_swz(const void*, int, int, float, void*, uint8_t*, Stream) {
+    SEPPIA_CHECK(
+        false,
+        "dense::swiglu_quantize_bf16_to_nvfp4_swz: binary built without sm_120a/sm_120f support");
+}
 #endif
 
 void quantize_act_int8(const void* x_bf16, int slots, int slot_rows, int slot_stride, int cols,

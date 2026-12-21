@@ -665,8 +665,14 @@ TreeSuffixPlan plan_tree_suffix(const draft::SuffixIndex& suffix, int tree_wide_
                     (tree_wide_win >= 16 && m.match_len >= k_suffix_hint_min_match_len)));
         if (trigger) {
             int eff_win = tree_wide_win;
-            if (!m.from_corpus && m.match_len >= k_suffix_wide_min_match_len && m.count >= 16) {
-                eff_win = std::max(eff_win, std::min(32, wide_cap + 1));
+            if (!m.from_corpus && m.match_len >= k_suffix_wide_min_match_len) {
+                if (m.count >= 64) {
+                    eff_win = std::max(eff_win, std::min(128, wide_cap + 1));
+                } else if (m.count >= 32) {
+                    eff_win = std::max(eff_win, std::min(64, wide_cap + 1));
+                } else if (m.count >= 16) {
+                    eff_win = std::max(eff_win, std::min(32, wide_cap + 1));
+                }
             }
             int k = 0;
             if (eff_win >= 128 && m.count >= 64 && wide_cap >= 127) k = 127;

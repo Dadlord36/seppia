@@ -1,0 +1,397 @@
+#include "models/muse_glimmer/probe.h"
+
+#include "core/checkpoint.h"
+#include "core/gguf.h"
+#include "core/math.h"
+#include "kernels/attn/gqa_qsa.h"
+#include "models/common/dflash2_config.h"
+#include "models/common/footprint.h"
+#include "models/common/probe.h"
+#include "models/muse_glimmer/prompt.h"
+
+#include <nlohmann/json.hpp>
+
+#include <algorithm>
+#include <cmath>
+#include <cstddef>
+#include <cstdint>
+#include <stdexcept>
+#include <string>
+#include <variant>
+#include <vector>
+
+namespace seppia::models::muse_glimmer {
+namespace {
+
+bool matches_arch(std::string_view lower_arch) noexcept {
+    return lower_arch.find("muse_glimmer") != std::string_view::npos ||
+           lower_arch.find("muse-glimmer") != std::string_view::npos ||
+           lower_arch.find("museglimmer") != std::string_view::npos;
+}
+
+ModelConfig default_config() noexcept { return default_model_config(); }
+
+int infer_periodic_full_interval(std::span<const uint8_t> is_sliding) noexcept {
+    const int n = static_cast<int>(is_sliding.size());
+    if (n <= 0) return 0;
+    int first_full = -1;
+    for (int i = 0; i < n; ++i) {
+        if (is_sliding[static_cast<std::size_t>(i)] == 0u) {
+            first_full = i;
+            break;
+        }
+    }
+    if (first_full < 0) return 0;
+    const int interval = first_full + 1;
+    for (int i = 0; i < n; ++i) {
+        const bool expected_sliding = ((i + 1) % interval) != 0;
+        if ((is_sliding[static_cast<std::size_t>(i)] != 0u) != expected_sliding) return 0;
+    }
+    return interval;
+}
+
+std::vector<uint8_t> parse_gguf_sliding_pattern(const gguf::File& file, std::string_view prefix,
+                                                int num_layers) {
+    const gguf::Array* arr =
+        file.kv_array(std::string(prefix) + "attention.sliding_window_pattern");
+    if (arr == nullptr) return {};
+    if (arr->size() != static_cast<std::size_t>(num_layers)) {
+        throw std::invalid_argument(
+            "muse_glimmer: gguf attention.sliding_window_pattern length mismatch");
+    }
+    std::vector<uint8_t> flags(static_cast<std::size_t>(num_layers), 0u);
+    if (const auto* bv = std::get_if<std::vector<bool>>(&arr->data)) {
+        for (int i = 0; i < num_layers; ++i) {
+            flags[static_cast<std::size_t>(i)] = (*bv)[static_cast<std::size_t>(i)] ? 1u : 0u;
+        }
+        return flags;
+    }
+    if (const auto* u8v = std::get_if<std::vector<uint8_t>>(&arr->data)) {
+        for (int i = 0; i < num_layers; ++i) {
+            const uint8_t v = (*u8v)[static_cast<std::size_t>(i)];
+            if (v > 1u) {
+                throw std::invalid_argument(
+                    "muse_glimmer: gguf attention.sliding_window_pattern value out of range");
+            }
+            flags[static_cast<std::size_t>(i)] = v;
+        }
+        return flags;
+    }
+    if (const auto* u32v = std::get_if<std::vector<uint32_t>>(&arr->data)) {
+        for (int i = 0; i < num_layers; ++i) {
+            const uint32_t v = (*u32v)[static_cast<std::size_t>(i)];
+            if (v > 1u) {
+                throw std::invalid_argument(
+                    "muse_glimmer: gguf attention.sliding_window_pattern value out of range");
+            }
+            flags[static_cast<std::size_t>(i)] = static_cast<uint8_t>(v);
+        }
+        return flags;
+    }
+    throw std::invalid_argument(
+        "muse_glimmer: unsupported gguf attention.sliding_window_pattern element type");
+}
+
+void parse_json(const JsonProbeView& view, ModelConfig& cfg) {
+    cfg = parse_arch_json(view).to_model_config();
+}
+
+void parse_gguf(const gguf::File& file, std::string_view pfx, ModelConfig& cfg) {
+    cfg = parse_arch_gguf(file, pfx).to_model_config();
+}
+
+ArchParams arch_from_model_config(const ModelConfig& cfg) {
+    ArchParams arch{};
+    if (cfg.hidden > 0) arch.hidden = cfg.hidden;
+    if (cfg.num_layers > 0) arch.num_layers = cfg.num_layers;
+    if (cfg.q_heads > 0) arch.q_heads = cfg.q_heads;
+    if (cfg.kv_heads > 0) arch.kv_heads = cfg.kv_heads;
+    if (cfg.head_dim > 0) arch.head_dim = cfg.head_dim;
+    if (cfg.inter_size > 0) arch.inter_size = cfg.inter_size;
+    if (cfg.vocab_size > 0) arch.vocab_size = cfg.vocab_size;
+    if (cfg.sliding_window > 0) arch.sliding_window_tokens = cfg.sliding_window;
+    if (cfg.full_attn_interval > 0) arch.full_attn_interval = cfg.full_attn_interval;
+    if (cfg.orig_max_pos > 0) arch.max_pos_tokens = cfg.orig_max_pos;
+    if (cfg.rope_theta > 0.0f) arch.rope_theta = cfg.rope_theta;
+    if (cfg.rms_norm_eps > 0.0f) arch.rms_norm_eps = cfg.rms_norm_eps;
+    if (cfg.rope_kind == RopeKind::neox || cfg.rope_kind == RopeKind::interleaved) {
+        arch.rope_kind = cfg.rope_kind;
+    }
+    arch.has_vision = cfg.has_vision;
+    arch.populate_default_schedule();
+    return arch;
+}
+
+gpu::ModelFootprint compute_footprint(const FootprintProbeInput& in) {
+    ArchParams arch{};
+    if (!in.model_path.empty()) {
+        std::error_code ec;
+        if (std::filesystem::exists(in.model_path, ec) && !ec) {
+            arch = load_arch_params(in.model_path);
+        } else {
+            arch = in.config.hidden > 0 ? arch_from_model_config(in.config) : default_arch_params();
+        }
+    } else {
+        arch = in.config.hidden > 0 ? arch_from_model_config(in.config) : default_arch_params();
+    }
+
+    const ModelConfig cfg = arch.to_model_config();
+    gpu::ModelFootprint fp = probe_standard_footprint(
+        in.model_path, cfg, in.profile, in.loras, in.vision_path, in.ple_path, in.drafter_path,
+        in.has_drafter, in.use_pruned_unembed);
+    fp.supports_nvme_experts = false;
+
+    const bool has_fp8 =
+        in.facts.cc_major > 0
+            ? in.facts.has_fp8
+            : (in.profile.precision.kv == kv::Format::fp8 ||
+               in.profile.precision.dense == weights::DenseFormat::fp8 ||
+               in.profile.precision.dense == weights::DenseFormat::mxfp8);
+    const kv::Format def_kv = default_kv_format(has_fp8);
+    fp.default_kv_format = def_kv;
+    fp.prefer_default_kv_format = true;
+
+    const std::size_t full_layers = static_cast<std::size_t>(arch.num_full_layers());
+    const int page_tokens = kernels::attn::k_kv_page_tokens;
+    for (std::size_t i = 0; i < kv::k_format_count; ++i) {
+        const auto fmt = static_cast<kv::Format>(i);
+        fp.kv_fallback[i] = def_kv;
+        if (!is_supported_kv_format(fmt)) {
+            fp.kv_by_format[i] = gpu::KvFormatFootprint{};
+            continue;
+        }
+        const std::size_t page_bytes =
+            full_layers *
+            kernels::attn::gqa_visit_bytes(fmt, page_tokens, arch.kv_heads, arch.head_dim);
+        fp.kv_by_format[i] = gpu::KvFormatFootprint{
+            .page_tokens = page_tokens,
+            .bytes_per_page = page_bytes,
+            .fixed_bytes = kv::fixed_bytes(fmt, cfg),
+        };
+    }
+
+    const kv::Format probe_kv_fmt =
+        is_supported_kv_format(in.profile.precision.kv) ? in.profile.precision.kv : def_kv;
+    const std::size_t swa_bytes = swa_ring_slot_bytes(arch);
+    const std::size_t seal_bytes =
+        kv::is_sealed(probe_kv_fmt)
+            ? full_layers * std::size_t{2} *
+                  (math::align_up(kernels::attn::gqa_seal_sink_bytes(arch.kv_heads, arch.head_dim),
+                                  std::size_t{256}) +
+                   math::align_up(kernels::attn::gqa_seal_win_bytes(arch.kv_heads, arch.head_dim),
+                                  std::size_t{256}))
+            : std::size_t{0};
+    const std::size_t slot_state_bytes = swa_bytes + seal_bytes;
+    fp.bytes_per_slot_state = std::max(fp.bytes_per_slot_state, slot_state_bytes);
+    fp.has_slot_checkpoints = (slot_state_bytes > 0);
+    fp.bytes_per_checkpoint = slot_state_bytes;
+
+    if (arch.has_vision || (in.vision_path.has_value() && !in.vision_path->empty())) {
+        fp.vision_dynamic_peak_bytes =
+            std::max(fp.vision_dynamic_peak_bytes, k_vision_dynamic_peak_bytes);
+    }
+
+    return fp;
+}
+
+}  // namespace
+
+ArchParams parse_arch_json(const JsonProbeView& view) {
+    const nlohmann::json& root = view.root;
+    const nlohmann::json& text = view.text;
+    if (!text.is_object()) {
+        throw std::invalid_argument("muse_glimmer: text config JSON must be an object");
+    }
+
+    ArchParams arch{};
+    arch.hidden = json_int(text, "hidden_size", arch.hidden);
+    arch.num_layers = json_int(text, "num_hidden_layers", arch.num_layers);
+    arch.q_heads = json_int(text, "num_attention_heads", arch.q_heads);
+    arch.kv_heads = json_int(text, "num_key_value_heads", arch.kv_heads);
+    const int derived_hd = (arch.q_heads > 0 && arch.hidden > 0) ? (arch.hidden / arch.q_heads) : 0;
+    arch.head_dim = json_int(text, "head_dim", derived_hd > 0 ? derived_hd : arch.head_dim);
+    arch.inter_size = json_int(text, "intermediate_size", arch.inter_size);
+    arch.vocab_size = json_int(text, "vocab_size", arch.vocab_size);
+    arch.sliding_window_tokens = json_int(text, "sliding_window", arch.sliding_window_tokens);
+    arch.max_pos_tokens = json_int(text, "max_position_embeddings", arch.max_pos_tokens);
+    arch.rms_norm_eps = json_float(text, "rms_norm_eps", arch.rms_norm_eps);
+    arch.post_norm_eps = json_float(text, "post_norm_eps", arch.post_norm_eps);
+    arch.qk_scale_factor = json_float(text, "qk_scale_factor", arch.qk_scale_factor);
+    arch.output_multiplier = json_float(text, "output_multiplier", arch.output_multiplier);
+    arch.final_logit_softcapping =
+        json_float(text, "final_logit_softcapping", arch.final_logit_softcapping);
+    arch.rope_theta = json_float(text, "rope_theta", arch.rope_theta);
+    if (const auto it = text.find("rope_parameters"); it != text.end() && it->is_object()) {
+        arch.rope_theta = json_float(*it, "rope_theta", arch.rope_theta);
+    }
+    arch.rope_kind = RopeKind::neox;
+    arch.has_centered_layer_norms = true;
+    arch.has_vision = root.contains("vision_config") && root["vision_config"].is_object();
+
+    const auto lt_it = text.find("layer_types");
+    const bool has_layer_types = lt_it != text.end();
+    if (has_layer_types) {
+        if (!lt_it->is_array() || static_cast<int>(lt_it->size()) != arch.num_layers) {
+            throw std::invalid_argument(
+                "muse_glimmer: layer_types must be an array matching num_hidden_layers");
+        }
+        arch.is_sliding.resize(static_cast<std::size_t>(arch.num_layers));
+        for (int i = 0; i < arch.num_layers; ++i) {
+            const auto& elem = (*lt_it)[static_cast<std::size_t>(i)];
+            if (!elem.is_string()) {
+                throw std::invalid_argument("muse_glimmer: layer_types entries must be strings");
+            }
+            const std::string& kind = elem.get_ref<const std::string&>();
+            if (kind == "sliding_attention") {
+                arch.is_sliding[static_cast<std::size_t>(i)] = 1u;
+            } else if (kind == "full_attention") {
+                arch.is_sliding[static_cast<std::size_t>(i)] = 0u;
+            } else {
+                throw std::invalid_argument("muse_glimmer: unsupported layer_types entry '" +
+                                            kind + "'");
+            }
+        }
+    }
+
+    const auto lrt_it = text.find("layer_rope_theta");
+    const bool has_layer_rope_theta = lrt_it != text.end();
+    if (has_layer_rope_theta) {
+        if (!lrt_it->is_array() || static_cast<int>(lrt_it->size()) != arch.num_layers) {
+            throw std::invalid_argument(
+                "muse_glimmer: layer_rope_theta must be an array matching num_hidden_layers");
+        }
+        arch.layer_rope_theta.resize(static_cast<std::size_t>(arch.num_layers));
+        for (int i = 0; i < arch.num_layers; ++i) {
+            const auto& elem = (*lrt_it)[static_cast<std::size_t>(i)];
+            if (!elem.is_number()) {
+                throw std::invalid_argument(
+                    "muse_glimmer: layer_rope_theta entries must be numbers");
+            }
+            arch.layer_rope_theta[static_cast<std::size_t>(i)] = elem.get<float>();
+        }
+    }
+
+    if (!has_layer_types && !has_layer_rope_theta) {
+        arch.populate_default_schedule();
+    } else if (has_layer_types && !has_layer_rope_theta) {
+        arch.layer_rope_theta.resize(static_cast<std::size_t>(arch.num_layers));
+        for (int i = 0; i < arch.num_layers; ++i) {
+            arch.layer_rope_theta[static_cast<std::size_t>(i)] =
+                arch.is_sliding[static_cast<std::size_t>(i)] != 0u ? arch.rope_theta : 0.0f;
+        }
+    } else if (!has_layer_types && has_layer_rope_theta) {
+        arch.is_sliding.resize(static_cast<std::size_t>(arch.num_layers));
+        for (int i = 0; i < arch.num_layers; ++i) {
+            arch.is_sliding[static_cast<std::size_t>(i)] =
+                arch.layer_rope_theta[static_cast<std::size_t>(i)] > 0.0f ? 1u : 0u;
+        }
+    }
+
+    arch.full_attn_interval = infer_periodic_full_interval(arch.is_sliding);
+    arch.validate();
+    return arch;
+}
+
+ArchParams parse_arch_gguf(const gguf::File& file, std::string_view prefix) {
+    ArchParams arch{};
+    arch.hidden = gguf_int(file, prefix, "embedding_length", arch.hidden);
+    arch.num_layers = gguf_int(file, prefix, "block_count", arch.num_layers);
+    arch.q_heads = gguf_int(file, prefix, "attention.head_count", arch.q_heads);
+    arch.kv_heads = gguf_int(file, prefix, "attention.head_count_kv", arch.kv_heads);
+    const int derived_hd = (arch.q_heads > 0 && arch.hidden > 0) ? (arch.hidden / arch.q_heads) : 0;
+    arch.head_dim = gguf_int(file, prefix, "attention.key_length",
+                             derived_hd > 0 ? derived_hd : arch.head_dim);
+    arch.inter_size = gguf_int(file, prefix, "feed_forward_length", arch.inter_size);
+    if (const auto* toks = file.kv_string_array("tokenizer.ggml.tokens");
+        toks != nullptr && !toks->empty()) {
+        arch.vocab_size = static_cast<int>(toks->size());
+    }
+    if (const int kv_vocab = gguf_int(file, prefix, "vocab_size", 0); kv_vocab > 0) {
+        arch.vocab_size = kv_vocab;
+    }
+    arch.sliding_window_tokens =
+        gguf_int(file, prefix, "attention.sliding_window", arch.sliding_window_tokens);
+    arch.max_pos_tokens = gguf_int(file, prefix, "context_length", arch.max_pos_tokens);
+    const float base_theta = gguf_float(file, prefix, "rope.freq_base", arch.rope_theta);
+    arch.rope_theta = gguf_float(file, prefix, "rope.freq_base_swa", base_theta);
+    arch.rms_norm_eps =
+        gguf_float(file, prefix, "attention.layer_norm_rms_epsilon", arch.rms_norm_eps);
+    arch.post_norm_eps =
+        gguf_float(file, prefix, "attention.post_norm_rms_epsilon", arch.post_norm_eps);
+    arch.qk_scale_factor = gguf_float(file, prefix, "attention.qk_scale", arch.qk_scale_factor);
+    arch.output_multiplier = gguf_float(file, prefix, "logit_scale", arch.output_multiplier);
+    arch.final_logit_softcapping =
+        gguf_float(file, prefix, "final_logit_softcapping", arch.final_logit_softcapping);
+    arch.rope_kind = RopeKind::interleaved;
+    arch.has_centered_layer_norms = false;
+    arch.has_vision = false;
+
+    std::vector<uint8_t> pattern = parse_gguf_sliding_pattern(file, prefix, arch.num_layers);
+    if (!pattern.empty()) {
+        arch.is_sliding = std::move(pattern);
+        arch.layer_rope_theta.resize(static_cast<std::size_t>(arch.num_layers));
+        for (int i = 0; i < arch.num_layers; ++i) {
+            arch.layer_rope_theta[static_cast<std::size_t>(i)] =
+                arch.is_sliding[static_cast<std::size_t>(i)] != 0u ? arch.rope_theta : 0.0f;
+        }
+    } else {
+        arch.populate_default_schedule();
+    }
+
+    arch.full_attn_interval = infer_periodic_full_interval(arch.is_sliding);
+    arch.validate();
+    return arch;
+}
+
+ArchParams load_arch_params(const std::filesystem::path& model_path) {
+    const std::filesystem::path resolved = checkpoint::resolve_model_path(model_path);
+    if (auto pg = checkpoint::open_primary_gguf(resolved)) {
+        const std::string arch_name(pg->kv_string("general.architecture").value_or("muse-glimmer"));
+        const std::string pfx = arch_name.empty() ? std::string() : arch_name + ".";
+        return parse_arch_gguf(*pg, pfx);
+    }
+    if (const auto cfg_text = checkpoint::read_optional_meta_text(resolved, "config.json")) {
+        const nlohmann::json root = nlohmann::json::parse(*cfg_text);
+        const nlohmann::json& text =
+            (root.contains("text_config") && root["text_config"].is_object()) ? root["text_config"]
+                                                                              : root;
+        return parse_arch_json(JsonProbeView{root, text});
+    }
+    return default_arch_params();
+}
+
+namespace {
+
+draft::Kind drafter_for_path(const std::filesystem::path& path) {
+    return dflash2::is_dflash2_checkpoint(path) ? draft::Kind::dflash2 : draft::Kind::none;
+}
+
+}  // namespace
+
+const Family& family() noexcept {
+    static constexpr Family k_family{
+        .id = ArchFamily::muse_glimmer,
+        .name = "muse_glimmer",
+        .matches_arch = &matches_arch,
+        .default_config = &default_config,
+        .parse_json = &parse_json,
+        .parse_gguf = &parse_gguf,
+        .chat_dialect = &chat_dialect,
+        .probe_footprint = &compute_footprint,
+        .matches_json = nullptr,
+        .default_sampling = &default_sampling,
+        .caps =
+            FamilyCaps{
+                .default_drafter = draft::Kind::none,
+                .default_drafter_requires_mtp = false,
+                .supports_peer_vram_experts = false,
+                .supports_ablation = true,
+                .supports_vision_resident = true,
+                .max_verify_nodes = 16,
+            },
+        .drafter_for_path = &drafter_for_path,
+    };
+    return k_family;
+}
+
+}  // namespace seppia::models::muse_glimmer

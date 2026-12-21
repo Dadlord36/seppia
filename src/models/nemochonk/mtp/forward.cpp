@@ -408,8 +408,8 @@ void MtpDrafter::emit_single_step(nn::Ctx& c, const int32_t* tok_dev,
         nn::Tensor<float> lout{logits_out, rows, head_vocab};
         nn::LmHead{head_w, &rt_.facts(), &rt_.paths()}.forward(c, h_final, lout);
         if (!c.is_measuring() && arch.softmax_tanh_gating > 0.0f) {
-            kernels_nc::apply_logit_softcap_f32(lout.data, lout.numel(), arch.softmax_tanh_gating,
-                                                c.stream);
+            kernels::head::apply_logit_softcap(lout.data, lout.numel(), 1.0f,
+                                               arch.softmax_tanh_gating, c.stream);
         }
         if (argmax_out != nullptr && !c.is_measuring()) {
             if (max_prob_out != nullptr && rows == 1) {

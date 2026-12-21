@@ -1,0 +1,86 @@
+#pragma once
+
+#include "models/muse_glimmer/arch.h"
+
+#include <cstdint>
+#include <optional>
+#include <span>
+#include <string>
+#include <string_view>
+#include <unordered_map>
+
+namespace seppia::models::muse_glimmer {
+
+enum class HfNormLayout : uint8_t {
+    canonical = 0,
+    legacy = 1,
+};
+
+enum class NormRole : uint8_t {
+    none = 0,
+    pre_attn,
+    post_attn,
+    pre_ffn,
+    post_ffn,
+    final_norm,
+    q_norm,
+    k_norm,
+};
+
+struct MappedKey {
+    std::string canonical;
+    int layer_idx = -1;
+    NormRole norm_role = NormRole::none;
+    bool is_scale = false;
+    bool is_input_scale = false;
+    bool is_vision = false;
+    bool is_ignored = false;
+};
+
+constexpr bool is_centered_hf_norm(NormRole role) noexcept {
+    switch (role) {
+        case NormRole::pre_attn:
+        case NormRole::post_attn:
+        case NormRole::pre_ffn:
+        case NormRole::post_ffn:
+            return true;
+        case NormRole::none:
+        case NormRole::final_norm:
+        case NormRole::q_norm:
+        case NormRole::k_norm:
+            return false;
+    }
+    return false;
+}
+
+constexpr float norm_eps_for(NormRole role, const ArchParams& params) noexcept {
+    switch (role) {
+        case NormRole::post_attn:
+        case NormRole::post_ffn:
+            return params.post_norm_eps;
+        case NormRole::none:
+        case NormRole::pre_attn:
+        case NormRole::pre_ffn:
+        case NormRole::final_norm:
+        case NormRole::q_norm:
+        case NormRole::k_norm:
+            return params.rms_norm_eps;
+    }
+    return params.rms_norm_eps;
+}
+
+bool is_ignored_key(std::string_view key) noexcept;
+
+bool is_vision_key(std::string_view key) noexcept;
+
+HfNormLayout detect_hf_norm_layout(std::span<const std::string_view> keys) noexcept;
+
+std::optional<MappedKey> map_key(std::string_view key, const ArchParams& params,
+                                 std::optional<HfNormLayout> layout_override = std::nullopt);
+
+std::unordered_map<std::string, std::string> build_safetensors_key_map(
+    std::span<const std::string_view> keys, const ArchParams& params);
+
+std::string gguf_block_key(int layer_idx, std::string_view suffix);
+
+}  // namespace seppia::models::muse_glimmer

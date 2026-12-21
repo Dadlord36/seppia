@@ -330,7 +330,7 @@ constexpr std::array<HostTier, 5> k_host_tiers{{
     {"win_64g", 64, 52, true, true, 16},
 }};
 
-constexpr std::array<CheckpointSpec, 17> k_checkpoint_specs{{
+constexpr std::array<CheckpointSpec, 20> k_checkpoint_specs{{
     {"q4_iq4xs", models::ArchFamily::qwen4, 40, 256, 8, 1650, 508, 508, 0, 1392, false, false, false, 1600, true, true, 380},
     {"q4_q4km", models::ArchFamily::qwen4, 40, 256, 8, 1850, 508, 508, 0, 1536, false, false, false, 1600, true, true, 380},
     {"q4_q5km", models::ArchFamily::qwen4, 40, 256, 8, 2150, 508, 508, 0, 1824, false, false, false, 1600, true, true, 380},
@@ -348,6 +348,9 @@ constexpr std::array<CheckpointSpec, 17> k_checkpoint_specs{{
     {"q36_fp8", models::ArchFamily::qwen35, 40, 256, 8, 2850, 970, 970, 0, 2624, false, false, false, 0, false, false, 380},
     {"ds_fp8", models::ArchFamily::deepseek, 60, 384, 8, 4096, 1024, 1024, 0, 8192, false, false, true, 8192, false, false, 300},
     {"ink_q4km", models::ArchFamily::inkling2, 0, 0, 0, 4096, 512, 256, 0, 0, false, false, false, 0, true, true, 300},
+    {"mg15_nvfp4", models::ArchFamily::muse_glimmer, 0, 0, 0, 13450, 722, 722, 0, 0, false, false, false, 0, false, false, 1792},
+    {"mg15_q4k", models::ArchFamily::muse_glimmer, 0, 0, 0, 13500, 722, 722, 0, 0, false, false, false, 0, true, true, 1792},
+    {"mg15_bf16", models::ArchFamily::muse_glimmer, 0, 0, 0, 48000, 2564, 2564, 0, 0, false, false, false, 0, false, false, 1792},
 }};
 
 const VramTier& find_vram(std::string_view name) {
@@ -385,6 +388,8 @@ ModelConfig family_model_config(models::ArchFamily fam) {
             cfg.sliding_visits = 8;
             return cfg;
         }
+        case models::ArchFamily::muse_glimmer:
+            return models::find_family(models::ArchFamily::muse_glimmer)->default_config();
         default:
             break;
     }
@@ -417,8 +422,13 @@ std::vector<BuiltFixture> build_all_fixtures(const std::filesystem::path& dummy_
         fp.lm_head_bytes = spec.lm_head_mib * k_mib;
         fp.lm_head_q6_bytes = spec.lm_head_q6_mib * k_mib;
         fp.pruned_unembed_bytes = 0;
-        fp.vision_bytes = 900 * k_mib;
-        fp.vision_dynamic_peak_bytes = 1200 * k_mib;
+        if (spec.family == models::ArchFamily::muse_glimmer) {
+            fp.vision_bytes = 1638 * k_mib;
+            fp.vision_dynamic_peak_bytes = 294 * k_mib;
+        } else {
+            fp.vision_bytes = 900 * k_mib;
+            fp.vision_dynamic_peak_bytes = 1200 * k_mib;
+        }
         fp.drafter_bytes = spec.drafter_mib * k_mib;
         fp.aux_mmap_bytes = spec.aux_mmap_mib * k_mib;
         fp.has_lowbit_gguf_dense = spec.has_lowbit_gguf_dense;
@@ -877,6 +887,35 @@ void test_invariant2_feasibility_contract(CheckLog& log,
                       "inv2_vision_cap", "vision slots not monotonic (resident <= dynamic <= off)");
         }
     }
+
+    for (std::string_view fid : {"mg15_nvfp4", "mg15_q4k"}) {
+        const BuiltFixture& fx = find_fixture(fixtures, fid);
+        for (std::string_view tight_gpu : {"10g_wddm_3080", "12g_4070", "16g_4080"}) {
+            const auto p = run_plan(fx, tight_gpu, "linux_32g", make_plan_req(65536, kv::Format::int8));
+            log.check(!p.is_feasible, "inv2_mg15_tight_vram",
+                      std::string(fid) + " unexpectedly fit on tight " + std::string(tight_gpu));
+        }
+        for (std::string_view fit_gpu :
+             {"20g_linux", "24g_3090_sm86", "24g_4090_sm89", "32g_5090_sm120",
+              "96g_pro6000_sm120a"}) {
+            const kv::Format fmt =
+                (fit_gpu == "24g_3090_sm86") ? kv::Format::int8 : kv::Format::fp8;
+            const auto p = run_plan(fx, fit_gpu, "linux_64g", make_plan_req(65536, fmt));
+            log.check(p.is_feasible, "inv2_mg15_fit",
+                      std::string(fid) + " on " + std::string(fit_gpu) +
+                          " infeasible: " + p.reject_reason);
+        }
+    }
+    {
+        const BuiltFixture& bf16 = find_fixture(fixtures, "mg15_bf16");
+        const auto p32 =
+            run_plan(bf16, "32g_5090_sm120", "linux_128g", make_plan_req(65536, kv::Format::fp8));
+        log.check(!p32.is_feasible, "inv2_mg15_bf16_32g", "mg15_bf16 unexpectedly fit on 32G");
+        const auto p96 = run_plan(bf16, "96g_pro6000_sm120a", "linux_128g",
+                                  make_plan_req(131072, kv::Format::fp8, true, 4));
+        log.check(p96.is_feasible, "inv2_mg15_bf16_96g",
+                  "mg15_bf16 on 96G infeasible: " + p96.reject_reason);
+    }
 }
 
 void test_invariant3_resident_moe_slot_floors(CheckLog& log,
@@ -1264,10 +1303,49 @@ models::BatchSpec make_qwen4_batch_spec() noexcept {
     return sp;
 }
 
+models::BatchSpec make_muse_glimmer_batch_spec() noexcept {
+    models::BatchSpec sp{};
+    sp.branch_mode = models::BranchMode::checkpointed;
+    sp.page_tokens = 16;
+    sp.min_prefix_align_tokens = 16;
+    sp.max_slots = 32;
+    sp.recommended_max_slots = 32;
+    sp.max_kv_pages = 0;
+    sp.mapped_kv_pages = 0;
+    sp.checkpoint_slots = 16;
+    sp.kv_page_bytes = 107 * k_kib;
+    sp.slot_state_bytes = 80 * k_mib;
+    sp.checkpoint_bytes = 78 * k_mib;
+    sp.max_neural_spec_slots = 8;
+    sp.max_suffix_spec_slots = 32;
+    sp.max_spec_verify_rows = 16;
+    sp.spec_verify_row_bytes = 1800 * k_kib;
+    return sp;
+}
+
 void test_invariant5_plan_pool_slots_and_checkpoints(CheckLog& log) {
     const models::BatchSpec q4_spec = make_qwen4_batch_spec();
+    const models::BatchSpec mg_spec = make_muse_glimmer_batch_spec();
     const draft::SlotCaps dflash2_caps{8, 0, 10 * k_mib};
     constexpr std::size_t k_vram_reserve = (550 + 384) * k_mib;
+
+    {
+        plan::PoolPlanInput in{};
+        in.spec = mg_spec;
+        in.draft_caps = dflash2_caps;
+        in.requested_max_batch_slots = 4;
+        in.target_ctx_tokens = 131072;
+        in.free_vram_bytes = 4096 * k_mib;
+        in.vram_reserve_bytes = k_vram_reserve;
+        in.host_ram_available_bytes = 64 * k_gib;
+        in.kv_grow = true;
+        in.use_multi_slot_spec = true;
+        const auto res = plan::pool(in);
+        log.check(res.pool.max_slots == 4, "inv5_mg15_batch4",
+                  "mg15 batch=4 collapsed max_slots=" + std::to_string(res.pool.max_slots));
+        log.check(res.pool.checkpoint_slots >= 1, "inv5_mg15_batch4",
+                  "mg15 batch=4 allocated 0 checkpoint slots");
+    }
 
     {
         const std::size_t target_kv_1966k =
@@ -1694,7 +1772,7 @@ int main() {
         safetensors::write_file(tmp.child("model.safetensors"), std::span(&wt, 1));
 
         const std::vector<BuiltFixture> fixtures = build_all_fixtures(tmp.path());
-        SEPPIA_TEST_EQ(fixtures.size(), std::size_t{17});
+        SEPPIA_TEST_EQ(fixtures.size(), std::size_t{20});
 
         CheckLog log;
         test_invariant1_combinatorial_conservation(log, fixtures);

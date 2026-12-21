@@ -104,13 +104,14 @@ __device__ __forceinline__ void rmsnorm_neox_rope_head(
     __nv_bfloat16* __restrict__ dst, int head_dim, int rotary_dim, float eps,
     float neg_2_log_theta_over_d, int64_t pos, bool apply_rope, float* smem, float* s_rot,
     uint8_t* __restrict__ dst_fp8 = nullptr, float* __restrict__ dst_fp8_scale = nullptr,
-    int8_t* __restrict__ dst_i8 = nullptr, uint16_t* __restrict__ dst_i8_scales = nullptr) {
+    int8_t* __restrict__ dst_i8 = nullptr, uint16_t* __restrict__ dst_i8_scales = nullptr,
+    float post_scale = 1.0f, bool interleaved_rope = false) {
     const int tid = static_cast<int>(threadIdx.x);
     const float v = (tid < head_dim) ? __bfloat162float(src[tid]) : 0.0f;
     const float inv_rms = rsqrtf(
         seppia::kernels::block_reduce_sum<k_n_threads>(v * v, smem) / static_cast<float>(head_dim) +
         eps);
-    const float w = (tid < head_dim && norm_w != nullptr) ? norm_w[tid] : 1.0f;
+    const float w = ((tid < head_dim && norm_w != nullptr) ? norm_w[tid] : 1.0f) * post_scale;
     const __nv_bfloat16 normed =
         (tid < head_dim) ? __float2bfloat16_rn(v * inv_rms * w) : __nv_bfloat16{};
 
@@ -138,10 +139,12 @@ __device__ __forceinline__ void rmsnorm_neox_rope_head(
             float s = 0.0f;
             float c = 0.0f;
             rope_sincos_cody_waite(tid, pos, neg_2_log_theta_over_d, s, c);
-            const float x0 = s_rot[tid];
-            const float x1 = s_rot[tid + half_dim];
-            s_rot[tid] = __bfloat162float(__float2bfloat16_rn(fmaf(x0, c, -x1 * s)));
-            s_rot[tid + half_dim] = __bfloat162float(__float2bfloat16_rn(fmaf(x0, s, x1 * c)));
+            const int i0 = interleaved_rope ? (tid << 1) : tid;
+            const int i1 = interleaved_rope ? (i0 + 1) : (tid + half_dim);
+            const float x0 = s_rot[i0];
+            const float x1 = s_rot[i1];
+            s_rot[i0] = __bfloat162float(__float2bfloat16_rn(fmaf(x0, c, -x1 * s)));
+            s_rot[i1] = __bfloat162float(__float2bfloat16_rn(fmaf(x0, s, x1 * c)));
         }
         __syncthreads();
         if (dst_fp8 != nullptr) {
@@ -162,10 +165,12 @@ __device__ __forceinline__ void rmsnorm_neox_rope_head(
         float s = 0.0f;
         float c = 0.0f;
         rope_sincos_cody_waite(tid, pos, neg_2_log_theta_over_d, s, c);
-        const float x0 = s_rot[tid];
-        const float x1 = s_rot[tid + half_dim];
-        dst[tid] = __float2bfloat16_rn(fmaf(x0, c, -x1 * s));
-        dst[tid + half_dim] = __float2bfloat16_rn(fmaf(x0, s, x1 * c));
+        const int i0 = interleaved_rope ? (tid << 1) : tid;
+        const int i1 = interleaved_rope ? (i0 + 1) : (tid + half_dim);
+        const float x0 = s_rot[i0];
+        const float x1 = s_rot[i1];
+        dst[i0] = __float2bfloat16_rn(fmaf(x0, c, -x1 * s));
+        dst[i1] = __float2bfloat16_rn(fmaf(x0, s, x1 * c));
     } else if (tid >= rotary_dim && tid < head_dim) {
         dst[tid] = normed;
     }
@@ -189,7 +194,8 @@ __device__ __forceinline__ void slot_rmsnorm_neox_rope(
     __nv_bfloat16* __restrict__ dst, int head_dim, int rotary_dim, float eps,
     float neg_2_log_theta_over_d, int64_t pos, bool apply_rope, float* smem, float* s_rot,
     uint8_t* __restrict__ dst_fp8 = nullptr, float* __restrict__ dst_fp8_scale = nullptr,
-    int8_t* __restrict__ dst_i8 = nullptr, uint16_t* __restrict__ dst_i8_scales = nullptr) {
+    int8_t* __restrict__ dst_i8 = nullptr, uint16_t* __restrict__ dst_i8_scales = nullptr,
+    float post_scale = 1.0f, bool interleaved_rope = false) {
     const int tid = static_cast<int>(threadIdx.x);
     float ss = 0.0f;
     for (int d = tid; d < head_dim; d += k_nt) {
@@ -205,7 +211,7 @@ __device__ __forceinline__ void slot_rmsnorm_neox_rope(
         if (tid == 0) smem[0] = rsqrtf(w / static_cast<float>(head_dim) + eps);
     }
     __syncthreads();
-    const float inv = smem[0];
+    const float inv = smem[0] * post_scale;
 
     for (int d = tid; d < head_dim; d += k_nt) {
         s_rot[d] = __bfloat162float(src[d]) * inv * (norm_w != nullptr ? norm_w[d] : 1.0f);
@@ -220,10 +226,12 @@ __device__ __forceinline__ void slot_rmsnorm_neox_rope(
                 float s = 0.0f;
                 float c = 0.0f;
                 seppia::kernels::sincos_cody_waite(static_cast<float>(pos) * inv_freq, s, c);
-                const float x0 = s_rot[p];
-                const float x1 = s_rot[p + half_rot];
-                s_rot[p] = __bfloat162float(__float2bfloat16_rn(fmaf(x0, c, -x1 * s)));
-                s_rot[p + half_rot] = __bfloat162float(__float2bfloat16_rn(fmaf(x0, s, x1 * c)));
+                const int i0 = interleaved_rope ? (p << 1) : p;
+                const int i1 = interleaved_rope ? (i0 + 1) : (p + half_rot);
+                const float x0 = s_rot[i0];
+                const float x1 = s_rot[i1];
+                s_rot[i0] = __bfloat162float(__float2bfloat16_rn(fmaf(x0, c, -x1 * s)));
+                s_rot[i1] = __bfloat162float(__float2bfloat16_rn(fmaf(x0, s, x1 * c)));
             }
             for (int d = rotary_dim + tid; d < head_dim; d += k_nt) {
                 s_rot[d] = __bfloat162float(__float2bfloat16_rn(s_rot[d]));
@@ -258,10 +266,12 @@ __device__ __forceinline__ void slot_rmsnorm_neox_rope(
             float s = 0.0f;
             float c = 0.0f;
             seppia::kernels::sincos_cody_waite(static_cast<float>(pos) * inv_freq, s, c);
-            const float x0 = s_rot[p];
-            const float x1 = s_rot[p + half_rot];
-            dst[p] = __float2bfloat16_rn(fmaf(x0, c, -x1 * s));
-            dst[p + half_rot] = __float2bfloat16_rn(fmaf(x0, s, x1 * c));
+            const int i0 = interleaved_rope ? (p << 1) : p;
+            const int i1 = interleaved_rope ? (i0 + 1) : (p + half_rot);
+            const float x0 = s_rot[i0];
+            const float x1 = s_rot[i1];
+            dst[i0] = __float2bfloat16_rn(fmaf(x0, c, -x1 * s));
+            dst[i1] = __float2bfloat16_rn(fmaf(x0, s, x1 * c));
         }
         for (int d = rotary_dim + tid; d < head_dim; d += k_nt) {
             dst[d] = __float2bfloat16_rn(s_rot[d]);

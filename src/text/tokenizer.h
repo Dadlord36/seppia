@@ -61,6 +61,7 @@ class Tokenizer {
 
     std::optional<int32_t> bos_token_id() const noexcept;
     std::optional<int32_t> eos_token_id() const noexcept;
+    std::span<const int32_t> eos_token_ids() const noexcept;
     std::string_view pre_tokenizer() const noexcept;
     SplitRule split_rule() const noexcept;
 

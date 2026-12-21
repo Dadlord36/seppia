@@ -1390,7 +1390,7 @@ void NemochonkRuntime::emit_step_body(nn::Ctx& c, const StepGraphKey& key, int r
         nn::Tensor<float> lout{logits_out, 1, model_.vocab_size};
         nn::LmHead{weights_->lm_head, &facts(), &paths()}.forward(c, last_row, lout);
         if (!c.is_measuring() && softcap > 0.0f) {
-            kernels_nc::apply_logit_softcap_f32(lout.data, lout.numel(), softcap, c.stream);
+            kernels::head::apply_logit_softcap(lout.data, lout.numel(), 1.0f, softcap, c.stream);
         }
         return;
     }
@@ -1419,7 +1419,7 @@ void NemochonkRuntime::emit_step_body(nn::Ctx& c, const StepGraphKey& key, int r
     nn::Tensor<float> lout{logits_out, rows, model_.vocab_size};
     nn::LmHead{weights_->lm_head, &facts(), &paths()}.forward(c, y_final, lout);
     if (!c.is_measuring() && softcap > 0.0f) {
-        kernels_nc::apply_logit_softcap_f32(lout.data, lout.numel(), softcap, c.stream);
+        kernels::head::apply_logit_softcap(lout.data, lout.numel(), 1.0f, softcap, c.stream);
     }
 }
 

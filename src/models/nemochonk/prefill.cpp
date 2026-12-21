@@ -458,8 +458,8 @@ PrefillResult NemochonkRuntime::prefill(const PrefillRequest& req, draft::Drafte
                         nn::LmHead{weights_->lm_head, &facts(), &paths()}.forward(pc, last_row,
                                                                                   lout);
                         if (arch.softmax_tanh_gating > 0.0f) {
-                            kernels_nc::apply_logit_softcap_f32(
-                                lout.data, lout.numel(), arch.softmax_tanh_gating, s);
+                            kernels::head::apply_logit_softcap(
+                                lout.data, lout.numel(), 1.0f, arch.softmax_tanh_gating, s);
                         }
                     }
                     const auto chunk_host = req.tokens.subspan(

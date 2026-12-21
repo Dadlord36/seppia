@@ -243,15 +243,16 @@ void run_linear(const Linear& lin, Ctx& c, detail::NormSpec norm, Tensor<const _
     const bool use_bf16 = (path == LinearPath::bf16_dequant);
 
     const bool reuse_mxfp8 = has_prefill_act && prefill_act->kind == QuantActKind::mxfp8;
+    const bool reuse_nvfp4 = has_prefill_act && prefill_act->kind == QuantActKind::nvfp4;
     const bool reuse_fp8 = has_prefill_act && prefill_act->kind == QuantActKind::fp8;
     const bool reuse_int8 = has_prefill_act && prefill_act->kind == QuantActKind::int8;
     const bool reuse_q8_tc = has_prefill_act && prefill_act->kind == QuantActKind::q8_tc;
     const bool small_needs_sum = use_small_q8 && kernels::dense::q8_1_needs_sum(lin.w.format);
     const bool reuse_small_q8 = has_prefill_act && prefill_act->kind == QuantActKind::q8_small &&
                                 (!small_needs_sum || prefill_act->has_sum);
-    const bool uses_prequant = (use_mxfp8_lt && reuse_mxfp8) || (use_fp8 && reuse_fp8) ||
-                               (use_w8a8 && reuse_int8) || (use_q8_tc && reuse_q8_tc) ||
-                               (use_small_q8 && reuse_small_q8);
+    const bool uses_prequant = (use_mxfp8_lt && reuse_mxfp8) || (use_nvfp4_lt && reuse_nvfp4) ||
+                               (use_fp8 && reuse_fp8) || (use_w8a8 && reuse_int8) ||
+                               (use_q8_tc && reuse_q8_tc) || (use_small_q8 && reuse_small_q8);
     if (has_prefill_act && !uses_prequant) {
         SEPPIA_CHECK(prefill_act->has_bf16_source, "nn::Linear: fallback requires valid BF16 source");
     }
@@ -434,8 +435,10 @@ void run_linear(const Linear& lin, Ctx& c, detail::NormSpec norm, Tensor<const _
             }
             if (run_nvfp4) {
                 auto nvfp4_sc = c.scope();
-                (void)c.alloc<uint8_t>(m_pad, in_cols / 2);
-                (void)c.alloc_ws(kernels::dense::nvfp4_swizzled_scale_bytes(m_pad, in_cols));
+                if (!reuse_nvfp4) {
+                    (void)c.alloc<uint8_t>(m_pad, in_cols / 2);
+                    (void)c.alloc_ws(kernels::dense::nvfp4_swizzled_scale_bytes(m_pad, in_cols));
+                }
                 if (m_pad != n) (void)c.alloc<__nv_bfloat16>(m_pad, out_cols);
             }
             if (run_fp8) {
@@ -508,16 +511,22 @@ void run_linear(const Linear& lin, Ctx& c, detail::NormSpec norm, Tensor<const _
             }
         } else if (run_nvfp4) {
             auto nvfp4_sc = c.scope();
-            require_bf16_source();
-            auto x_fp4 = c.alloc<uint8_t>(m_pad, in_cols / 2);
-            auto x_sc_ws = c.alloc_ws(kernels::dense::nvfp4_swizzled_scale_bytes(m_pad, in_cols));
+            auto x_fp4 = reuse_nvfp4 ? Tensor<uint8_t>{} : c.alloc<uint8_t>(m_pad, in_cols / 2);
+            auto x_sc_ws = reuse_nvfp4
+                               ? Workspace{}
+                               : c.alloc_ws(kernels::dense::nvfp4_swizzled_scale_bytes(m_pad, in_cols));
             auto y_nvfp4_pad = (m_pad != n) ? c.alloc<__nv_bfloat16>(m_pad, out_cols)
                                             : Tensor<__nv_bfloat16>{};
-            kernels::dense::quantize_bf16_to_nvfp4_swz(
-                in.data, n, in_cols, 1.0f / lin.w.act_scale, x_fp4.data,
-                static_cast<uint8_t*>(x_sc_ws.data), c.stream);
+            const void* x_q_ptr = reuse_nvfp4 ? prefill_act->data : x_fp4.data;
+            const void* x_s_ptr = reuse_nvfp4 ? prefill_act->scales : x_sc_ws.data;
+            if (!reuse_nvfp4) {
+                require_bf16_source();
+                kernels::dense::quantize_bf16_to_nvfp4_swz(
+                    in.data, n, in_cols, 1.0f / lin.w.act_scale, x_fp4.data,
+                    static_cast<uint8_t*>(x_sc_ws.data), c.stream);
+            }
             Tensor<__nv_bfloat16> nv_dst = (m_pad != n) ? y_nvfp4_pad : gemm_dst;
-            if (kernels::blas::nvfp4_gemm(x_fp4.data, x_sc_ws.data, in_cols, lin.w.data,
+            if (kernels::blas::nvfp4_gemm(x_q_ptr, x_s_ptr, in_cols, lin.w.data,
                                           w_nvfp4_scales_ptr, in_cols, nv_dst.data, out_cols, m_pad,
                                           out_cols, in_cols, lin.w.global_scale * lin.w.act_scale,
                                           blas_ws.data, blas_ws.bytes, c.stream)) {
@@ -529,6 +538,7 @@ void run_linear(const Linear& lin, Ctx& c, detail::NormSpec norm, Tensor<const _
                 }
                 gemm_done = true;
             } else {
+                require_bf16_source();
                 perf::state().note("nvfp4_lt_fallback",
                                    "nn::Linear nvfp4_gemm unsupported; using bf16");
             }
@@ -763,6 +773,8 @@ bool supports_fused_quant_act(const weights::Dense& w, int rows, QuantActKind ki
     switch (kind) {
         case QuantActKind::mxfp8:
             return path == LinearPath::mxfp8_lt && rows >= kernels::dense::k_mxfp8_lt_min_m;
+        case QuantActKind::nvfp4:
+            return path == LinearPath::nvfp4_lt;
         case QuantActKind::fp8:
             return (path == LinearPath::native_fp8 || path == LinearPath::fp8_dequant) &&
                    rows >= 16;
@@ -812,6 +824,7 @@ QuantAct prepare_quant_act(Ctx& c, Tensor<const __nv_bfloat16> x,
                     small_sum = small_sum || kernels::dense::q8_1_needs_sum(w->format);
                 }
                 break;
+            case QuantActKind::nvfp4:
             case QuantActKind::none:
                 break;
         }

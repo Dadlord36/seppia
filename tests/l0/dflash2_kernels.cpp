@@ -971,6 +971,28 @@ void test_fused_norm_rope_and_conv(GpuContext& ctx) {
     SEPPIA_TEST_CHECK(res_f.download() == res_r.download());
     SEPPIA_TEST_CHECK((OracleCheck{"dflash2_grouped_conv_add_norm", 5e-3, 5e-3, 1.0})(
         bf16_download(h_f), to_f64(bf16_download(h_r))));
+
+    const int w_tokens = 16, w_hidden = 6656, w_taps = 2, w_group = 16;
+    const int w_ng = w_hidden / w_group, w_dstride = 2 * w_taps * w_ng;
+    const auto w_res_u16 = to_bf16(randn_bf16(rng, w_tokens * w_hidden, 0.5));
+    DeviceArray<uint16_t> wx_d(to_bf16(randn_bf16(rng, w_tokens * w_hidden, 0.5))),
+        wd_d(to_bf16(randn_bf16(rng, w_tokens * w_dstride, 0.25))),
+        wb_d(to_bf16(randn_bf16(rng, w_taps * w_hidden, 0.5))),
+        wnw_d(to_bf16(randn_bf16(rng, w_hidden, 0.5))), wres_f(w_res_u16),
+        wh_f(w_tokens * w_hidden), wres_r(w_res_u16), wh_r(w_tokens * w_hidden);
+    dflash2::kernels::grouped_conv_add_norm(bf16_c(wx_d), bf16_c(wd_d), bf16_c(wb_d), bf16_c(wnw_d),
+                                            bf16_m(wres_f), bf16_m(wh_f), w_tokens, w_hidden,
+                                            w_tokens, w_taps, w_group, w_dstride, w_taps * w_ng,
+                                            1e-6f, ctx.stream.get());
+    dflash2::kernels::grouped_conv(bf16_c(wx_d), bf16_c(wd_d), bf16_c(wb_d), bf16_m(wres_r),
+                                   w_tokens, w_hidden, w_tokens, w_taps, w_group, w_dstride,
+                                   w_taps * w_ng, true, ctx.stream.get());
+    seppia::kernels::norm::rms_norm(bf16_c(wres_r), bf16_c(wnw_d), w_tokens, w_hidden, 1e-6f,
+                                    bf16_m(wh_r), ctx.stream.get());
+    ctx.sync();
+    SEPPIA_TEST_CHECK(wres_f.download() == wres_r.download());
+    SEPPIA_TEST_CHECK((OracleCheck{"dflash2_grouped_conv_add_norm_6656", 5e-3, 5e-3, 1.0})(
+        bf16_download(wh_f), to_f64(bf16_download(wh_r))));
 }
 
 void run_dflash2_bench(GpuContext& ctx) {

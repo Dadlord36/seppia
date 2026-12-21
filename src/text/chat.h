@@ -36,6 +36,7 @@ enum class EffortPolicy : uint8_t {
     passthrough = 0,
     quantized_four_tier,
     three_tier_lhm,
+    four_tier_lmhx,
 };
 
 enum class ToolFraming : uint8_t {
@@ -111,6 +112,8 @@ struct ChatDialect {
     std::string_view structured_output_header{};
     bool allow_bare_recipient_switch = false;
     bool inject_json_schema_in_system = false;
+    std::string_view image_start{};
+    std::string_view image_end{};
 };
 
 static_assert(std::is_trivially_copyable_v<ChatDialect>);
@@ -268,6 +271,8 @@ class ChatFormat {
     const Tokenizer& tokenizer() const;
     const ChatDialect& dialect() const noexcept;
     int32_t image_placeholder_id() const noexcept;
+    int32_t image_start_id() const noexcept;
+    int32_t image_end_id() const noexcept;
 
   private:
     explicit ChatFormat(std::shared_ptr<const detail::FormatData> data) : data_(std::move(data)) {}

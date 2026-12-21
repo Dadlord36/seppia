@@ -811,7 +811,9 @@ bool supports_gemv(const weights::Dense& w, int rows) noexcept {
         return false;
     }
     if (rows <= 0 || rows > k_max_decode_m) return false;
-    if (!is_native_format(w.format)) return true;
+    if (!is_native_format(w.format)) {
+        return w.layout != weights::DenseLayout::s8tc_16x32 || w.row_map == nullptr;
+    }
     return w.layout == weights::DenseLayout::row_major && w.zeros == nullptr &&
            w.group_elems == 0 && w.rows > 0 && w.cols >= 256 && (w.cols & 255) == 0 &&
            (w.format == weights::DenseFormat::bf16 || w.data == nullptr || w.scales != nullptr) &&

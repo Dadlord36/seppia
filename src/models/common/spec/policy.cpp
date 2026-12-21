@@ -387,6 +387,56 @@ int DraftPolicy::choose_solo_tree_rows(float exp_tokens_5, float exp_tokens_8,
     return (e5 * c8 > e8 * c5 * k_evict_hysteresis) ? k_evict_tree_rows : k_full_tree_rows;
 }
 
+int DraftPolicy::choose_solo_verify_width(int pos_tokens, int max_verify_nodes,
+                                          std::span<const float> step_probs, float exp_tokens_5,
+                                          float exp_tokens_8) const noexcept {
+    const int cap = std::clamp(max_verify_nodes, 1, k_max_rows);
+    if (cap <= 2 || pos_tokens < 8192) return cap;
+
+    constexpr std::array<int, 4> k_candidates{2, 4, 8, 16};
+    const double ctx_blocks = static_cast<double>(pos_tokens) / 8192.0;
+
+    auto expected_tokens_for = [&](int width) noexcept -> double {
+        if (!step_probs.empty()) {
+            double exp_tok = 1.0;
+            double joint = 1.0;
+            const int lim = std::min(width - 1, static_cast<int>(step_probs.size()));
+            for (int i = 0; i < lim; ++i) {
+                joint *= static_cast<double>(std::clamp(step_probs[static_cast<std::size_t>(i)],
+                                                        0.0f, 1.0f));
+                exp_tok += joint;
+            }
+            return exp_tok;
+        }
+        if (exp_tokens_5 > 0.0f && exp_tokens_8 > 0.0f) {
+            const double e5 = std::max(1.0, static_cast<double>(exp_tokens_5));
+            const double e8 = std::max(e5, static_cast<double>(exp_tokens_8));
+            if (width <= 2) return 1.0 + std::min(1.0, (e5 - 1.0) * 0.45);
+            if (width <= 4) return 1.0 + (e5 - 1.0) * 0.85;
+            if (width <= 8) return e8;
+            const double tail = std::max(0.0, e8 - e5);
+            return e8 + tail * 0.75;
+        }
+        return 1.0 + 0.5 * static_cast<double>(width - 1);
+    };
+
+    int best_width = std::min(2, cap);
+    double best_rate = -1.0;
+    for (int cand : k_candidates) {
+        if (cand > cap) continue;
+        const double exp_tok = expected_tokens_for(cand);
+        const double ctx_penalty =
+            1.0 + 0.06 * ctx_blocks * static_cast<double>(cand - 1) / static_cast<double>(cand);
+        const double eff_cost = cost_ms(cand) * ctx_penalty;
+        const double rate = exp_tok / std::max(1e-6, eff_cost);
+        if (rate > best_rate) {
+            best_rate = rate;
+            best_width = cand;
+        }
+    }
+    return best_width;
+}
+
 int DraftPolicy::choose_batch_tree_nodes(int active_slots, int max_nodes,
                                          bool deterministic) const noexcept {
     if (!deterministic && is_batch_spec_paused()) return 0;

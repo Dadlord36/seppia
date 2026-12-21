@@ -50,7 +50,7 @@ class HybridDFlash2 final : public models::SuffixHybridMixin<DFlash2> {
     }
 
     void set_tree_config(const draft::TreeConfig& cfg) noexcept override {
-        tree_wide_win_ = 8;
+        if (cfg.enabled != tree_mode_enabled_) tree_wide_win_ = 8;
         SuffixHybridMixin::set_tree_config(cfg);
     }
 

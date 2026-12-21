@@ -112,6 +112,10 @@ class DraftPolicy {
 
     int choose_solo_tree_rows(float exp_tokens_5, float exp_tokens_8,
                               bool deterministic = false) const noexcept;
+    int choose_solo_verify_width(int pos_tokens, int max_verify_nodes,
+                                 std::span<const float> step_probs = {},
+                                 float exp_tokens_5 = 0.0f,
+                                 float exp_tokens_8 = 0.0f) const noexcept;
     int choose_batch_tree_nodes(int active_slots, int max_nodes,
                                 bool deterministic = false) const noexcept;
     bool should_try_solo_cascade(float depth7_prob, float exp_tokens_8,

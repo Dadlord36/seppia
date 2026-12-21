@@ -346,4 +346,7 @@ void verify_coupled(const float* logits_dev, int bucket_slots, int total_rows, i
                     const Workspace& ws, Stream stream, const TreeSpec* slot_trees_dev = nullptr,
                     SlotTreeCommit* out_commits_dev = nullptr);
 
+void apply_logit_softcap(float* logits, std::size_t elems, float output_multiplier, float softcap,
+                         Stream stream);
+
 }  // namespace seppia::kernels::head

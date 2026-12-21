@@ -2674,6 +2674,60 @@ bool test_mx_mma_m1_to_m63_and_mw2(const GpuContext& ctx, Rng& rng, bool fast_mo
         SEPPIA_TEST_EQ(free0, free1);
     }
 
+    {
+        constexpr int k_src_rows = 512;
+        constexpr int k_map_rows = 300;
+        constexpr int k_cols = 1024;
+        std::vector<int32_t> hmap(k_map_rows);
+        for (int i = 0; i < k_map_rows; ++i) {
+            hmap[static_cast<std::size_t>(i)] = (i * 37 + 13) % k_src_rows;
+        }
+        DeviceArray<int32_t> dmap(hmap);
+        const std::vector<int> map_ms = fast_mode ? std::vector<int>{1, 15}
+                                                  : std::vector<int>{1, 8, 15, 16};
+        for (F fmt : {F::nvfp4, F::mxfp8}) {
+            const DenseMat mat = make_dense(rng, k_src_rows, k_cols, fmt, 0.25);
+            weights::Dense wm = mat.desc();
+            wm.rows = k_map_rows;
+            wm.row_map = dmap.get();
+            for (int m : map_ms) {
+                SEPPIA_TEST_CHECK(dense::supports_mx_mma(wm, m, ctx.facts, ctx.paths));
+                const auto x = randn_bf16(rng, sz(m, k_cols), 0.5);
+                const auto full_ref = matvec_ref(mat, x, m);
+                std::vector<double> map_ref(sz(m, k_map_rows), 0.0);
+                for (int r = 0; r < m; ++r) {
+                    for (int c = 0; c < k_map_rows; ++c) {
+                        map_ref[static_cast<std::size_t>(r) * k_map_rows + c] =
+                            full_ref[static_cast<std::size_t>(r) * k_src_rows +
+                                     static_cast<std::size_t>(hmap[static_cast<std::size_t>(c)])];
+                    }
+                }
+                const std::size_t ws_bytes =
+                    dense::mx_mma_scratch_bytes(k_map_rows, k_cols, m, ctx.facts, false);
+                DeviceArray<uint8_t> dws(std::max<std::size_t>(ws_bytes, 256u));
+                const dense::MxMmaWorkspace mws{ws_bytes > 0 ? dws.get() : nullptr, ws_bytes};
+                DeviceArray<uint16_t> dx(to_bf16(x));
+                DeviceArray<uint16_t> dy_eager(sz(m, k_map_rows));
+                DeviceArray<uint16_t> dy_graph(sz(m, k_map_rows));
+                dense::mx_mma_bf16(dx.get(), m, wm, dy_eager.get(), ctx.facts, ctx.paths,
+                                   ctx.stream.get(), mws);
+                ctx.sync();
+                capture_and_run_once(ctx.stream.get(), [&] {
+                    dense::mx_mma_bf16(dx.get(), m, wm, dy_graph.get(), ctx.facts, ctx.paths,
+                                       ctx.stream.get(), mws);
+                });
+                SEPPIA_TEST_CHECK(dy_graph.download() == dy_eager.download());
+                const double l2 = rel_l2(bf16_download(dy_eager), map_ref);
+                if (l2 > 1.5e-2) {
+                    std::printf("FAIL mx_mma row_map %.*s m=%d: l2=%.6f\n",
+                                static_cast<int>(weights::name_of(fmt).size()),
+                                weights::name_of(fmt).data(), m, l2);
+                    ok = false;
+                }
+            }
+        }
+    }
+
     std::printf("%s test_mx_mma_m1_to_m63_and_mw2\n", ok ? "PASS" : "FAIL");
     return ok;
 }

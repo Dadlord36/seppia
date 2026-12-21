@@ -28,6 +28,7 @@ namespace seppia::image {
 enum class ResizePolicy : uint8_t {
     area_u8 = 0,
     max_side_deferred_f32 = 1,
+    smart_resize_deferred = 2,
 };
 
 enum class AlphaBg : uint8_t {
@@ -55,6 +56,17 @@ constexpr int round_half_even_pos(double x) noexcept {
     return static_cast<int>(out);
 }
 
+constexpr double constexpr_sqrt_pos(double x) noexcept {
+    if (!(x > 0.0)) return 0.0;
+    double g = x > 1.0 ? x : 1.0;
+    for (int i = 0; i < 64; ++i) {
+        const double next = 0.5 * (g + x / g);
+        if (next == g) break;
+        g = next;
+    }
+    return g;
+}
+
 struct GridSpec {
     int tile_px = 40;
     int row_extra_tokens = 0;
@@ -68,6 +80,41 @@ struct GridSpec {
     constexpr GridDims dims(int height_px, int width_px) const noexcept {
         if (height_px <= 0 || width_px <= 0) return {};
         const int step = tile_px > 0 ? tile_px : 40;
+        if (resize_policy == ResizePolicy::smart_resize_deferred) {
+            const int64_t step64 = static_cast<int64_t>(step);
+            const int64_t min_px =
+                min_pixels > 0 ? static_cast<int64_t>(min_pixels) : (step64 * step64);
+            const int64_t max_px =
+                static_cast<int64_t>(max_tokens > 0 ? max_tokens : 4096) * step64 * step64;
+            int rows = round_half_even_pos(static_cast<double>(height_px) / static_cast<double>(step));
+            int cols = round_half_even_pos(static_cast<double>(width_px) / static_cast<double>(step));
+            if (rows < 1) rows = 1;
+            if (cols < 1) cols = 1;
+            const int64_t cur_px = static_cast<int64_t>(rows) * step64 *
+                                   static_cast<int64_t>(cols) * step64;
+            if (cur_px > max_px) {
+                const double beta = constexpr_sqrt_pos(
+                    (static_cast<double>(height_px) * static_cast<double>(width_px)) /
+                    static_cast<double>(max_px));
+                rows = static_cast<int>(static_cast<double>(height_px) / (beta * static_cast<double>(step)));
+                cols = static_cast<int>(static_cast<double>(width_px) / (beta * static_cast<double>(step)));
+                if (rows < 1) rows = 1;
+                if (cols < 1) cols = 1;
+            } else if (cur_px < min_px) {
+                const double beta = constexpr_sqrt_pos(
+                    static_cast<double>(min_px) /
+                    (static_cast<double>(height_px) * static_cast<double>(width_px)));
+                const double rh = static_cast<double>(height_px) * beta / static_cast<double>(step);
+                const double rw = static_cast<double>(width_px) * beta / static_cast<double>(step);
+                rows = static_cast<int>(rh);
+                if (static_cast<double>(rows) < rh) ++rows;
+                cols = static_cast<int>(rw);
+                if (static_cast<double>(cols) < rw) ++cols;
+                if (rows < 1) rows = 1;
+                if (cols < 1) cols = 1;
+            }
+            return GridDims{rows, cols, rows * (cols + row_extra_tokens) + image_extra_tokens};
+        }
         int h = height_px;
         int w = width_px;
         if (max_side_px > 0) {

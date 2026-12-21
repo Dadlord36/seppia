@@ -43,6 +43,8 @@ struct FormatData {
     int32_t tool_call_id_id = -1;
     int32_t message_sep_id = -1;
     int32_t image_placeholder_id = -1;
+    int32_t image_start_id = -1;
+    int32_t image_end_id = -1;
     std::unordered_set<int32_t> stop_ids;
     std::vector<int32_t> grammar_hard_stop_ids;
     std::vector<int32_t> trigger_sequence;

@@ -35,15 +35,17 @@ using seppia::kernels::pdl_ldg_dep_f32x4;
 using seppia::kernels::pdl_wait_fenced;
 using seppia::kernels::warp_reduce_sum;
 
-__global__ void __launch_bounds__(256)
-grouped_conv_add_norm_kernel(const __nv_bfloat16* __restrict__ x,
-                             const __nv_bfloat16* __restrict__ delta,
-                             const __nv_bfloat16* __restrict__ base,
-                             const __nv_bfloat16* __restrict__ norm_w,
-                             __nv_bfloat16* __restrict__ residual,
-                             __nv_bfloat16* __restrict__ h_out, int hidden, int block_size,
-                             int taps, int group_size, int num_groups, int delta_row_stride,
-                             int delta_side_offset, float rms_norm_eps, uint32_t zero_opaque) {
+template <int k_threads, bool k_taps_eq_2>
+__global__ void __launch_bounds__(k_threads)
+grouped_conv_add_norm_vec_kernel(const __nv_bfloat16* __restrict__ x,
+                                 const __nv_bfloat16* __restrict__ delta,
+                                 const __nv_bfloat16* __restrict__ base,
+                                 const __nv_bfloat16* __restrict__ norm_w,
+                                 __nv_bfloat16* __restrict__ residual,
+                                 __nv_bfloat16* __restrict__ h_out, int hidden, int block_size,
+                                 int taps, int group_size, int num_groups, int delta_row_stride,
+                                 int delta_side_offset, float rms_norm_eps, uint32_t zero_opaque) {
+    constexpr int k_warps = k_threads / 32;
     const int row = static_cast<int>(blockIdx.x);
     const int tid = static_cast<int>(threadIdx.x);
     const int lane = tid & 31;
@@ -54,28 +56,40 @@ grouped_conv_add_norm_kernel(const __nv_bfloat16* __restrict__ x,
         delta + static_cast<std::size_t>(row) * static_cast<std::size_t>(delta_row_stride) +
         delta_side_offset;
 
-    __shared__ float sm_red[8];
+    __shared__ float sm_red[k_warps];
     float ss = 0.0f;
     pdl_wait_fenced(zero_opaque);
 
-    if ((hidden & 7) == 0 && (group_size & 7) == 0 && hidden <= 4096) {
-        const int hidden8 = hidden >> 3;
-        float up_reg[2][8];
+    const int hidden8 = hidden >> 3;
+    float up_reg[2][8];
 #pragma unroll
-        for (int item = 0; item < 2; ++item) {
-            const int col8 = tid + item * 256;
-            if (col8 < hidden8) {
-                const int col = col8 << 3;
-                const int g = col / group_size;
-                float xf[8], bf[8], rf[8];
-                seppia::kernels::unpack_bf16x8(load_dep_u4(x + row_off + col), xf);
-                seppia::kernels::unpack_bf16x8(
-                    seppia::kernels::ld_ro_weight_u128(base + col), bf);
-                seppia::kernels::unpack_bf16x8(load_dep_u4(residual + row_off + col), rf);
-                const float d0 = __bfloat162float(pdl_ldg_dep_bf16(d_row + g));
-                float acc[8];
+    for (int item = 0; item < 2; ++item) {
+        const int col8 = tid + item * k_threads;
+        if (col8 < hidden8) {
+            const int col = col8 << 3;
+            const int g = col / group_size;
+            float xf[8], bf[8], rf[8];
+            seppia::kernels::unpack_bf16x8(load_dep_u4(x + row_off + col), xf);
+            seppia::kernels::unpack_bf16x8(seppia::kernels::ld_ro_weight_u128(base + col), bf);
+            seppia::kernels::unpack_bf16x8(load_dep_u4(residual + row_off + col), rf);
+            const float d0 = __bfloat162float(pdl_ldg_dep_bf16(d_row + g));
+            float acc[8];
 #pragma unroll
-                for (int j = 0; j < 8; ++j) acc[j] = (bf[j] + d0) * xf[j];
+            for (int j = 0; j < 8; ++j) acc[j] = (bf[j] + d0) * xf[j];
+            if constexpr (k_taps_eq_2) {
+                if (pos_in_block >= 1) {
+                    float bt[8], pt[8];
+                    seppia::kernels::unpack_bf16x8(
+                        seppia::kernels::ld_ro_weight_u128(
+                            base + static_cast<std::size_t>(hidden) + col),
+                        bt);
+                    seppia::kernels::unpack_bf16x8(
+                        load_dep_u4(x + static_cast<std::size_t>(row - 1) * hidden + col), pt);
+                    const float dt = __bfloat162float(pdl_ldg_dep_bf16(d_row + num_groups + g));
+#pragma unroll
+                    for (int j = 0; j < 8; ++j) acc[j] = fmaf(bt[j] + dt, pt[j], acc[j]);
+                }
+            } else {
                 for (int tap = 1; tap < taps; ++tap) {
                     if (pos_in_block >= tap) {
                         float bt[8], pt[8];
@@ -92,57 +106,81 @@ grouped_conv_add_norm_kernel(const __nv_bfloat16* __restrict__ x,
                         for (int j = 0; j < 8; ++j) acc[j] = fmaf(bt[j] + dt, pt[j], acc[j]);
                     }
                 }
-                uint4 res_out;
-                uint32_t rw[4];
-#pragma unroll
-                for (int j = 0; j < 4; ++j) {
-                    const float f0 = seppia::kernels::round_bf16(acc[2 * j]);
-                    const float f1 = seppia::kernels::round_bf16(acc[2 * j + 1]);
-                    const float u0 = seppia::kernels::round_bf16(rf[2 * j] + f0);
-                    const float u1 = seppia::kernels::round_bf16(rf[2 * j + 1] + f1);
-                    up_reg[item][2 * j] = u0;
-                    up_reg[item][2 * j + 1] = u1;
-                    ss = fmaf(u0, u0, fmaf(u1, u1, ss));
-                    rw[j] = seppia::kernels::pack_bf16x2(u0, u1);
-                }
-                res_out = make_uint4(rw[0], rw[1], rw[2], rw[3]);
-                *reinterpret_cast<uint4*>(residual + row_off + col) = res_out;
             }
-        }
-        ss = warp_reduce_sum(ss);
-        if (lane == 0) sm_red[warp] = ss;
-        __syncthreads();
-        if (warp == 0) {
-            float tot = (lane < 8) ? sm_red[lane] : 0.0f;
+            uint32_t rw[4];
 #pragma unroll
-            for (int off = 4; off > 0; off >>= 1) tot += __shfl_xor_sync(0xFFFFFFFFu, tot, off);
-            if (lane == 0) sm_red[0] = rsqrtf(tot / static_cast<float>(hidden) + rms_norm_eps);
-        }
-        __syncthreads();
-        const float inv = sm_red[0];
-        pdl_launch_dependents();
-#pragma unroll
-        for (int item = 0; item < 2; ++item) {
-            const int col8 = tid + item * 256;
-            if (col8 < hidden8) {
-                const int col = col8 << 3;
-                float nwf[8];
-                seppia::kernels::unpack_bf16x8(
-                    seppia::kernels::ld_ro_weight_u128(norm_w + col), nwf);
-                const uint4 out_v = make_uint4(
-                    seppia::kernels::pack_bf16x2(up_reg[item][0] * inv * nwf[0],
-                                                 up_reg[item][1] * inv * nwf[1]),
-                    seppia::kernels::pack_bf16x2(up_reg[item][2] * inv * nwf[2],
-                                                 up_reg[item][3] * inv * nwf[3]),
-                    seppia::kernels::pack_bf16x2(up_reg[item][4] * inv * nwf[4],
-                                                 up_reg[item][5] * inv * nwf[5]),
-                    seppia::kernels::pack_bf16x2(up_reg[item][6] * inv * nwf[6],
-                                                 up_reg[item][7] * inv * nwf[7]));
-                *reinterpret_cast<uint4*>(h_out + row_off + col) = out_v;
+            for (int j = 0; j < 4; ++j) {
+                const float f0 = seppia::kernels::round_bf16(acc[2 * j]);
+                const float f1 = seppia::kernels::round_bf16(acc[2 * j + 1]);
+                const float u0 = seppia::kernels::round_bf16(rf[2 * j] + f0);
+                const float u1 = seppia::kernels::round_bf16(rf[2 * j + 1] + f1);
+                up_reg[item][2 * j] = u0;
+                up_reg[item][2 * j + 1] = u1;
+                ss = fmaf(u0, u0, fmaf(u1, u1, ss));
+                rw[j] = seppia::kernels::pack_bf16x2(u0, u1);
             }
+            *reinterpret_cast<uint4*>(residual + row_off + col) =
+                make_uint4(rw[0], rw[1], rw[2], rw[3]);
         }
-        return;
     }
+    ss = warp_reduce_sum(ss);
+    if (lane == 0) sm_red[warp] = ss;
+    __syncthreads();
+    if (warp == 0) {
+        float tot = (lane < k_warps) ? sm_red[lane] : 0.0f;
+#pragma unroll
+        for (int off = k_warps / 2; off > 0; off >>= 1) {
+            tot += __shfl_xor_sync(0xFFFFFFFFu, tot, off);
+        }
+        if (lane == 0) sm_red[0] = rsqrtf(tot / static_cast<float>(hidden) + rms_norm_eps);
+    }
+    __syncthreads();
+    const float inv = sm_red[0];
+    pdl_launch_dependents();
+#pragma unroll
+    for (int item = 0; item < 2; ++item) {
+        const int col8 = tid + item * k_threads;
+        if (col8 < hidden8) {
+            const int col = col8 << 3;
+            float nwf[8];
+            seppia::kernels::unpack_bf16x8(seppia::kernels::ld_ro_weight_u128(norm_w + col), nwf);
+            const uint4 out_v = make_uint4(
+                seppia::kernels::pack_bf16x2(up_reg[item][0] * inv * nwf[0],
+                                             up_reg[item][1] * inv * nwf[1]),
+                seppia::kernels::pack_bf16x2(up_reg[item][2] * inv * nwf[2],
+                                             up_reg[item][3] * inv * nwf[3]),
+                seppia::kernels::pack_bf16x2(up_reg[item][4] * inv * nwf[4],
+                                             up_reg[item][5] * inv * nwf[5]),
+                seppia::kernels::pack_bf16x2(up_reg[item][6] * inv * nwf[6],
+                                             up_reg[item][7] * inv * nwf[7]));
+            *reinterpret_cast<uint4*>(h_out + row_off + col) = out_v;
+        }
+    }
+}
+
+__global__ void __launch_bounds__(256)
+grouped_conv_add_norm_scalar_kernel(const __nv_bfloat16* __restrict__ x,
+                                    const __nv_bfloat16* __restrict__ delta,
+                                    const __nv_bfloat16* __restrict__ base,
+                                    const __nv_bfloat16* __restrict__ norm_w,
+                                    __nv_bfloat16* __restrict__ residual,
+                                    __nv_bfloat16* __restrict__ h_out, int hidden, int block_size,
+                                    int taps, int group_size, int num_groups, int delta_row_stride,
+                                    int delta_side_offset, float rms_norm_eps,
+                                    uint32_t zero_opaque) {
+    const int row = static_cast<int>(blockIdx.x);
+    const int tid = static_cast<int>(threadIdx.x);
+    const int lane = tid & 31;
+    const int warp = tid >> 5;
+    const int pos_in_block = row % block_size;
+    const std::size_t row_off = static_cast<std::size_t>(row) * static_cast<std::size_t>(hidden);
+    const __nv_bfloat16* d_row =
+        delta + static_cast<std::size_t>(row) * static_cast<std::size_t>(delta_row_stride) +
+        delta_side_offset;
+
+    __shared__ float sm_red[8];
+    float ss = 0.0f;
+    pdl_wait_fenced(zero_opaque);
 
     for (int col = tid; col < hidden; col += 256) {
         const int g = col / group_size;
@@ -1105,10 +1143,46 @@ void grouped_conv_add_norm(const __nv_bfloat16* x, const __nv_bfloat16* delta,
                      (hidden % group_size) == 0,
                  "dflash2::grouped_conv_add_norm: invalid shape");
     const int num_groups = hidden / group_size;
-    CUDA_CHECK(pdl_launch(grouped_conv_add_norm_kernel, dim3(static_cast<unsigned>(tokens)),
-                          dim3(256), 0, stream, pdl_device_enabled(), x, delta, base, norm_w,
-                          residual, h_out, hidden, block_size, taps, group_size, num_groups,
-                          delta_row_stride, delta_side_offset, rms_norm_eps, 0u));
+    auto is_aligned_16 = [](const void* p) noexcept {
+        return (reinterpret_cast<std::uintptr_t>(p) & 15u) == 0u;
+    };
+    const bool can_vec = (hidden & 7) == 0 && (group_size & 7) == 0 && hidden <= 8192 &&
+                         is_aligned_16(x) && is_aligned_16(base) && is_aligned_16(norm_w) &&
+                         is_aligned_16(residual) && is_aligned_16(h_out);
+    const dim3 grid(static_cast<unsigned>(tokens));
+    const bool pdl = pdl_device_enabled();
+    if (can_vec && hidden <= 4096) {
+        if (taps == 2) {
+            CUDA_CHECK(pdl_launch(grouped_conv_add_norm_vec_kernel<256, true>, grid, dim3(256), 0,
+                                  stream, pdl, x, delta, base, norm_w, residual, h_out, hidden,
+                                  block_size, taps, group_size, num_groups, delta_row_stride,
+                                  delta_side_offset, rms_norm_eps, 0u));
+        } else {
+            CUDA_CHECK(pdl_launch(grouped_conv_add_norm_vec_kernel<256, false>, grid, dim3(256), 0,
+                                  stream, pdl, x, delta, base, norm_w, residual, h_out, hidden,
+                                  block_size, taps, group_size, num_groups, delta_row_stride,
+                                  delta_side_offset, rms_norm_eps, 0u));
+        }
+        return;
+    }
+    if (can_vec) {
+        if (taps == 2) {
+            CUDA_CHECK(pdl_launch(grouped_conv_add_norm_vec_kernel<512, true>, grid, dim3(512), 0,
+                                  stream, pdl, x, delta, base, norm_w, residual, h_out, hidden,
+                                  block_size, taps, group_size, num_groups, delta_row_stride,
+                                  delta_side_offset, rms_norm_eps, 0u));
+        } else {
+            CUDA_CHECK(pdl_launch(grouped_conv_add_norm_vec_kernel<512, false>, grid, dim3(512), 0,
+                                  stream, pdl, x, delta, base, norm_w, residual, h_out, hidden,
+                                  block_size, taps, group_size, num_groups, delta_row_stride,
+                                  delta_side_offset, rms_norm_eps, 0u));
+        }
+        return;
+    }
+    CUDA_CHECK(pdl_launch(grouped_conv_add_norm_scalar_kernel, grid, dim3(256), 0, stream, pdl, x,
+                          delta, base, norm_w, residual, h_out, hidden, block_size, taps,
+                          group_size, num_groups, delta_row_stride, delta_side_offset, rms_norm_eps,
+                          0u));
 }
 
 void fused_qkv_norm_rope(const __nv_bfloat16* qkv, const __nv_bfloat16* q_norm_w,

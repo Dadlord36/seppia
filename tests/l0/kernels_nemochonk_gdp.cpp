@@ -5,6 +5,7 @@
 #include "kernels/common/tree_spec.h"
 #include "kernels/dense/dense.h"
 #include "kernels/gdn/gdn.h"
+#include "kernels/head/head.h"
 #include "kernels/norm/norm.h"
 #include "l0_common.h"
 #include "models/nemochonk/kernels.h"
@@ -375,7 +376,8 @@ void test_aux_kernels(Stream stream) {
 
     std::vector<float> logits{-10.0f, -1.0f, 0.0f, 2.5f, 50.0f};
     auto d_log = upload(logits);
-    knc::apply_logit_softcap_f32(static_cast<float*>(d_log.data()), logits.size(), 30.0f, stream);
+    kernels::head::apply_logit_softcap(static_cast<float*>(d_log.data()), logits.size(), 1.0f,
+                                       30.0f, stream);
     CUDA_CHECK(cudaStreamSynchronize(static_cast<cudaStream_t>(stream)));
     const auto got_log = download<float>(d_log, logits.size());
     for (std::size_t i = 0; i < logits.size(); ++i) {

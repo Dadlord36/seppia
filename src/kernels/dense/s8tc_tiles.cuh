@@ -16,7 +16,7 @@
 
 namespace seppia::kernels::dense::detail {
 
-inline constexpr int k_q8_done_max_tiles = 512;
+inline constexpr int k_q8_done_max_tiles = 1024;
 inline constexpr std::size_t k_q8_partial_floats = std::size_t{262144};
 
 struct alignas(16) S8tcTileQ4_0 {

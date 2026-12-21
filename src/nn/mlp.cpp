@@ -1,5 +1,6 @@
 #include "nn/mlp.h"
 
+#include "core/math.h"
 #include "kernels/dense/dense.h"
 #include "kernels/norm/norm.h"
 #include "nn/nn_internal.h"
@@ -134,6 +135,38 @@ void run_mlp(const Mlp& mlp, Ctx& c, detail::NormSpec norm, Tensor<const __nv_bf
             }
             act_in = gate_buf;
         } else if (mlp.act == Activation::swiglu) {
+            const gpu::Facts& fc2_facts = detail::resolve_facts(mlp.fc2.facts);
+            const gpu::Paths& fc2_paths = detail::resolve_paths(mlp.fc2.paths);
+            const weights::Dense fc2_probe =
+                c.is_measuring() ? probe_dense_for_measure(mlp.fc2.w) : mlp.fc2.w;
+            const bool fuse_swiglu_nvfp4 =
+                !mlp.fc2.has_bias() && mlp.fc2.w.format == weights::DenseFormat::nvfp4 &&
+                mlp.fc2.w.act_scale > 0.0f && (hidden % 16) == 0 && n <= mlp.fc2.chunk_rows &&
+                supports_fused_quant_act(fc2_probe, n, QuantActKind::nvfp4, fc2_facts, fc2_paths);
+            if (fuse_swiglu_nvfp4) {
+                const int m_pad = math::align_up(n, 16);
+                auto x_fp4 = c.alloc<uint8_t>(m_pad, hidden / 2);
+                auto x_sc_ws = c.alloc_ws(kernels::dense::nvfp4_swizzled_scale_bytes(m_pad, hidden));
+                {
+                    auto fc1_scope = c.scope();
+                    auto fc1_out = c.alloc<__nv_bfloat16>(n, mlp.fc1.out_features());
+                    mlp.fc1.forward(c, in, fc1_out);
+                    if (!c.is_measuring()) {
+                        kernels::dense::swiglu_quantize_bf16_to_nvfp4_swz(
+                            fc1_out.data, n, hidden, 1.0f / mlp.fc2.w.act_scale, x_fp4.data,
+                            static_cast<uint8_t*>(x_sc_ws.data), c.stream);
+                    }
+                }
+                const QuantAct act = QuantAct::fused(QuantActKind::nvfp4, x_fp4.data, x_sc_ws.data,
+                                                     n, hidden);
+                Tensor<const __nv_bfloat16> empty_in{nullptr, n, hidden};
+                if (out_kind == detail::OutKind::write_y) {
+                    mlp.fc2.forward(c, empty_in, dst_buf.slice(r0, n), &act);
+                } else {
+                    mlp.fc2.add_to(c, empty_in, dst_buf.slice(r0, n), &act);
+                }
+                continue;
+            }
             auto act_buf = c.alloc<__nv_bfloat16>(n, hidden);
             {
                 auto fc1_scope = c.scope();

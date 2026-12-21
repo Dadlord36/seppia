@@ -70,16 +70,18 @@ bool can_fp8_a16_forward(const nn::Linear& lin, int rows) noexcept {
 
 void fp8_a16_forward(const nn::Linear& lin, nn::Ctx& c, nn::Tensor<const __nv_bfloat16> x,
                      nn::Tensor<__nv_bfloat16> y) {
-    SEPPIA_CHECK(lin.facts != nullptr && lin.paths != nullptr,
-                 "dflash2::fp8_a16_forward: missing gpu facts/paths");
+    const gpu::Facts measure_facts{};
+    const gpu::Facts& facts = lin.facts != nullptr ? *lin.facts : measure_facts;
     const int max_strip = seppia::kernels::dense::k_fp8_a16_max_m;
     const int strip_m = std::min(x.rows, max_strip);
     const std::size_t ws_bytes = seppia::kernels::dense::fp8_a16_scratch_bytes(
-        lin.w.rows, lin.w.cols, strip_m, *lin.facts);
+        lin.w.rows, lin.w.cols, strip_m, facts);
     auto ws_sc = c.scope();
     auto ws = ws_bytes > 0 ? c.alloc_ws(ws_bytes) : nn::Workspace{};
     const seppia::kernels::dense::Fp8A16Workspace fws{ws.data, ws.bytes};
     if (!c.is_measuring()) {
+        SEPPIA_CHECK(lin.facts != nullptr && lin.paths != nullptr,
+                     "dflash2::fp8_a16_forward: missing gpu facts/paths");
         for (int off = 0; off < x.rows; off += max_strip) {
             const int m = std::min(max_strip, x.rows - off);
             seppia::kernels::dense::fp8_a16_bf16(
@@ -169,36 +171,62 @@ void linear_forward(const nn::Linear& lin, nn::Ctx& c, nn::Tensor<const __nv_bfl
         }
         return;
     }
+    if (seppia::kernels::dense::supports_native_wide_gemv(lin.w, x.rows) && !lin.has_bias()) {
+        if (!c.is_measuring()) {
+            SEPPIA_CHECK(lin.facts != nullptr && lin.paths != nullptr,
+                         "dflash2::linear_forward: missing gpu facts/paths");
+            seppia::kernels::dense::gemv_bf16_wide(x.data, x.rows, lin.in_features(), lin.w, y.data,
+                                                   *lin.facts, *lin.paths, c.stream);
+        }
+        return;
+    }
+    const int nvfp4_native_max_m =
+        (lin.w.nvfp4_act_mode == weights::Nvfp4ActMode::a16_only)
+            ? 128
+            : seppia::kernels::dense::k_mx_mma_max_m;
     if (!lin.has_bias() && lin.w.format == weights::DenseFormat::nvfp4 &&
-        x.rows <= k_max_batch_draft_rows) {
-        const int strip_m = std::min(x.rows, seppia::kernels::dense::k_max_decode_m);
-        if (!c.is_measuring() && lin.facts != nullptr && lin.paths != nullptr &&
+        x.rows <= nvfp4_native_max_m) {
+        const int strip_m = std::min(x.rows, seppia::kernels::dense::k_mx_mma_max_m);
+        if (lin.facts != nullptr && lin.paths != nullptr &&
             seppia::kernels::dense::supports_block_gemm_120a(lin.w, x.rows, *lin.facts,
                                                              *lin.paths)) {
             auto scope = c.scope();
             const std::size_t bg_bytes =
                 seppia::kernels::dense::block_gemm_120a_scratch_bytes(lin.w, x.rows);
             auto bg_ws = bg_bytes > 0 ? c.alloc_ws(bg_bytes) : nn::Workspace{};
-            seppia::kernels::dense::block_gemm_120a(x.data, x.rows, lin.w, y.data, bg_ws.data,
-                                                    bg_ws.bytes, *lin.facts, *lin.paths, c.stream);
+            if (!c.is_measuring()) {
+                seppia::kernels::dense::block_gemm_120a(x.data, x.rows, lin.w, y.data, bg_ws.data,
+                                                        bg_ws.bytes, *lin.facts, *lin.paths,
+                                                        c.stream);
+            }
             return;
         }
-        if (!c.is_measuring() && lin.facts != nullptr && lin.paths != nullptr &&
+        if (lin.facts != nullptr && lin.paths != nullptr &&
             seppia::kernels::dense::supports_mx_mma(lin.w, strip_m, *lin.facts, *lin.paths)) {
             auto scope = c.scope();
             const std::size_t mx_bytes = seppia::kernels::dense::mx_mma_scratch_bytes(
                 lin.out_features(), lin.in_features(), strip_m, *lin.facts);
             auto mx_ws = mx_bytes > 0 ? c.alloc_ws(mx_bytes) : nn::Workspace{};
-            const seppia::kernels::dense::MxMmaWorkspace mws{mx_ws.data, mx_ws.bytes};
-            for (int off = 0; off < x.rows; off += strip_m) {
-                const int m = std::min(strip_m, x.rows - off);
-                seppia::kernels::dense::mx_mma_bf16(
-                    x.data + static_cast<std::size_t>(off) * static_cast<std::size_t>(x.cols), m,
-                    lin.w,
-                    y.data + static_cast<std::size_t>(off) * static_cast<std::size_t>(y.cols),
-                    *lin.facts, *lin.paths, c.stream, mws);
+            if (!c.is_measuring()) {
+                const seppia::kernels::dense::MxMmaWorkspace mws{mx_ws.data, mx_ws.bytes};
+                for (int off = 0; off < x.rows; off += strip_m) {
+                    const int m = std::min(strip_m, x.rows - off);
+                    seppia::kernels::dense::mx_mma_bf16(
+                        x.data + static_cast<std::size_t>(off) * static_cast<std::size_t>(x.cols),
+                        m, lin.w,
+                        y.data + static_cast<std::size_t>(off) * static_cast<std::size_t>(y.cols),
+                        *lin.facts, *lin.paths, c.stream, mws);
+                }
             }
             return;
+        }
+        if (c.is_measuring()) {
+            auto mx_m_sc = c.scope();
+            gpu::Facts mf{};
+            mf.sms = 188;
+            const std::size_t mx_bytes = seppia::kernels::dense::mx_mma_scratch_bytes(
+                lin.out_features(), lin.in_features(), strip_m, mf);
+            if (mx_bytes > 0) (void)c.alloc_ws(mx_bytes);
         }
         stripped_dequant_linear_forward(lin, c, x, y);
         return;
@@ -751,12 +779,18 @@ void run_draft_graph(const DraftView& v, nn::Ctx& c) {
                 pruned_hw.rows = v.valid_vocab;
             }
             const int gemv_strip = std::min(num_pred, seppia::kernels::dense::k_max_decode_m);
+            const int mx_strip = std::min({num_pred, 16, seppia::kernels::dense::k_mx_mma_max_m});
             const auto hidden_u = static_cast<std::size_t>(hidden);
             const auto top_k_u = static_cast<std::size_t>(top_k);
-            auto logits = c.alloc<float>(gemv_strip, pruned_hw.rows);
-            auto stage_vals = c.alloc<float>(gemv_strip, k_topk_chunks * top_k);
-            auto stage_ids = c.alloc<int32_t>(gemv_strip, k_topk_chunks * top_k);
-            if (seppia::kernels::dense::supports_gemv(pruned_hw, gemv_strip)) {
+            const bool can_gemv = seppia::kernels::dense::supports_gemv(pruned_hw, gemv_strip);
+            const bool can_mx_head =
+                !can_gemv && v.lm_head.facts != nullptr && v.lm_head.paths != nullptr &&
+                seppia::kernels::dense::supports_mx_mma(pruned_hw, mx_strip, *v.lm_head.facts,
+                                                        *v.lm_head.paths);
+            if (can_gemv) {
+                auto logits = c.alloc<float>(gemv_strip, pruned_hw.rows);
+                auto stage_vals = c.alloc<float>(gemv_strip, k_topk_chunks * top_k);
+                auto stage_ids = c.alloc<int32_t>(gemv_strip, k_topk_chunks * top_k);
                 if (!c.is_measuring()) {
                     for (int m_off = 0; m_off < num_pred; m_off += gemv_strip) {
                         const int chunk = std::min(gemv_strip, num_pred - m_off);
@@ -772,7 +806,55 @@ void run_draft_graph(const DraftView& v, nn::Ctx& c) {
                             hw.row_map);
                     }
                 }
+            } else if (can_mx_head) {
+                auto logits = c.alloc<float>(mx_strip, pruned_hw.rows);
+                auto stage_vals = c.alloc<float>(mx_strip, k_topk_chunks * top_k);
+                auto stage_ids = c.alloc<int32_t>(mx_strip, k_topk_chunks * top_k);
+                auto y_bf16 = c.alloc<__nv_bfloat16>(mx_strip, pruned_hw.rows);
+                const std::size_t mx_ws_bytes = seppia::kernels::dense::mx_mma_scratch_bytes(
+                    pruned_hw.rows, hidden, mx_strip, *v.lm_head.facts, false);
+                auto mx_ws = mx_ws_bytes > 0 ? c.alloc_ws(mx_ws_bytes) : nn::Workspace{};
+                if (!c.is_measuring()) {
+                    const seppia::kernels::dense::MxMmaWorkspace mws{mx_ws.data, mx_ws.bytes};
+                    for (int m_off = 0; m_off < num_pred; m_off += mx_strip) {
+                        const int chunk = std::min(mx_strip, num_pred - m_off);
+                        seppia::kernels::dense::mx_mma_bf16(
+                            pred_hidden.data + static_cast<std::size_t>(m_off) * hidden_u, chunk,
+                            pruned_hw, y_bf16.data, *v.lm_head.facts, *v.lm_head.paths, c.stream,
+                            mws);
+                        seppia::kernels::norm::bf16_to_f32(
+                            y_bf16.data, logits.data,
+                            static_cast<std::size_t>(chunk) *
+                                static_cast<std::size_t>(pruned_hw.rows),
+                            c.stream);
+                        kernels::topk_candidates(
+                            logits.data, chunk, v.valid_vocab, logits.cols, top_k,
+                            cfg.output_multiplier, pre_cap, stage_vals.data, stage_ids.data,
+                            cand_ids.data + static_cast<std::size_t>(m_off) * top_k_u,
+                            unary_logits.data + static_cast<std::size_t>(m_off) * top_k_u, c.stream,
+                            hw.row_map);
+                    }
+                }
             } else {
+                if (c.is_measuring() &&
+                    (pruned_hw.format == weights::DenseFormat::nvfp4 ||
+                     pruned_hw.format == weights::DenseFormat::mxfp8 ||
+                     pruned_hw.format == weights::DenseFormat::mxfp8_block32 ||
+                     pruned_hw.format == weights::DenseFormat::fp8_block)) {
+                    auto mx_m_sc = c.scope();
+                    (void)c.alloc<float>(mx_strip, pruned_hw.rows);
+                    (void)c.alloc<float>(mx_strip, k_topk_chunks * top_k);
+                    (void)c.alloc<int32_t>(mx_strip, k_topk_chunks * top_k);
+                    (void)c.alloc<__nv_bfloat16>(mx_strip, pruned_hw.rows);
+                    gpu::Facts mf{};
+                    mf.sms = 188;
+                    const std::size_t mx_ws_bytes = seppia::kernels::dense::mx_mma_scratch_bytes(
+                        pruned_hw.rows, hidden, mx_strip, mf, false);
+                    if (mx_ws_bytes > 0) (void)c.alloc_ws(mx_ws_bytes);
+                }
+                auto logits = c.alloc<float>(gemv_strip, pruned_hw.rows);
+                auto stage_vals = c.alloc<float>(gemv_strip, k_topk_chunks * top_k);
+                auto stage_ids = c.alloc<int32_t>(gemv_strip, k_topk_chunks * top_k);
                 const bool need_dequant =
                     pruned_hw.format != weights::DenseFormat::bf16 || pruned_hw.row_map != nullptr;
                 const int dq_strip_rows = dequant_strip_rows(pruned_hw.rows, pruned_hw.cols);

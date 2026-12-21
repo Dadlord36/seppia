@@ -4,6 +4,7 @@
 #include "kernels/common/tree_spec.h"
 #include "kernels/head/head.h"
 #include "seppia/kv.h"
+#include "seppia/model_config.h"
 
 #include <cuda_bf16.h>
 #include <cuda_runtime.h>
@@ -94,7 +95,8 @@ void qsa_qkv_prep_bf16(const __nv_bfloat16* qg, int qg_row_stride, const __nv_bf
                        int kv_heads, int head_dim, int rotary_dim, float eps, float rope_theta,
                        int64_t pos0, const int64_t* pos_dev, bool apply_rope, cudaStream_t stream,
                        const int8_t* tree_depth_dev = nullptr,
-                       const QsaDirectKvStore* kv_store = nullptr);
+                       const QsaDirectKvStore* kv_store = nullptr, float q_scale = 1.0f,
+                       RopeKind rope_kind = RopeKind::neox, int q_head_stride = 0);
 
 void qsa_qkv_prep_slots_bf16(const __nv_bfloat16* qg, int qg_row_stride,
                              const __nv_bfloat16* k_src, int k_row_stride,
@@ -106,7 +108,8 @@ void qsa_qkv_prep_slots_bf16(const __nv_bfloat16* qg, int qg_row_stride,
                              bool apply_rope, cudaStream_t stream,
                              const QsaDirectKvStore* kv_store = nullptr,
                              const kernels::TreeSpec* slot_trees_dev = nullptr,
-                             const int64_t* slot_rope_deltas_dev = nullptr);
+                             const int64_t* slot_rope_deltas_dev = nullptr, float q_scale = 1.0f,
+                             RopeKind rope_kind = RopeKind::neox, int q_head_stride = 0);
 
 void gdn_compute_gates_strided(const __nv_bfloat16* ba, int ba_row_stride, const float* a_log,
                                const float* dt_bias, int tokens, int v_heads, float* g_out,

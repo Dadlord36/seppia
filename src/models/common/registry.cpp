@@ -9,6 +9,7 @@
 #include "models/common/probe.h"
 #include "models/deepseek/probe.h"
 #include "models/inkling2/probe.h"
+#include "models/muse_glimmer/probe.h"
 #include "models/nemochonk/probe.h"
 #include "models/qwen35/probe.h"
 #include "models/qwen4/probe.h"
@@ -116,7 +117,7 @@ struct RegistryState {
     std::mutex mu;
     std::array<RuntimeFactory, k_arch_family_names.size()> factories{};
 };
-static_assert(k_arch_family_names.size() > static_cast<std::size_t>(ArchFamily::nemochonk));
+static_assert(k_arch_family_names.size() > static_cast<std::size_t>(ArchFamily::muse_glimmer));
 
 int sidecar_drafter_rank(const std::filesystem::path& path) {
     const std::string lower = parse::ascii_lower(os::path_utf8(path.filename()));
@@ -209,6 +210,7 @@ std::span<const Family> families() noexcept {
         },
         deepseek::family(),
         nemochonk::family(),
+        muse_glimmer::family(),
     };
     return k_families;
 }

@@ -650,6 +650,10 @@ inline constexpr std::size_t nvfp4_swizzled_scale_bytes(int rows, int cols) noex
 void quantize_bf16_to_nvfp4_swz(const void* x_bf16, int m, int k, float inv_act_scale,
                                 void* out_fp4, uint8_t* out_scales_swz, Stream stream);
 
+void swiglu_quantize_bf16_to_nvfp4_swz(const void* gate_up_bf16, int m, int inter,
+                                       float inv_act_scale, void* out_fp4, uint8_t* out_scales_swz,
+                                       Stream stream);
+
 void swizzle_nvfp4_scales_128x4(const uint8_t* scales_flat, int rows, int cols, uint8_t* scales_swz,
                                 Stream stream);
 

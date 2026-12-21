@@ -238,6 +238,8 @@ weights::Dense load_nvfp4_matrix(const checkpoint::Bundle& bundle,
     out.format = weights::DenseFormat::nvfp4;
     out.global_scale = scales.global_scale;
     out.act_scale = scales.act_scale;
+    out.nvfp4_act_mode = (scales.act_scale > 0.0f) ? weights::Nvfp4ActMode::auto_pick
+                                                   : weights::Nvfp4ActMode::a16_only;
     return out;
 }
 
@@ -290,6 +292,8 @@ std::optional<weights::Dense> try_load_stacked_nvfp4(
     out.format = weights::DenseFormat::nvfp4;
     out.global_scale = ref.global_scale;
     out.act_scale = ref.act_scale;
+    out.nvfp4_act_mode = (ref.act_scale > 0.0f) ? weights::Nvfp4ActMode::auto_pick
+                                                : weights::Nvfp4ActMode::a16_only;
     return out;
 }
 
@@ -644,13 +648,23 @@ DFlash2::DFlash2(const draft::Settings& settings, const gpu::Facts& facts, bool 
         inspect_tensor_dense_format(bundle, "layers.0.mlp.down_proj.weight", float_heavy_fmt);
     format_spec.heavy_group_elems =
         (format_spec.heavy == weights::DenseFormat::int4) ? heavy_grp : 0;
+    const bool native_nvfp4_heavy = (format_spec.heavy == weights::DenseFormat::nvfp4);
+    const weights::DenseFormat conv_proj_target =
+        native_nvfp4_heavy
+            ? ((facts_.has_fp8 && weight_format_ != weights::DenseFormat::bf16 &&
+                (hidden % 16) == 0 && (conv_proj_out % 16) == 0)
+                   ? weights::DenseFormat::fp8
+                   : weights::DenseFormat::bf16)
+            : weight_format_;
+    const weights::DenseFormat selector_proj_target =
+        native_nvfp4_heavy ? weights::DenseFormat::bf16 : weight_format_;
     format_spec.conv_proj =
         (conv_taps > 0)
             ? inspect_tensor_dense_format(
-                  bundle, "layers.0.attention_conv.kernel_projection.weight", weight_format_)
-            : weight_format_;
+                  bundle, "layers.0.attention_conv.kernel_projection.weight", conv_proj_target)
+            : conv_proj_target;
     format_spec.selector_proj = inspect_tensor_dense_format(
-        bundle, "candidate_selector.hidden_projection.weight", weight_format_);
+        bundle, "candidate_selector.hidden_projection.weight", selector_proj_target);
 
     const std::array<std::pair<int, int>, 5> k_measure_shapes = {{
         {0, 0},
@@ -707,7 +721,7 @@ DFlash2::DFlash2(const draft::Settings& settings, const gpu::Facts& facts, bool 
                  "dflash2: unexpected draft scratch inflation (" +
                      std::to_string(draft_ws >> 20) + " MiB > 64 MiB)");
     std::size_t commit_ws = 0;
-    for (int cw : {1, 8, 9, 255, k_ctx_chunk_rows}) {
+    for (int cw : {1, 8, 9, 16, 63, 128, 255, k_ctx_chunk_rows}) {
         if (cw <= k_ctx_chunk_rows) {
             commit_ws = std::max(
                 commit_ws, measure_commit_scratch_bytes(cfg_, weight_format_, cw, &format_spec));
@@ -719,20 +733,29 @@ DFlash2::DFlash2(const draft::Settings& settings, const gpu::Facts& facts, bool 
                      std::to_string(commit_ws >> 20) + " MiB > 128 MiB)");
     scratch_bytes_ = std::max(draft_ws, commit_ws);
 
-    const weights::DenseFormat codebook_fmt =
-        (weight_format_ == weights::DenseFormat::int4 && (cfg_.selector_rank % 128) == 0)
-            ? weights::DenseFormat::int4
-            : (weight_format_ == weights::DenseFormat::bf16 ? weights::DenseFormat::bf16
-                                                            : weights::DenseFormat::int8);
-
-    const CodebookLayout cb_layout =
-        plan_codebook_layout(cfg_.vocab_size, cfg_.selector_rank, codebook_fmt);
-    codebook_bytes_ = cb_layout.total_bytes;
-
     const std::size_t dflash_base_bytes =
         estimate_dflash2_vram_bytes(cfg_, weight_format_, max_ctx_tokens, true, full_ring_cap_,
                                     &format_spec) +
         scratch_bytes_;
+
+    const CodebookLayout bf16_cb_layout =
+        plan_codebook_layout(cfg_.vocab_size, cfg_.selector_rank, weights::DenseFormat::bf16);
+    constexpr std::size_t k_bf16_cb_headroom_bytes = std::size_t{512} << 20;
+    const bool keep_bf16_codebooks =
+        native_nvfp4_heavy && weight_format_ != weights::DenseFormat::int4 &&
+        free_above_floor >=
+            dflash_base_bytes + bf16_cb_layout.total_bytes + k_bf16_cb_headroom_bytes;
+    const weights::DenseFormat codebook_fmt =
+        keep_bf16_codebooks
+            ? weights::DenseFormat::bf16
+            : ((weight_format_ == weights::DenseFormat::int4 && (cfg_.selector_rank % 128) == 0)
+                   ? weights::DenseFormat::int4
+                   : (weight_format_ == weights::DenseFormat::bf16 ? weights::DenseFormat::bf16
+                                                                   : weights::DenseFormat::int8));
+
+    const CodebookLayout cb_layout =
+        plan_codebook_layout(cfg_.vocab_size, cfg_.selector_rank, codebook_fmt);
+    codebook_bytes_ = cb_layout.total_bytes;
     const bool want_host_codebooks = should_use_host_codebooks(
         settings.host_codebooks, free_above_floor, 0, dflash_base_bytes, cb_layout.total_bytes);
     const bool is_auto_host_fallback = !settings.host_codebooks.has_value() && want_host_codebooks;
@@ -832,7 +855,7 @@ DFlash2::DFlash2(const draft::Settings& settings, const gpu::Facts& facts, bool 
         make_linear_desc(cfg_.selector_rank, hidden, format_spec.selector_proj, &facts_, &paths_);
     selector_proj_.w =
         load_dense_matrix(bundle, "candidate_selector.hidden_projection.weight", cfg_.selector_rank,
-                          hidden, weight_format_, heap_, stage, uploader, stream);
+                          hidden, format_spec.selector_proj, heap_, stage, uploader, stream);
     const checkpoint::TensorInfo& pred_entry =
         require_tensor(bundle, "candidate_selector.predecessor_codebook");
     const checkpoint::TensorInfo& succ_entry =
@@ -1067,7 +1090,7 @@ DFlash2::DFlash2(const draft::Settings& settings, const gpu::Facts& facts, bool 
                 make_linear_desc(conv_proj_out, hidden, format_spec.conv_proj, &facts_, &paths_);
             ly.attn_conv_proj.w = load_dense_matrix(
                 bundle, pfx + "attention_conv.kernel_projection.weight", conv_proj_out, hidden,
-                weight_format_, heap_, stage, uploader, stream);
+                format_spec.conv_proj, heap_, stage, uploader, stream);
 
             ly.mlp_conv_base =
                 load_bf16_tensor(bundle, require_tensor(bundle, pfx + "mlp_conv.base_kernel"),
@@ -1076,7 +1099,7 @@ DFlash2::DFlash2(const draft::Settings& settings, const gpu::Facts& facts, bool 
                 make_linear_desc(conv_proj_out, hidden, format_spec.conv_proj, &facts_, &paths_);
             ly.mlp_conv_proj.w = load_dense_matrix(
                 bundle, pfx + "mlp_conv.kernel_projection.weight", conv_proj_out, hidden,
-                weight_format_, heap_, stage, uploader, stream);
+                format_spec.conv_proj, heap_, stage, uploader, stream);
         }
 
         const auto lu = static_cast<std::size_t>(l);
@@ -1324,12 +1347,14 @@ void DFlash2::init_shortlist(Stream stream) {
         std::size_t free_bytes = 0;
         std::size_t total_bytes = 0;
         CUDA_CHECK(cudaMemGetInfo(&free_bytes, &total_bytes));
+        int chosen_tier = -1;
         int chosen_vocab = 0;
         std::size_t chosen_bytes = 0;
         for (int t = pref_tier; t >= 0; --t) {
             const int cand_vocab = tiers_[static_cast<std::size_t>(t)].hot_offset;
             const std::size_t cand_bytes = q4_lm_head_bytes(cand_vocab, shared_.unembed.cols);
             if (should_build_compact_q4(free_bytes, vram_reserve_bytes_, cand_bytes)) {
+                chosen_tier = t;
                 chosen_vocab = cand_vocab;
                 chosen_bytes = cand_bytes;
                 break;
@@ -1343,6 +1368,14 @@ void DFlash2::init_shortlist(Stream stream) {
         } else {
             perf::state().note("dflash2_compact_q4_skipped_vram",
                                "tight VRAM headroom; skipping compact Q4 shortlist");
+        }
+        if (shared_.unembed.layout == weights::DenseLayout::s8tc_16x32) {
+            const int keep_pruned = (chosen_tier >= 0) ? (chosen_tier + 1) : 0;
+            if (keep_pruned < pruned_tiers) {
+                tiers_[static_cast<std::size_t>(keep_pruned)] =
+                    ShortlistTier{valid_vocab_, valid_vocab_, nullptr, 0};
+                num_tiers_ = keep_pruned + 1;
+            }
         }
     }
     cuda::sync_setup(stream);

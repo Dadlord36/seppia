@@ -155,11 +155,7 @@ __device__ __forceinline__ void stage_tc_coop_kv_paged_cta(
         (void)aux_page_stride;
         (void)k_sink;
         (void)v_sink;
-        (void)k_win;
-        (void)v_win;
         (void)seal_stash;
-        (void)pos0;
-        (void)row0;
         (void)boundary;
         (void)s_lut;
         (void)tid;
@@ -174,6 +170,14 @@ __device__ __forceinline__ void stage_tc_coop_kv_paged_cta(
                                                             static_cast<int64_t>(slot_id) *
                                                                 ring_slot_stride_bytes)
                         : nullptr;
+        const auto* const k_overlay =
+            (direct_ring && k_win != nullptr && v_win != nullptr)
+                ? static_cast<const uint16_t*>(k_win)
+                : nullptr;
+        const auto* const v_overlay =
+            (direct_ring && k_win != nullptr && v_win != nullptr)
+                ? static_cast<const uint16_t*>(v_win)
+                : nullptr;
         const int row_base = warp * 4;
 #pragma unroll
         for (int r = 0; r < 4; ++r) {
@@ -184,11 +188,20 @@ __device__ __forceinline__ void stage_tc_coop_kv_paged_cta(
                 uint4 rv = make_uint4(0u, 0u, 0u, 0u);
                 if (tok >= 0) {
                     if (direct_ring) {
-                        const int rslot = tok % window;
-                        const int64_t off =
-                            (static_cast<int64_t>(rslot) * kv_heads + g) * HeadDim + lane * 8;
-                        rk = *reinterpret_cast<const uint4*>(k_ring + off);
-                        rv = *reinterpret_cast<const uint4*>(v_ring + off);
+                        if (k_overlay != nullptr && tok >= pos0) {
+                            const int64_t off =
+                                (static_cast<int64_t>(row0 + (tok - pos0)) * kv_heads + g) *
+                                    HeadDim +
+                                lane * 8;
+                            rk = *reinterpret_cast<const uint4*>(k_overlay + off);
+                            rv = *reinterpret_cast<const uint4*>(v_overlay + off);
+                        } else {
+                            const int rslot = tok % window;
+                            const int64_t off =
+                                (static_cast<int64_t>(rslot) * kv_heads + g) * HeadDim + lane * 8;
+                            rk = *reinterpret_cast<const uint4*>(k_ring + off);
+                            rv = *reinterpret_cast<const uint4*>(v_ring + off);
+                        }
                     } else {
                         const int lp = tok >> 4;
                         const int phys_page = (lp >= 0 && lp < max_pages) ? bt[lp] : 0;
@@ -216,11 +229,20 @@ __device__ __forceinline__ void stage_tc_coop_kv_paged_cta(
                 uint2 rv = make_uint2(0u, 0u);
                 if (tok >= 0) {
                     if (direct_ring) {
-                        const int rslot = tok % window;
-                        const int64_t off =
-                            (static_cast<int64_t>(rslot) * kv_heads + g) * HeadDim + lane * 4;
-                        rk = *reinterpret_cast<const uint2*>(k_ring + off);
-                        rv = *reinterpret_cast<const uint2*>(v_ring + off);
+                        if (k_overlay != nullptr && tok >= pos0) {
+                            const int64_t off =
+                                (static_cast<int64_t>(row0 + (tok - pos0)) * kv_heads + g) *
+                                    HeadDim +
+                                lane * 4;
+                            rk = *reinterpret_cast<const uint2*>(k_overlay + off);
+                            rv = *reinterpret_cast<const uint2*>(v_overlay + off);
+                        } else {
+                            const int rslot = tok % window;
+                            const int64_t off =
+                                (static_cast<int64_t>(rslot) * kv_heads + g) * HeadDim + lane * 4;
+                            rk = *reinterpret_cast<const uint2*>(k_ring + off);
+                            rv = *reinterpret_cast<const uint2*>(v_ring + off);
+                        }
                     } else {
                         const int lp = tok >> 4;
                         const int phys_page = (lp >= 0 && lp < max_pages) ? bt[lp] : 0;
@@ -911,10 +933,7 @@ __device__ __forceinline__ void stage_tc_dense_kv_paged_cta(
         (void)aux_cache;
         (void)aux_page_stride;
         (void)sink;
-        (void)win;
         (void)seal_stash;
-        (void)pos0;
-        (void)row0;
         (void)boundary;
         (void)s_lut;
         (void)warp;
@@ -925,6 +944,8 @@ __device__ __forceinline__ void stage_tc_dense_kv_paged_cta(
                                                             static_cast<int64_t>(slot_id) *
                                                                 ring_slot_stride_bytes)
                         : nullptr;
+        const auto* const overlay_ptr =
+            (direct_ring && win != nullptr) ? static_cast<const uint16_t*>(win) : nullptr;
 #pragma unroll
         for (int u = 0; u < (k_dm_tile * k_dch) / k_dm_nt; ++u) {
             const int id = tid + u * k_dm_nt;
@@ -934,10 +955,17 @@ __device__ __forceinline__ void stage_tc_dense_kv_paged_cta(
             uint4 raw = make_uint4(0u, 0u, 0u, 0u);
             if (tok < s_hi) {
                 if (direct_ring) {
-                    const int rslot = tok % window;
-                    const int64_t off =
-                        (static_cast<int64_t>(rslot) * kv_heads + g) * HeadDim + c * 8;
-                    raw = *reinterpret_cast<const uint4*>(ring_ptr + off);
+                    if (overlay_ptr != nullptr && tok >= pos0) {
+                        const int64_t off =
+                            (static_cast<int64_t>(row0 + (tok - pos0)) * kv_heads + g) * HeadDim +
+                            c * 8;
+                        raw = *reinterpret_cast<const uint4*>(overlay_ptr + off);
+                    } else {
+                        const int rslot = tok % window;
+                        const int64_t off =
+                            (static_cast<int64_t>(rslot) * kv_heads + g) * HeadDim + c * 8;
+                        raw = *reinterpret_cast<const uint4*>(ring_ptr + off);
+                    }
                 } else {
                     const int lp = tok >> 4;
                     const int phys_page = (lp >= 0 && lp < max_pages) ? bt[lp] : 0;

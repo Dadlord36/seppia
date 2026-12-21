@@ -161,27 +161,41 @@ inline std::size_t storage_tensor_bytes(const checkpoint::TensorInfo& ti,
     return math::align_up(b, std::size_t{256});
 }
 
+inline std::string_view strip_tensor_weight_suffix(std::string_view name) noexcept {
+    constexpr std::string_view k_sfxs[] = {
+        ".weight", ".weight_scale_2", ".weight_scale", ".weight_packed", ".weight_global_scale",
+        ".trellis",
+    };
+    for (const std::string_view sfx : k_sfxs) {
+        if (name.ends_with(sfx)) return name.substr(0, name.size() - sfx.size());
+    }
+    return {};
+}
+
 inline bool is_embed_tensor_name(std::string_view name) noexcept {
-    return name == "token_embd.weight" || name == "tok_embeddings.weight" ||
-           name == "model.embed_tokens.weight" || name == "embed_tokens.weight" ||
-           name == "model.language_model.embed_tokens.weight" ||
-           name == "language_model.tok_embeddings.weight" ||
-           name == "language_model.embed_tokens.weight";
+    const std::string_view stem = strip_tensor_weight_suffix(name);
+    if (stem.empty()) return false;
+    return stem == "token_embd" || stem == "tok_embeddings" || stem == "model.embed_tokens" ||
+           stem == "embed_tokens" || stem == "model.language_model.embed_tokens" ||
+           stem == "language_model.tok_embeddings" || stem == "language_model.embed_tokens";
 }
 
 inline bool is_head_tensor_name(std::string_view name) noexcept {
-    return name == "output.weight" || name == "lm_head.weight" ||
-           name == "model.lm_head.weight" || name == "lm_head.trellis" ||
-           name == "model.language_model.lm_head.weight" ||
-           name == "language_model.output.weight" ||
-           name == "language_model.lm_head.weight";
+    const std::string_view stem = strip_tensor_weight_suffix(name);
+    if (stem.empty()) return false;
+    return stem == "output" || stem == "lm_head" || stem == "model.lm_head" ||
+           stem == "model.language_model.lm_head" || stem == "language_model.output" ||
+           stem == "language_model.lm_head";
 }
 
 inline bool is_vision_tensor_name(std::string_view name) noexcept {
     return name.starts_with("model.visual.") || name.starts_with("visual.") ||
+           name.starts_with("model.vision_tower.") || name.starts_with("model.vision_adapter.") ||
+           name.starts_with("model.vision_projection.") || name == "model.vision_projection" ||
            name.starts_with("vision_tower.") || name.starts_with("vision_encoder.") ||
            name.starts_with("vision_language_adapter.") || name.starts_with("patch_merger.") ||
-           name.starts_with("pre_mm_projector_norm.") || name.starts_with("v.");
+           name.starts_with("pre_mm_projector_norm.") || name.starts_with("v.") ||
+           name.starts_with("mm.");
 }
 
 inline bool is_drafter_tensor_name(std::string_view name) noexcept {
