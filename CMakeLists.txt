@@ -675,6 +675,7 @@ if(SEPPIA_ENABLE_CUDA)
     src/models/common/sampler.cpp
     src/models/common/stage.cpp
     src/models/common/spec/make.cpp
+    src/models/common/spec/mtp_pool.cpp
     src/models/common/spec/suffix_drafter.cpp
     src/models/common/spill/forward.cpp
     src/models/common/vision/host.cpp
@@ -1058,6 +1059,7 @@ if(SEPPIA_BUILD_TESTS)
   seppia_add_test(cpu spec_policy tests/cpu/spec/policy.cpp seppia_models_common_host)
   seppia_add_test(cpu tree_spec_host tests/cpu/spec/tree_spec.cpp seppia_core_host)
   seppia_add_test(cpu fastpath_contracts tests/cpu/engine/fastpath_contracts.cpp seppia_engine_host seppia_serve seppia_models_common_host seppia_model_inkling2_host seppia_model_qwen35_host seppia_model_qwen4_host seppia_model_deepseek_host seppia_text httplib::httplib nlohmann_json::nlohmann_json)
+  seppia_add_test(cpu engine_contracts tests/cpu/engine/contracts.cpp seppia_models_common_host seppia_core_host)
   target_sources(test_fastpath_contracts PRIVATE "${PROJECT_SOURCE_DIR}/src/cli/args.cpp"
                  "${PROJECT_SOURCE_DIR}/src/cli/serve_args.cpp")
   seppia_add_test(cpu core_log_json tests/cpu/core/log_json.cpp seppia_core_host nlohmann_json::nlohmann_json)
@@ -1195,6 +1197,7 @@ if(SEPPIA_BUILD_TESTS)
     seppia_add_test(l0 kernels_qwen4_sh9_and_hc tests/l0/kernels_qwen4_sh9_and_hc.cpp seppia_model_qwen4 seppia_nn seppia_kernels_dense seppia_kernels_moe seppia_gpu_cuda seppia_models_common_host)
     seppia_add_test(l0 kernels_qwen4_ple tests/l0/kernels_qwen4_ple.cpp seppia_model_qwen4 seppia_gpu_cuda seppia_models_common_host)
     seppia_add_test(l0 qwen4_mtp_batch tests/l0/qwen4_mtp_batch.cpp seppia_model_qwen4 seppia_gpu_cuda seppia_models_common_host)
+    seppia_add_test(l0 mtp_slot_pool tests/l0/mtp_slot_pool.cpp seppia_models_common seppia_gpu_cuda)
     seppia_add_test(l0 kernels_fp8_a16_and_hc_cluster tests/l0/kernels_fp8_a16_and_hc_cluster.cpp seppia_model_qwen4 seppia_kernels_dense seppia_kernels_blas seppia_gpu_cuda seppia_models_common_host)
     seppia_add_test(l0 kernels_quant_matrix tests/l0/kernels_quant_matrix.cpp seppia_nn seppia_kernels_dense seppia_kernels_moe seppia_gpu_cuda seppia_models_common_host)
     seppia_add_test(l0 kernels_moe_experts tests/l0/kernels_moe_experts.cpp seppia_nn seppia_kernels_moe seppia_gpu_cuda seppia_models_common_host)
@@ -1291,6 +1294,7 @@ if(SEPPIA_BUILD_TESTS)
       kernels_q8_tc_gemm
       kernels_qwen4_sh9_and_hc
       qwen4_mtp_batch
+      mtp_slot_pool
       kernels_moe_experts
       kernels_dense_gemv
       kernels_attn_seal
