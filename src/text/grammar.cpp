@@ -26,6 +26,7 @@ constexpr int64_t k_grammar_cache_max_bytes = int64_t{256} << 20;
 constexpr int k_compiler_shards = 4;
 constexpr int k_grammar_compiler_threads = 2;
 constexpr int k_max_schema_depth = 64;
+constexpr int k_max_additional_property_name_chars = 48;
 constexpr const char* k_json_object_schema = R"({"type":"object"})";
 constexpr const char* k_leading_ws_regex = R"([ \n\r\t]{0,4})";
 constexpr int k_thinking_loop_window_tokens = 2048;
@@ -73,41 +74,90 @@ bool contains_subsequence(std::span<const int32_t> haystack,
            haystack.end();
 }
 
-void normalize_strict_empty_properties(nlohmann::ordered_json& node, int depth) {
+bool is_object_schema(const nlohmann::ordered_json& node) {
+    if (const auto t = node.find("type"); t != node.end()) {
+        if (t->is_string()) return t->get_ref<const std::string&>() == "object";
+        if (t->is_array()) {
+            for (const auto& elem : *t) {
+                if (elem.is_string() && elem.get_ref<const std::string&>() == "object") {
+                    return true;
+                }
+            }
+        }
+    }
+    return node.contains("properties") || node.contains("additionalProperties") ||
+           node.contains("unevaluatedProperties");
+}
+
+bool allows_unbounded_additional_properties(const nlohmann::ordered_json& node, bool strict) {
+    if (const auto ap = node.find("additionalProperties"); ap != node.end()) {
+        if (ap->is_boolean()) return ap->get<bool>();
+        return ap->is_object();
+    }
+    if (const auto up = node.find("unevaluatedProperties"); up != node.end()) {
+        if (up->is_boolean()) return up->get<bool>();
+        return up->is_object();
+    }
+    return !strict;
+}
+
+void normalize_schema_node(nlohmann::ordered_json& node, bool strict, int depth) {
     if (depth > k_max_schema_depth) {
         throw GrammarError("invalid response_format json_schema: maximum nesting depth exceeded");
     }
     if (!node.is_object()) return;
-    if (const auto props = node.find("properties");
-        props != node.end() && props->is_object() && props->empty() &&
-        !node.contains("additionalProperties") && !node.contains("unevaluatedProperties")) {
-        node["additionalProperties"] = true;
+    if (strict) {
+        if (const auto props = node.find("properties");
+            props != node.end() && props->is_object() && props->empty() &&
+            !node.contains("additionalProperties") && !node.contains("unevaluatedProperties")) {
+            node["additionalProperties"] = true;
+        }
+    }
+    if (is_object_schema(node) && !node.contains("propertyNames") &&
+        !node.contains("patternProperties") &&
+        allows_unbounded_additional_properties(node, strict)) {
+        int max_key_chars = k_max_additional_property_name_chars;
+        if (const auto props = node.find("properties"); props != node.end() && props->is_object()) {
+            for (const auto& [k, v] : props->items()) {
+                (void)v;
+                max_key_chars = std::max(max_key_chars, static_cast<int>(k.size()));
+            }
+        }
+        if (const auto req = node.find("required"); req != node.end() && req->is_array()) {
+            for (const auto& elem : *req) {
+                if (elem.is_string()) {
+                    max_key_chars = std::max(
+                        max_key_chars,
+                        static_cast<int>(elem.get_ref<const std::string&>().size()));
+                }
+            }
+        }
+        node["propertyNames"] = nlohmann::ordered_json{{"maxLength", max_key_chars}};
     }
     for (const char* map_key : {"properties", "$defs", "definitions", "patternProperties"}) {
         if (const auto it = node.find(map_key); it != node.end() && it->is_object()) {
             for (auto& [k, v] : it->items()) {
                 (void)k;
-                normalize_strict_empty_properties(v, depth + 1);
+                normalize_schema_node(v, strict, depth + 1);
             }
         }
     }
     for (const char* obj_key :
          {"additionalProperties", "unevaluatedProperties", "items", "not", "if", "then", "else"}) {
         if (const auto it = node.find(obj_key); it != node.end() && it->is_object()) {
-            normalize_strict_empty_properties(*it, depth + 1);
+            normalize_schema_node(*it, strict, depth + 1);
         }
     }
     for (const char* arr_key : {"anyOf", "oneOf", "allOf", "prefixItems"}) {
         if (const auto it = node.find(arr_key); it != node.end() && it->is_array()) {
             for (auto& elem : *it) {
-                normalize_strict_empty_properties(elem, depth + 1);
+                normalize_schema_node(elem, strict, depth + 1);
             }
         }
     }
 }
 
 std::string prepare_schema_json(const std::string& raw_schema, bool strict) {
-    if (!strict) return raw_schema;
     nlohmann::ordered_json parsed;
     try {
         parsed = nlohmann::ordered_json::parse(raw_schema);
@@ -115,9 +165,13 @@ std::string prepare_schema_json(const std::string& raw_schema, bool strict) {
         throw GrammarError(std::string("invalid response_format json_schema: ") + e.what());
     }
     if (!parsed.is_object()) {
-        throw GrammarError("invalid response_format json_schema: root schema must be an object");
+        if (strict) {
+            throw GrammarError(
+                "invalid response_format json_schema: root schema must be an object");
+        }
+        return raw_schema;
     }
-    normalize_strict_empty_properties(parsed, 0);
+    normalize_schema_node(parsed, strict, 0);
     return parsed.dump();
 }
 
@@ -155,6 +209,20 @@ void clear_allowed_tokens(uint32_t* dst_words, int word_count,
         if (id >= 0 && (id >> 5) < word_count) {
             dst_words[id >> 5] &= ~(uint32_t{1} << (id & 31));
         }
+    }
+}
+
+void set_all_valid_tokens(uint32_t* dst_words, int word_count, int vocab_size) noexcept {
+    if (dst_words == nullptr || word_count <= 0) return;
+    std::memset(dst_words, 0, static_cast<std::size_t>(word_count) * sizeof(uint32_t));
+    if (vocab_size <= 0) return;
+    const int full_words = std::min(word_count, vocab_size >> 5);
+    if (full_words > 0) {
+        std::memset(dst_words, 0xFF, static_cast<std::size_t>(full_words) * sizeof(uint32_t));
+    }
+    const int rem_bits = vocab_size & 31;
+    if (rem_bits > 0 && full_words < word_count) {
+        dst_words[full_words] = (uint32_t{1} << static_cast<unsigned>(rem_bits)) - uint32_t{1};
     }
 }
 
@@ -295,18 +363,23 @@ std::string build_tag_tool_ebnf(const std::vector<ToolEntry>& tools,
     return ebnf;
 }
 
-std::string build_json_tool_schema(const ToolEntry& tool) {
+nlohmann::ordered_json normalize_tool_args_schema(const ToolEntry& tool) {
     nlohmann::ordered_json args_schema = tool.parameters;
     if (!args_schema.is_object() || args_schema.empty()) {
         args_schema = nlohmann::ordered_json{{"type", "object"}};
     } else if (!args_schema.contains("type")) {
         args_schema["type"] = "object";
     }
+    normalize_schema_node(args_schema, false, 0);
+    return args_schema;
+}
+
+std::string build_json_tool_schema(const ToolEntry& tool) {
     nlohmann::ordered_json schema{
         {"type", "object"},
         {"properties",
          {{"name", {{"const", tool.name}}},
-          {"args", std::move(args_schema)}}},
+          {"args", normalize_tool_args_schema(tool)}}},
         {"required", nlohmann::ordered_json::array({"name", "args"})},
         {"additionalProperties", false},
     };
@@ -314,13 +387,7 @@ std::string build_json_tool_schema(const ToolEntry& tool) {
 }
 
 std::string build_args_only_schema(const ToolEntry& tool) {
-    nlohmann::ordered_json args_schema = tool.parameters;
-    if (!args_schema.is_object() || args_schema.empty()) {
-        args_schema = nlohmann::ordered_json{{"type", "object"}};
-    } else if (!args_schema.contains("type")) {
-        args_schema["type"] = "object";
-    }
-    return args_schema.dump();
+    return normalize_tool_args_schema(tool).dump();
 }
 
 std::string build_fn_name_ebnf(const std::vector<ToolEntry>& tools) {
@@ -669,6 +736,13 @@ class ControlTokenToolConstraint final : public TokenConstraint {
 
     bool may_activate_mid_round() const noexcept override {
         return phase_ == Phase::dormant || phase_ == Phase::optional_think;
+    }
+
+    std::span<const int32_t> pending_forced_tokens() const noexcept override {
+        if (phase_ == Phase::tool_open && tool_open_token_ >= 0) {
+            return std::span<const int32_t>(&tool_open_token_, 1);
+        }
+        return {};
     }
 
     bool fill_bitmask(uint32_t* dst_words, int word_count) override {
@@ -1020,7 +1094,9 @@ class ThinkingBudgetConstraint final : public TokenConstraint {
                              std::vector<int32_t> budget_force_sequence,
                              std::vector<int32_t> loop_force_sequence, Tokenizer tokenizer,
                              bool start_in_thinking, std::shared_ptr<TokenConstraint> inner)
-        : budget_tokens_(budget_tokens),
+        : vocab_size_(static_cast<int>(tokenizer.vocab_size())),
+          bitmask_words_(vocab_size_ > 0 ? xgrammar::GetBitmaskSize(vocab_size_) : 0),
+          budget_tokens_(budget_tokens),
           loop_ngram_tokens_(loop_ngram_tokens),
           max_new_tokens_(max_new_tokens),
           think_open_token_(think_open_token),
@@ -1043,7 +1119,7 @@ class ThinkingBudgetConstraint final : public TokenConstraint {
     }
 
     bool is_active() const noexcept override {
-        if (phase_ == Phase::forcing_close) return true;
+        if (phase_ == Phase::forcing_close || phase_ == Phase::post_close_ban) return true;
         return inner_ != nullptr && inner_->is_active();
     }
 
@@ -1093,6 +1169,17 @@ class ThinkingBudgetConstraint final : public TokenConstraint {
             set_allowed_tokens(dst_words, word_count, allowed);
             return true;
         }
+        if (phase_ == Phase::post_close_ban) {
+            SEPPIA_CHECK(word_count >= bitmask_words_, "thinking_guard: bitmask buffer too small");
+            const bool inner_filled =
+                inner_ != nullptr && inner_->is_active() && inner_->fill_bitmask(dst_words, word_count);
+            if (!inner_filled) {
+                set_all_valid_tokens(dst_words, word_count, vocab_size_);
+            }
+            const int32_t banned[1] = {think_open_token_};
+            clear_allowed_tokens(dst_words, word_count, banned);
+            return true;
+        }
         if (inner_ != nullptr && inner_->is_active()) {
             return inner_->fill_bitmask(dst_words, word_count);
         }
@@ -1108,7 +1195,17 @@ class ThinkingBudgetConstraint final : public TokenConstraint {
             history_.push_back(
                 Step{phase_, think_tokens_, force_pos_, inner_mark, is_loop_cut_, use_nl_close_});
             ++force_pos_;
-            if (force_pos_ >= seq.size()) phase_ = Phase::done;
+            if (force_pos_ >= seq.size()) {
+                phase_ = (think_open_token_ >= 0 && vocab_size_ > 0) ? Phase::post_close_ban
+                                                                     : Phase::done;
+            }
+            return true;
+        }
+        if (phase_ == Phase::post_close_ban) {
+            if (token == think_open_token_) return false;
+            if (inner_ != nullptr && !inner_->try_accept(token)) return false;
+            history_.push_back(
+                Step{phase_, think_tokens_, force_pos_, inner_mark, is_loop_cut_, use_nl_close_});
             return true;
         }
         if (inner_ != nullptr && !inner_->try_accept(token)) return false;
@@ -1199,6 +1296,7 @@ class ThinkingBudgetConstraint final : public TokenConstraint {
         waiting_open,
         thinking,
         forcing_close,
+        post_close_ban,
         done,
     };
 
@@ -1241,6 +1339,8 @@ class ThinkingBudgetConstraint final : public TokenConstraint {
         return is_loop_cut_ ? loop_force_sequence_ : budget_force_sequence_;
     }
 
+    int vocab_size_ = 0;
+    int bitmask_words_ = 0;
     int budget_tokens_ = 0;
     int loop_ngram_tokens_ = 0;
     int max_new_tokens_ = 0;
