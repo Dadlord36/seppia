@@ -92,7 +92,7 @@ struct MoE {
 
     void decode(Ctx& c, Tensor<const __nv_bfloat16> x, const std::int32_t* idx, const float* wts,
                 const float* conv_w, float* conv_state, float* out_f32,
-                float* conv_hist_f32 = nullptr, const std::uint8_t* tree_mask = nullptr,
+                float* conv_hist_f32 = nullptr, const std::uint64_t* tree_mask = nullptr,
                 const kernels::moe::Workspace& ws = {}, cudaEvent_t down_ready = nullptr) const;
 
     void decode_chunked(Ctx& c, Tensor<const __nv_bfloat16> x, const std::int32_t* idx,

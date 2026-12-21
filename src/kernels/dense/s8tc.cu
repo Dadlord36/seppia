@@ -199,6 +199,42 @@ s8tc_gemv_16r_sk_kernel(const uint8_t* __restrict__ w_tiles, const int32_t* __re
             }
         }
         pdl_trigger();
+    } else if constexpr (BT <= 2) {
+        __shared__ float sm[Warps][16][BT * 8];
+#pragma unroll
+        for (int bt = 0; bt < BT; ++bt) {
+            const int t0 = bt * 8 + 2 * gth;
+            sm[wid][gid][t0] = acc[bt][0];
+            sm[wid][gid][t0 + 1] = acc[bt][1];
+            sm[wid][gid + 8][t0] = acc[bt][2];
+            sm[wid][gid + 8][t0 + 1] = acc[bt][3];
+        }
+        __syncthreads();
+        if (tid < 128) {
+            const int lr = tid >> 3;
+            const int tm = tid & 7;
+            const int gr = row0 + lr;
+            if (gr < rows) {
+#pragma unroll 1
+                for (int bt = 0; bt < BT; ++bt) {
+                    const int lm = bt * 8 + tm;
+                    if (lm < loc_m) {
+                        float s = 0.0f;
+#pragma unroll
+                        for (int w = 0; w < Warps; ++w) s += sm[w][lr][lm];
+                        const std::size_t idx =
+                            static_cast<std::size_t>(m_off + lm) * static_cast<std::size_t>(rows) +
+                            static_cast<std::size_t>(gr);
+                        if constexpr (OutF32) {
+                            static_cast<float*>(out)[idx] = round_bf16(s);
+                        } else {
+                            store_dense_bf16(static_cast<uint16_t*>(out), idx, s, epi);
+                        }
+                    }
+                }
+            }
+        }
+        pdl_trigger();
     } else {
         __shared__ float sm[Warps][16][8];
 #pragma unroll
@@ -225,8 +261,6 @@ s8tc_gemv_16r_sk_kernel(const uint8_t* __restrict__ w_tiles, const int32_t* __re
                         static_cast<std::size_t>(gr);
                     if constexpr (OutF32) {
                         static_cast<float*>(out)[idx] = round_bf16(s);
-                    } else if constexpr (BT == 1) {
-                        store_dense_bf16(static_cast<uint16_t*>(out), idx, s, epi);
                     } else {
                         (void)epi;
                         static_cast<uint16_t*>(out)[idx] = f32_to_bf16_bits(s);
@@ -448,7 +482,7 @@ s8tc_gemv_16r_splitk_fused_kernel(const uint8_t* __restrict__ w_tiles,
                     static_cast<std::size_t>(gr);
                 if constexpr (OutF32) {
                     static_cast<float*>(out)[idx] = round_bf16(total);
-                } else if constexpr (BT == 1) {
+                } else if constexpr (BT <= 2) {
                     store_dense_bf16(static_cast<uint16_t*>(out), idx, total, epi);
                 } else {
                     (void)epi;
@@ -509,7 +543,7 @@ s8tc_gemv_64r_kernel(const uint8_t* __restrict__ w_tiles, const int32_t* __restr
                 static_cast<std::size_t>(m_off + lm) * static_cast<std::size_t>(rows) +
                 static_cast<std::size_t>(r);
             if constexpr (OutF32) static_cast<float*>(out)[idx] = round_bf16(v);
-            else if constexpr (BT == 1) store_dense_bf16(static_cast<uint16_t*>(out), idx, v, epi);
+            else if constexpr (BT <= 2) store_dense_bf16(static_cast<uint16_t*>(out), idx, v, epi);
             else {
                 (void)epi;
                 static_cast<uint16_t*>(out)[idx] = f32_to_bf16_bits(v);
@@ -769,8 +803,8 @@ void s8tc_gemv_q8(const weights::Dense& w, int m, const int32_t* q8_qs, const fl
     SEPPIA_CHECK(w.layout == weights::DenseLayout::s8tc_16x32 && w.row_map == nullptr &&
                      s8tc_matrix_bytes(w.format, w.rows, w.cols) > 0,
                  "dense::s8tc_gemv_q8: invalid descriptor");
-    SEPPIA_CHECK(m <= 8 || epi.kind == DenseEpilogueKind::none,
-                 "dense::s8tc_gemv_q8: fused epilogue requires m <= 8");
+    SEPPIA_CHECK(m <= 16 || epi.kind == DenseEpilogueKind::none,
+                 "dense::s8tc_gemv_q8: fused epilogue requires m <= 16");
     dispatch_s8tc_fmt(w.format, "dense::s8tc_gemv_q8: unsupported format", [&](auto fmt_c) {
         launch_s8tc_gemv_evict<std::decay_t<decltype(fmt_c)>::value>(
             w, m, q8_qs, q8_ds, out_bf16, out_f32, sms, use_pdl, use_l2, split_partial, split_done,

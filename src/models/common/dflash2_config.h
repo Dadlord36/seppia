@@ -27,7 +27,7 @@ namespace seppia::dflash2 {
 
 inline constexpr int k_max_block_size = 16;
 inline constexpr int k_max_batch_draft_slots = 16;
-inline constexpr int k_max_batch_draft_rows = 64;
+inline constexpr int k_max_batch_draft_rows = 128;
 inline constexpr int k_max_batch_draft_graphs = 64;
 inline constexpr int k_max_batch_layers = 16;
 inline constexpr float k_draft_temp_scale = 0.80f;
@@ -325,11 +325,12 @@ bool wants_hybrid_dflash2(draft::Kind kind, const draft::Settings& settings,
 
 inline constexpr int k_suffix_hint_min_match_len = 6;
 inline constexpr int k_suffix_wide_min_match_len = 12;
+inline constexpr int k_max_suffix_hint_tokens = k_max_block_size - 1;
 
 struct SuffixHint {
     int32_t match_len = 0;
     int32_t count = 0;
-    int32_t tokens[seppia::kernels::k_max_tree_nodes - 1]{};
+    int32_t tokens[k_max_suffix_hint_tokens]{};
 };
 
 static_assert(std::is_trivially_copyable_v<SuffixHint>);

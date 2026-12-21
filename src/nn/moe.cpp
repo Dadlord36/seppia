@@ -525,7 +525,7 @@ kernels::moe::WorkspaceBytes MoE::workspace_bytes(int max_m,
 
 void MoE::decode(Ctx& c, Tensor<const __nv_bfloat16> x, const std::int32_t* idx, const float* wts,
                  const float* conv_w, float* conv_state, float* out_f32, float* conv_hist_f32,
-                 const std::uint8_t* tree_mask, const kernels::moe::Workspace& ws,
+                 const std::uint64_t* tree_mask, const kernels::moe::Workspace& ws,
                  cudaEvent_t down_ready) const {
     if ((experts.gate_up == weights::GateUpLayout::nongated) !=
         (shape.act == kernels::moe::MoeAct::squared_relu_tanh)) {

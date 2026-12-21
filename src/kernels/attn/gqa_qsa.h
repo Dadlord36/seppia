@@ -11,7 +11,7 @@
 
 namespace seppia::kernels::attn {
 
-inline constexpr int k_gqa_max_m = 8;
+inline constexpr int k_gqa_max_m = k_max_tree_nodes;
 inline constexpr int k_gqa_max_seal_step_m = 128;
 inline constexpr int k_gqa_head_dim = 256;
 inline constexpr int k_gqa_i8_group = 32;
@@ -352,11 +352,12 @@ struct GqaDecode {
     void* out = nullptr;
     int32_t* q8_qs = nullptr;
     float* q8_ds = nullptr;
-    const uint8_t* tree_attn_mask = nullptr;
+    const uint64_t* tree_attn_mask = nullptr;
     const int32_t* block_table = nullptr;
     int max_pages = 0;
     GqaShape shape{};
     int sms = 0;
+    int window = 0;
 };
 static_assert(std::is_trivially_copyable_v<GqaDecode>);
 static_assert(!std::is_polymorphic_v<GqaDecode>);
@@ -436,6 +437,7 @@ struct GqaPrefill {
     int64_t v_page_stride_bytes = 0;
     int64_t aux_page_stride_bytes = 0;
     int cc = 0;
+    int window = 0;
 };
 static_assert(std::is_trivially_copyable_v<GqaPrefill>);
 static_assert(!std::is_polymorphic_v<GqaPrefill>);
@@ -617,6 +619,8 @@ struct GqaDecodePaged {
     float* q8_ds = nullptr;
     GqaShape shape{};
     int sms = 0;
+    int window = 0;
+    int64_t ring_slot_stride_bytes = 0;
 };
 static_assert(std::is_trivially_copyable_v<GqaDecodePaged>);
 static_assert(!std::is_polymorphic_v<GqaDecodePaged>);

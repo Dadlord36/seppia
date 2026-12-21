@@ -24,6 +24,7 @@
 #include "models/common/spill_moe.h"
 #include "models/qwen4/arch.h"
 #include "models/qwen4/kernels.h"
+#include "models/qwen4/kernels/ple_tree.h"
 #include "models/qwen4/ple.h"
 #include "models/common/vision/vit_merger.h"
 #include "nn/ctx.h"
