@@ -3,6 +3,7 @@
 #include "core/gguf.h"
 #include "core/math.h"
 #include "core/os.h"
+#include "core/parse.h"
 #include "text/unicode.h"
 
 #include <nlohmann/json.hpp>
@@ -12,6 +13,7 @@
 #include <limits>
 #include <queue>
 #include <stdexcept>
+#include <unordered_map>
 
 namespace seppia::text {
 namespace {
@@ -29,12 +31,23 @@ constexpr std::string_view k_qwen2_split_pattern =
     "|[^\\r\\n\\p{L}\\p{N}]?[\\p{L}\\p{M}]+|\\p{N}| ?[^\\s\\p{L}\\p{M}\\p{N}]+[\\r\\n]*"
     "|\\s*[\\r\\n]+|\\s+(?!\\S)|\\s+";
 
+constexpr std::string_view k_nemochonk_split_pattern =
+    "[^\\r\\n\\p{L}\\p{N}]?[\\p{Lu}\\p{Lt}\\p{Lm}\\p{Lo}\\p{M}]*[\\p{Ll}\\p{Lm}\\p{Lo}\\p{M}]+"
+    "|[^\\r\\n\\p{L}\\p{N}]?[\\p{Lu}\\p{Lt}\\p{Lm}\\p{Lo}\\p{M}]+[\\p{Ll}\\p{Lm}\\p{Lo}\\p{M}]*"
+    "|\\p{N}{1,3}(?=(?:\\p{N}{3})*(?!\\p{N}))|\\p{N}{1,2}"
+    "| ?[^\\s\\p{L}\\p{N}]+[\\r\\n/]*|\\s*[\\r\\n]+|\\s+(?!\\S)|\\s+";
+
 constexpr std::int32_t k_gguf_token_control = 3;
 constexpr std::int32_t k_gguf_token_user_defined = 4;
 constexpr std::int32_t k_gguf_token_unused = 5;
 
 void require(bool ok, const char* what) {
     if (!ok) throw std::invalid_argument(std::string("tokenizer.json: unsupported ") + what);
+}
+
+bool is_strata_file(const std::filesystem::path& path) {
+    return std::filesystem::is_regular_file(path) &&
+           parse::ascii_lower(os::path_utf8(path.extension())) == ".strata";
 }
 
 bool has_type(const Json& v, const char* name) {
@@ -56,6 +69,8 @@ Tokenizer::SplitRule validate_pipeline(const Json& root, const Json& model) {
     Tokenizer::SplitRule rule = Tokenizer::SplitRule::gpt4_o200k;
     if (regex == k_qwen2_split_pattern) {
         rule = Tokenizer::SplitRule::qwen2;
+    } else if (regex == k_nemochonk_split_pattern) {
+        rule = Tokenizer::SplitRule::nemochonk;
     } else {
         require(regex == k_o200k_split_pattern, "pre_tokenizer.Split");
     }
@@ -64,7 +79,7 @@ Tokenizer::SplitRule validate_pipeline(const Json& root, const Json& model) {
             "pre_tokenizer.ByteLevel");
     require(has_type(root.at("decoder"), "ByteLevel"), "decoder");
     require(has_type(model, "BPE"), "model.type");
-    require(model.value("ignore_merges", Json(false)) == true, "model.ignore_merges (expected true)");
+    require(model.value("ignore_merges", Json(true)).is_boolean(), "model.ignore_merges");
     require(model.value("byte_fallback", Json(false)) == false, "model.byte_fallback");
     require(!model.contains("dropout") || model["dropout"].is_null(), "model.dropout");
     for (const char* field : {"continuing_subword_prefix", "end_of_word_suffix"}) {
@@ -230,9 +245,16 @@ std::size_t piece_end(const TextView& t, std::size_t pos, Tokenizer::SplitRule r
         static constexpr Element k_a2[] = {{c_prefix, 0, 1}, {c_upper, 1, k_many}, {c_lower, 0, k_many}};
         static constexpr Element k_a3[] = {{c_number, 1, 3}};
         static constexpr Element k_a4[] = {{c_blank, 0, 1}, {c_symbol, 1, k_many}, {c_crlf_slash, 0, k_many}};
-        if (match_elements(t, k_a1, pos, false, end)) return contraction(t, end);
-        if (match_elements(t, k_a2, pos, false, end)) return contraction(t, end);
-        if (match_elements(t, k_a3, pos, false, end)) return end;
+        const bool is_nemochonk = rule == Tokenizer::SplitRule::nemochonk;
+        if (match_elements(t, k_a1, pos, false, end)) return is_nemochonk ? end : contraction(t, end);
+        if (match_elements(t, k_a2, pos, false, end)) return is_nemochonk ? end : contraction(t, end);
+        if (is_nemochonk && c_number(t.cls[pos])) {
+            std::size_t run = 0;
+            while (pos + run < t.cls.size() && c_number(t.cls[pos + run])) ++run;
+            const std::size_t first = (run - 1) % 3 + 1;
+            return pos + first;
+        }
+        if (!is_nemochonk && match_elements(t, k_a3, pos, false, end)) return end;
         if (match_elements(t, k_a4, pos, false, end)) return end;
     }
     if (match_elements(t, k_a5, pos, false, end)) return end;
@@ -358,12 +380,20 @@ void Tokenizer::finalize_added_candidates() {
     }
 }
 
+std::filesystem::path resolve_tokenizer_dir(const std::filesystem::path& model_path) {
+    const bool regular_file = std::filesystem::is_regular_file(model_path);
+    if (regular_file && !is_strata_file(model_path)) return model_path;
+    const std::filesystem::path dir = regular_file ? model_path.parent_path() : model_path;
+    const std::filesystem::path sidecar = dir / "tokenizer";
+    return std::filesystem::is_directory(sidecar) ? sidecar : dir;
+}
+
 Tokenizer Tokenizer::load(const std::filesystem::path& model_path) {
-    if (std::filesystem::is_regular_file(model_path)) {
+    if (std::filesystem::is_regular_file(model_path) && !is_strata_file(model_path)) {
         const gguf::File file(model_path);
         return from_gguf(file);
     }
-    return from_json(os::read_text(model_path / "tokenizer.json"));
+    return from_json(os::read_text(resolve_tokenizer_dir(model_path) / "tokenizer.json"));
 }
 
 Tokenizer Tokenizer::from_json(std::string_view tokenizer_json) {
@@ -386,7 +416,15 @@ Tokenizer Tokenizer::from_json(std::string_view tokenizer_json) {
         if (!by_symbol.emplace(item.key(), id).second) throw std::invalid_argument("tokenizer.json: duplicate token");
         max_id = std::max(max_id, id);
     }
-    for (const Json& a : root.at("added_tokens")) max_id = std::max(max_id, a.at("id").get<std::int32_t>());
+    std::unordered_map<std::int32_t, std::string> added_content;
+    for (const Json& a : root.at("added_tokens")) {
+        const auto id = a.at("id").get<std::int32_t>();
+        if (id < 0) throw std::invalid_argument("tokenizer.json: negative added token id");
+        if (!added_content.emplace(id, a.at("content").get<std::string>()).second) {
+            throw std::invalid_argument("tokenizer.json: duplicate added token id");
+        }
+        max_id = std::max(max_id, id);
+    }
     const auto size = static_cast<std::size_t>(max_id + 1);
     tok.token_bytes_.assign(size, {});
     tok.special_.assign(size, false);
@@ -394,6 +432,10 @@ Tokenizer Tokenizer::from_json(std::string_view tokenizer_json) {
     std::vector<bool> present(size, false);
     tok.vocab_by_bytes_.reserve(by_symbol.size());
     for (const auto& [symbol, id] : by_symbol) {
+        if (const auto added = added_content.find(id); added != added_content.end()) {
+            if (added->second != symbol) throw std::invalid_argument("tokenizer.json: added token vocabulary mismatch");
+            continue;
+        }
         if (present[static_cast<std::size_t>(id)]) throw std::invalid_argument("tokenizer.json: duplicate vocabulary id");
         present[static_cast<std::size_t>(id)] = true;
         std::string bytes = byte_level_to_bytes(symbol, byte_decoder);
@@ -406,6 +448,8 @@ Tokenizer Tokenizer::from_json(std::string_view tokenizer_json) {
         t.id = a.at("id").get<std::int32_t>();
         t.content = a.at("content").get<std::string>();
         t.special = a.at("special").get<bool>();
+        if (t.content == "<s>") tok.bos_id_ = t.id;
+        if (t.content == "</s>") tok.eos_id_ = t.id;
         if (t.content.empty() || a.value("single_word", false) || a.value("lstrip", false) ||
             a.value("rstrip", false) || a.value("normalized", false)) {
             throw std::invalid_argument("tokenizer.json: unsupported added token " + t.content);

@@ -12,6 +12,10 @@ namespace seppia::gguf {
 class File;
 }
 
+namespace seppia::strata {
+class File;
+}
+
 namespace seppia::text {
 struct ChatDialect;
 class ChatFormat;
@@ -30,6 +34,7 @@ struct Family {
     ModelConfig (*default_config)() noexcept = nullptr;
     void (*parse_json)(const JsonProbeView& view, ModelConfig& cfg) = nullptr;
     void (*parse_gguf)(const gguf::File& file, std::string_view prefix, ModelConfig& cfg) = nullptr;
+    void (*parse_strata)(const strata::File& file, const JsonProbeView& view, ModelConfig& cfg) = nullptr;
     const text::ChatDialect& (*chat_dialect)() noexcept = nullptr;
 };
 

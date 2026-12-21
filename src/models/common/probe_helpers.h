@@ -1,6 +1,7 @@
 #pragma once
 
 #include "core/gguf.h"
+#include "models/common/probe_view.h"
 #include "models/common/registry.h"
 #include "models/common/weight_helpers.h"
 
@@ -12,11 +13,6 @@
 #include <vector>
 
 namespace seppia::models {
-
-struct JsonProbeView {
-    const nlohmann::json& root;
-    const nlohmann::json& text;
-};
 
 inline int json_int(const nlohmann::json& j, const char* key, int fallback) noexcept {
     const auto it = j.find(key);

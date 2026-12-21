@@ -3,8 +3,10 @@
 
 #include "core/gguf.h"
 #include "core/parse.h"
+#include "core/strata.h"
 #include "models/common/probe_helpers.h"
 #include "models/inkling2/probe.h"
+#include "models/nemochonk/probe.h"
 #include "models/qwen4/probe.h"
 #include "text/chat.h"
 
@@ -25,12 +27,13 @@ bool has_extension_ci(const std::filesystem::path& p, std::string_view ext) {
     return parse::ascii_lower(os::path_utf8(p.extension())) == ext;
 }
 
-std::optional<std::filesystem::path> find_single_gguf(const std::filesystem::path& dir) {
+std::optional<std::filesystem::path> find_single_file(const std::filesystem::path& dir,
+                                                       std::string_view extension) {
     if (!std::filesystem::is_directory(dir)) return std::nullopt;
     std::optional<std::filesystem::path> found;
     for (const auto& entry : std::filesystem::directory_iterator(dir)) {
         if (!entry.is_regular_file()) continue;
-        if (!has_extension_ci(entry.path(), ".gguf")) continue;
+        if (!has_extension_ci(entry.path(), extension)) continue;
         if (!found || os::path_utf8(entry.path().filename()) < os::path_utf8(found->filename())) {
             found = entry.path();
         }
@@ -103,6 +106,40 @@ void parse_gguf_config(const std::filesystem::path& gguf_path, DetectedModel& ou
     out.config = cfg;
 }
 
+void parse_strata_config(const std::filesystem::path& path, DetectedModel& out) {
+    strata::File file(path);
+    nlohmann::json root;
+    try {
+        root = nlohmann::json::parse(file.manifest_text());
+    } catch (const nlohmann::json::exception& e) {
+        throw std::runtime_error("models::detect_model: invalid .strata manifest in " + os::path_utf8(path) +
+                                 ": " + e.what());
+    }
+    if (!root.is_object()) {
+        throw std::runtime_error("models::detect_model: .strata manifest is not an object in " +
+                                 os::path_utf8(path));
+    }
+
+    std::string arch;
+    if (const auto it = root.find("architecture"); it != root.end() && it->is_string()) {
+        arch = it->get<std::string>();
+    } else if (const auto arch_it = root.find("arch"); arch_it != root.end() && arch_it->is_string()) {
+        arch = arch_it->get<std::string>();
+    }
+    if (arch.empty()) {
+        throw std::runtime_error("models::detect_model: .strata manifest has no architecture in " +
+                                 os::path_utf8(path));
+    }
+
+    out.arch_name = arch;
+    const Family* fam = probe_family(arch);
+    out.family = fam != nullptr ? fam->id : ArchFamily::unknown;
+    ModelConfig cfg = (fam != nullptr && fam->default_config != nullptr) ? fam->default_config() : ModelConfig{};
+    const JsonProbeView view{root, root};
+    if (fam != nullptr && fam->parse_strata != nullptr) fam->parse_strata(file, view, cfg);
+    out.config = cfg;
+}
+
 std::vector<text::ChatDialect> registered_dialects(ArchFamily preferred) {
     std::vector<text::ChatDialect> out;
     if (const Family* fam = find_family(preferred); fam != nullptr && fam->chat_dialect != nullptr) {
@@ -131,6 +168,7 @@ std::span<const Family> families() noexcept {
     static const Family k_families[] = {
         inkling2::family(),
         qwen4::family(),
+        nemochonk::family(),
         Family{
             .id = ArchFamily::qwen3,
             .name = "qwen3",
@@ -199,6 +237,11 @@ DetectedModel detect_model(const std::filesystem::path& model_path) {
         return out;
     }
 
+    if (std::filesystem::is_regular_file(model_path) && has_extension_ci(model_path, ".strata")) {
+        parse_strata_config(model_path, out);
+        return out;
+    }
+
     const std::filesystem::path dir =
         std::filesystem::is_directory(model_path) ? model_path : model_path.parent_path();
     const std::filesystem::path cfg_path = dir / "config.json";
@@ -210,8 +253,13 @@ DetectedModel detect_model(const std::filesystem::path& model_path) {
         return out;
     }
 
-    if (auto gguf = find_single_gguf(dir)) {
+    if (auto gguf = find_single_file(dir, ".gguf")) {
         parse_gguf_config(*gguf, out);
+        return out;
+    }
+
+    if (auto strata = find_single_file(dir, ".strata")) {
+        parse_strata_config(*strata, out);
         return out;
     }
 

@@ -21,6 +21,8 @@ namespace seppia::text {
 
 using StringIdMap = seppia::StringMap<int32_t>;
 
+std::filesystem::path resolve_tokenizer_dir(const std::filesystem::path& model_path);
+
 struct AddedToken {
     int32_t id = -1;
     std::string content;
@@ -60,7 +62,7 @@ struct TokenBoundary {
 
 class Tokenizer {
   public:
-    enum class SplitRule : uint8_t { gpt4_o200k, qwen2 };
+    enum class SplitRule : uint8_t { gpt4_o200k, qwen2, nemochonk };
     static Tokenizer load(const std::filesystem::path& model_path);
     static Tokenizer from_json(std::string_view tokenizer_json);
     static Tokenizer from_gguf(const gguf::File& file);

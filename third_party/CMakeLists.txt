@@ -141,3 +141,23 @@ set_target_properties(seppia_xgrammar PROPERTIES
   POSITION_INDEPENDENT_CODE ON
   CXX_VISIBILITY_PRESET hidden
 )
+
+set(_seppia_zstd_dir "${CMAKE_CURRENT_SOURCE_DIR}/zstd-dec")
+add_library(seppia_zstd_dec STATIC
+  ${_seppia_zstd_dir}/common/debug.c
+  ${_seppia_zstd_dir}/common/entropy_common.c
+  ${_seppia_zstd_dir}/common/error_private.c
+  ${_seppia_zstd_dir}/common/fse_decompress.c
+  ${_seppia_zstd_dir}/common/xxhash.c
+  ${_seppia_zstd_dir}/common/zstd_common.c
+  ${_seppia_zstd_dir}/decompress/huf_decompress.c
+  ${_seppia_zstd_dir}/decompress/zstd_ddict.c
+  ${_seppia_zstd_dir}/decompress/zstd_decompress.c
+  ${_seppia_zstd_dir}/decompress/zstd_decompress_block.c
+)
+target_include_directories(seppia_zstd_dec SYSTEM PUBLIC
+  ${_seppia_zstd_dir}
+  ${_seppia_zstd_dir}/common
+  ${_seppia_zstd_dir}/decompress
+)
+target_compile_definitions(seppia_zstd_dec PRIVATE ZSTD_DISABLE_ASM=1)

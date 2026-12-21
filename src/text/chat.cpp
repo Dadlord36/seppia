@@ -579,6 +579,10 @@ ChatFormat ChatFormat::from_parts(Tokenizer tokenizer, const std::string& chat_t
         if (!turn_close.empty()) {
             if (const auto id = tok.token_id(turn_close)) data->turn_close_id = *id;
         }
+        if (!dialect.text_channel.empty()) {
+            data->text_channel_id = require_id(tok, dialect.text_channel);
+            data->content_kind[data->text_channel_id] = 2;
+        }
         if (!dialect.think_open.empty()) {
             if (const auto id = tok.token_id(dialect.think_open)) data->think_open_id = *id;
         }
@@ -667,11 +671,12 @@ ChatFormat load_from_gguf(const gguf::File& file, DialectArg&& dialect_arg) {
 
 template <class DialectArg>
 ChatFormat load_from_path(const std::filesystem::path& model_path, DialectArg&& dialect_arg) {
-    if (std::filesystem::is_regular_file(model_path)) {
+    const std::filesystem::path tokenizer_dir = resolve_tokenizer_dir(model_path);
+    if (std::filesystem::is_regular_file(model_path) && tokenizer_dir == model_path) {
         const gguf::File file(model_path);
         return ChatFormat::from_gguf(file, std::forward<DialectArg>(dialect_arg));
     }
-    const auto jinja_path = model_path / "chat_template.jinja";
+    const auto jinja_path = tokenizer_dir / "chat_template.jinja";
     const std::string tmpl = std::filesystem::exists(jinja_path) ? os::read_text(jinja_path) : std::string{};
     return ChatFormat::from_parts(Tokenizer::load(model_path), tmpl, std::forward<DialectArg>(dialect_arg));
 }
@@ -793,6 +798,8 @@ RenderedPrompt ChatFormat::render(const Json& messages, const Json& tools, const
     context["messages"] = std::move(msgs);
     context["tools"] = std::move(tool_schemas);
     context["documents"] = nullptr;
+    if (const auto id = data_->tokenizer.bos_token_id()) context["bos_token"] = data_->tokenizer.token_bytes(*id);
+    if (const auto id = data_->tokenizer.eos_token_id()) context["eos_token"] = data_->tokenizer.token_bytes(*id);
     context["add_generation_prompt"] = d.add_generation_prompt;
     context["reasoning_effort"] =
         (!quant_effort && !py::truthy(options.enable_thinking) && effort.is_null()) ? Json("none")

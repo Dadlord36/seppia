@@ -181,6 +181,12 @@ seppia_static_library(seppia_core_host
 )
 seppia_link(seppia_core_host PUBLIC Threads::Threads)
 seppia_link(seppia_core_host PRIVATE spdlog::spdlog nlohmann_json::nlohmann_json)
+
+seppia_static_library(seppia_strata_host
+  src/core/strata.cpp
+)
+seppia_link(seppia_strata_host PUBLIC seppia_core_host nlohmann_json::nlohmann_json)
+seppia_link(seppia_strata_host PRIVATE seppia_zstd_dec)
 if(UNIX AND NOT APPLE)
   seppia_link(seppia_core_host PRIVATE ${CMAKE_DL_LIBS})
 endif()
@@ -232,6 +238,16 @@ seppia_static_library(seppia_model_qwen4_host
 target_link_libraries(seppia_model_qwen4_host PUBLIC seppia_core_host seppia_text)
 target_link_libraries(seppia_model_qwen4_host PRIVATE nlohmann_json::nlohmann_json)
 
+seppia_static_library(seppia_model_nemochonk_host
+  src/models/nemochonk/codec.cpp
+  src/models/nemochonk/loader.cpp
+  src/models/nemochonk/probe.cpp
+  src/models/nemochonk/prompt_format.cpp
+  src/models/nemochonk/topology.cpp
+)
+target_link_libraries(seppia_model_nemochonk_host PUBLIC seppia_core_host seppia_text)
+target_link_libraries(seppia_model_nemochonk_host PRIVATE seppia_strata_host nlohmann_json::nlohmann_json)
+
 seppia_static_library(seppia_models_common_host
   src/models/common/dflash2_config.cpp
   src/models/common/nvfp4_reorder.cpp
@@ -240,7 +256,13 @@ seppia_static_library(seppia_models_common_host
   src/models/common/suffix.cpp
 )
 target_link_libraries(seppia_models_common_host PUBLIC seppia_core_host seppia_edit_host seppia_weights seppia_text)
-target_link_libraries(seppia_models_common_host PRIVATE seppia_model_inkling2_host seppia_model_qwen4_host nlohmann_json::nlohmann_json)
+target_link_libraries(seppia_models_common_host PRIVATE
+  seppia_model_inkling2_host
+  seppia_model_qwen4_host
+  seppia_model_nemochonk_host
+  seppia_strata_host
+  nlohmann_json::nlohmann_json
+)
 
 seppia_library(seppia_image src/image)
 seppia_link(seppia_image PUBLIC seppia_core_host)
@@ -619,6 +641,8 @@ if(SEPPIA_BUILD_TESTS)
   seppia_add_test(cpu core_parse_math tests/cpu/core_parse_math.cpp seppia_core_host)
   seppia_add_test(cpu core_safetensors tests/cpu/core_safetensors.cpp seppia_core_host)
   seppia_add_test(cpu core_gguf tests/cpu/core_gguf.cpp seppia_core_host)
+  seppia_add_test(cpu core_zstd tests/cpu/core_zstd.cpp seppia_zstd_dec)
+  seppia_add_test(cpu core_strata tests/cpu/core_strata.cpp seppia_strata_host)
   seppia_add_test(cpu core_layout_pack tests/cpu/core_layout_pack.cpp seppia_core_host)
   seppia_add_test(cpu core_os_memory tests/cpu/core_os_memory.cpp seppia_core_host)
   seppia_add_test(cpu os_cgroup_mem_info tests/cpu/os_cgroup_mem_info.cpp seppia_core_host)
@@ -638,6 +662,7 @@ if(SEPPIA_BUILD_TESTS)
   seppia_add_test(cpu models_registry tests/cpu/models_registry.cpp seppia_models_common_host)
   seppia_add_test(cpu models_lora tests/cpu/models_lora.cpp seppia_lora_host)
   seppia_add_test(cpu models_qwen4 tests/cpu/models_qwen4.cpp seppia_model_qwen4_host seppia_models_common_host seppia_gpu_host)
+  seppia_add_test(cpu model_nemochonk tests/cpu/model_nemochonk.cpp seppia_model_nemochonk_host seppia_strata_host)
   seppia_add_test(cpu qwen4_mtp_window tests/cpu/qwen4_mtp_window.cpp seppia_core_host)
   if(SEPPIA_ENABLE_CUDA)
     seppia_add_test(cpu models_dflash2 tests/cpu/models_dflash2.cpp seppia_models_common)
@@ -646,6 +671,7 @@ if(SEPPIA_BUILD_TESTS)
   endif()
   seppia_add_test(cpu text_pyjson tests/cpu/text_pyjson.cpp seppia_text)
   seppia_add_test(cpu text_tokenizer tests/cpu/text_tokenizer.cpp seppia_text seppia_model_inkling2_host)
+  seppia_add_test(cpu text_nemochonk tests/cpu/text_nemochonk.cpp seppia_text seppia_model_nemochonk_host)
   seppia_add_test(cpu text_stream tests/cpu/text_stream.cpp seppia_text seppia_model_inkling2_host seppia_model_qwen4_host)
   seppia_add_test(cpu text_grammar tests/cpu/text_grammar.cpp seppia_text seppia_model_inkling2_host seppia_model_qwen4_host)
   seppia_add_test(cpu image_decode tests/cpu/image_decode.cpp seppia_image)

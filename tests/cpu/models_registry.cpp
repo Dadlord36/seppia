@@ -1,9 +1,11 @@
 #include "core/log.h"
+#include "core/strata.h"
 #include "models/common/registry.h"
 #include "inkling2_chat_fixture.h"
 #include "qwen4_chat_fixture.h"
 #include "text/chat.h"
 #include "gguf_writer.h"
+#include "strata_writer.h"
 #include "test_support.h"
 
 #include <cstdint>
@@ -42,6 +44,7 @@ void test_classify_arch() {
     SEPPIA_TEST_EQ(models::classify_arch("llama"), models::ArchFamily::llama);
     SEPPIA_TEST_EQ(models::classify_arch("gemma3"), models::ArchFamily::gemma);
     SEPPIA_TEST_EQ(models::classify_arch("deepseek_v3"), models::ArchFamily::deepseek);
+    SEPPIA_TEST_EQ(models::classify_arch("NemoChonkMistral5Nano"), models::ArchFamily::nemochonk);
     SEPPIA_TEST_EQ(models::classify_arch("unknown_arch"), models::ArchFamily::unknown);
 }
 
@@ -116,6 +119,49 @@ void test_detect_gguf() {
     std::filesystem::remove_all(tmp);
 }
 
+void test_detect_strata() {
+    test::TempDir tmp("seppia_registry_strata");
+    const auto path = tmp.child("tiny.strata");
+    test::write_synthetic_strata(path);
+
+    const models::DetectedModel detected = models::detect_model(path);
+    SEPPIA_TEST_EQ(detected.family, models::ArchFamily::nemochonk);
+    SEPPIA_TEST_EQ(detected.arch_name, std::string("nemochonk_test"));
+    SEPPIA_TEST_EQ(detected.config.hidden, 2);
+    SEPPIA_TEST_EQ(detected.config.vocab_size, 4);
+    SEPPIA_TEST_EQ(detected.config.vocab_padded, 4);
+    SEPPIA_TEST_EQ(detected.config.experts, 2);
+    SEPPIA_TEST_EQ(detected.config.top_k, 1);
+    SEPPIA_TEST_EQ(detected.config.inter_size, 8);
+    SEPPIA_TEST_EQ(detected.config.shared_inter_size, 8);
+    SEPPIA_TEST_EQ(detected.config.num_layers, 2);
+    SEPPIA_TEST_EQ(detected.config.num_visits, 2);
+    SEPPIA_TEST_EQ(detected.config.full_visits, 0);
+    SEPPIA_TEST_EQ(detected.config.rope_kind, RopeKind::none);
+
+    const models::DetectedModel from_dir = models::detect_model(tmp.path());
+    SEPPIA_TEST_EQ(from_dir.family, models::ArchFamily::nemochonk);
+    SEPPIA_TEST_EQ(from_dir.arch_name, std::string("nemochonk_test"));
+}
+
+void test_requested_strata(const char* path) {
+    const models::DetectedModel detected = models::detect_model(path);
+    SEPPIA_TEST_EQ(detected.family, models::ArchFamily::nemochonk);
+    SEPPIA_TEST_EQ(detected.arch_name, std::string("nemochonk_mistral5_nano_95b_a7b"));
+    SEPPIA_TEST_EQ(detected.config.hidden, 3072);
+    SEPPIA_TEST_EQ(detected.config.vocab_size, 262144);
+    SEPPIA_TEST_EQ(detected.config.experts, 512);
+    SEPPIA_TEST_EQ(detected.config.num_layers, 44);
+    SEPPIA_TEST_EQ(detected.config.num_visits, 72);
+    SEPPIA_TEST_EQ(detected.config.full_visits, 8);
+    SEPPIA_TEST_EQ(detected.config.inter_size, 4096);
+    strata::File file(path);
+    SEPPIA_TEST_EQ(file.tensors().size(), std::size_t{805});
+    SEPPIA_TEST_EQ(file.experts().size(), std::size_t{14336});
+    const text::ChatFormat chat = models::load_chat_format(path);
+    SEPPIA_TEST_EQ(chat.dialect().name, std::string_view("nemochonk"));
+}
+
 void test_log_ring_buffer() {
     log::clear_recent();
     for (int i = 0; i < 250; ++i) {
@@ -176,12 +222,14 @@ void test_family_table_and_chat_format() {
 
 }
 
-int main() {
-    return seppia::test::run("models_registry", [] {
+int main(int argc, char** argv) {
+    return seppia::test::run("models_registry", [&] {
         test_classify_arch();
         test_detect_config_json();
         test_detect_gguf();
+        test_detect_strata();
         test_family_table_and_chat_format();
         test_log_ring_buffer();
+        if (argc > 1) test_requested_strata(argv[1]);
     });
 }

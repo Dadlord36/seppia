@@ -156,6 +156,29 @@ struct ModelConfig {
         };
     }
 
+    static constexpr ModelConfig nemochonk_nano_95b_a7b() noexcept {
+        return ModelConfig{
+            .hidden = 3072,
+            .num_layers = 44,
+            .num_visits = 72,
+            .full_visits = 8,
+            .sliding_visits = 0,
+            .q_heads = 16,
+            .kv_heads = 1,
+            .head_dim = 256,
+            .inter_size = 4096,
+            .experts = 512,
+            .top_k = 10,
+            .vocab_size = 262144,
+            .vocab_padded = 262144,
+            .shared_inter_size = 4096,
+            .rms_norm_eps = 1e-5f,
+            .rope_kind = RopeKind::none,
+            .has_vision = false,
+            .has_mtp = false,
+        };
+    }
+
     constexpr bool operator==(const ModelConfig&) const noexcept = default;
 };
 
