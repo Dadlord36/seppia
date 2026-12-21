@@ -631,7 +631,9 @@ void reset_slot_prefill_state(State& st, int slot_id, int start_pos) noexcept {
     if (static_cast<std::size_t>(slot_id) < st.host_slot_ple_prev.size()) {
         st.host_slot_ple_prev[static_cast<std::size_t>(slot_id)].fill(-1);
     }
-    if (slot_id == 0) st.rope_pos_delta = 0;
+    if (slot_id >= 0 && slot_id < k_max_total_slots) {
+        st.rope_pos_delta[static_cast<std::size_t>(slot_id)] = 0;
+    }
 }
 
 const int32_t* slot_block_table_ptr(const State& st, int slot_id, bool paged) noexcept {
@@ -669,7 +671,7 @@ bool qsa_run_batch_decode(nn::Ctx& c, const State& st, const LayerWeights& lw,
         proj.qg, proj.qg_row_stride, proj.k_src, proj.k_src_stride, proj.v_src, proj.v_src_stride,
         lw.qsa.q_norm, lw.qsa.k_norm, q, k, v, bs.slots_dev, bs.bucket_slots, tokens, d.q_heads,
         d.kv_heads, d.head_dim, d.rotary_dim, model.rms_norm_eps, model.rope_theta, true, c.stream,
-        direct_kv ? &kv_store : nullptr, bs.slot_trees_dev);
+        direct_kv ? &kv_store : nullptr, bs.slot_trees_dev, bs.slot_rope_deltas_dev);
     if (fork_idx) st.join_event.wait(main_stream);
     if (any_sparse || proj.copy_k_idx) {
         kernels_q4::qsa_idx_prep_slots_bf16(
@@ -744,7 +746,7 @@ bool qsa_run_solo_seal_wide(nn::Ctx& c, const State& st, const LayerWeights& lw,
     const __nv_bfloat16* const gate_ptr = proj.qg ? (proj.qg + d.head_dim) : nullptr;
     const int gate_hs = 2 * d.head_dim;
     const int gate_rs = proj.qg_row_stride;
-    const int64_t rope_pos0 = static_cast<int64_t>(pos0) + st.rope_pos_delta;
+    const int64_t rope_pos0 = static_cast<int64_t>(pos0) + st.rope_pos_delta[0];
     qsa_prep_qkv(c, lw, model, d, proj, proj.qg, proj.k_src, proj.v_src, q, k, v, tokens,
                  rope_pos0, pos_dev, mrope_thw, nullptr);
     qsa_prep_idx(c, lw, model, d, proj, proj.idx_src, q_idx, k_idx, tokens, pos0, pos_dev,
@@ -830,7 +832,8 @@ void qsa_run_prefill_slices(nn::Ctx& c, const State& st, const LayerWeights& lw,
             d.top_blocks > 0 &&
             (pos_dev ? sparse_qsa : (((sl.start_pos + sl.tokens) / d.idx_ratio) > d.top_blocks));
         const int64_t rope_pos0 =
-            static_cast<int64_t>(sl.start_pos) + (is_packed ? 0 : st.rope_pos_delta);
+            static_cast<int64_t>(sl.start_pos) +
+            st.rope_pos_delta[static_cast<std::size_t>(sl.slot_id)];
         __nv_bfloat16* const q_s = row_ptr(q, sl.offset, q_dim);
         __nv_bfloat16* const k_s = row_ptr(k, sl.offset, kv_dim);
         __nv_bfloat16* const v_s = row_ptr(v, sl.offset, kv_dim);
@@ -2315,7 +2318,9 @@ nn::Tensor<__nv_bfloat16> Qwen4Runtime::run_qsa_layer(
     } else if (!is_prefill && tokens <= kernels::attn::k_gqa_max_m) {
         const SlotKvViews kv = slot_kv_views(*state_, full_idx, slot_id);
         if (!c.is_measuring()) {
-            const int64_t rope_pos0 = static_cast<int64_t>(pos0) + state_->rope_pos_delta;
+            const int64_t rope_pos0 =
+                static_cast<int64_t>(pos0) +
+                state_->rope_pos_delta[static_cast<std::size_t>(slot_id)];
             const bool direct_kv =
                 !kv::is_sealed(state_->kv_fmt) && d.head_dim <= 256 && mrope_thw == nullptr;
             const bool skip_append = stash_k_idx && (is_tree || !any_sparse);
@@ -2962,7 +2967,9 @@ void Qwen4Runtime::forward_step(nn::Ctx& c, const StepGraphKey& key,
         is_batch ? state_->batch_sampler.slot_inputs_dev() : nullptr;
     const kernels::TreeSpec* const batch_slot_trees_dev =
         (is_batch && key.batch_tree()) ? state_->dev_batch_slot_trees : nullptr;
-    const BatchStepSlots batch_slots_val{slots_dev, capture_slots, batch_slot_trees_dev};
+    const BatchStepSlots batch_slots_val{
+        slots_dev, capture_slots, batch_slot_trees_dev,
+        state_->step_in_dev ? state_->step_in_dev->slot_rope_deltas : nullptr};
     const BatchStepSlots* const batch_slots_ptr = is_batch ? &batch_slots_val : nullptr;
 
     if (!c.is_measuring()) {
@@ -3620,6 +3627,10 @@ PrefillResult Qwen4Runtime::prefill(const PrefillRequest& req, draft::Drafter* d
         in.active_rows = total;
         in.active_slots = 1;
         for (int i = 0; i < k_max_active_slots; ++i) in.draft_src_idx[i] = -1;
+        if (slot_id >= 0 && slot_id < k_max_active_slots) {
+            in.slot_rope_deltas[slot_id] =
+                state_->rope_pos_delta[static_cast<std::size_t>(slot_id)];
+        }
 
         state_->batch_sampler.stage_prefill_slot(slot_id, req.start_pos, total, stream);
         std::memset(state_->host_batch_tokens_pinned, 0,
@@ -3739,47 +3750,33 @@ PrefillResult Qwen4Runtime::prefill(const PrefillRequest& req, draft::Drafter* d
     }
     const int full_len = req.start_pos + total;
     const int32_t img_pad_id = model_.ple_image_token_id > 0 ? model_.ple_image_token_id : 248056;
-    std::vector<int32_t> mrope_thw;
+    MropePositions mrope_pos{};
     std::vector<PrefillEncodedImage> encoded_imgs;
     std::vector<PrefillImageSpan> img_spans;
     if (has_images) {
-        mrope_thw.resize(static_cast<std::size_t>(full_len) * 3);
-        int p = 0;
-        std::size_t img_idx = 0;
-        for (int c_pos = 0; c_pos < full_len;) {
-            if (img_idx < req.images.size() && c_pos == req.images[img_idx].token_pos) {
-                const PromptImage& im = req.images[img_idx++];
-                const int ny = math::ceil_div(im.height_px, vision_kernels::k_tile_px);
-                const int nx = math::ceil_div(im.width_px, vision_kernels::k_tile_px);
-                const int n_im = ny * nx;
-                for (int j = 0; j < n_im && c_pos + j < full_len; ++j) {
-                    const std::size_t off = static_cast<std::size_t>(c_pos + j) * 3;
-                    mrope_thw[off + 0] = p;
-                    mrope_thw[off + 1] = p + j / nx;
-                    mrope_thw[off + 2] = p + j % nx;
-                }
-                if (c_pos + n_im > req.start_pos && c_pos < full_len) {
-                    SEPPIA_CHECK(vision_ != nullptr,
-                                 "qwen4::prefill: prompt contains images but vision is disabled");
-                    encoded_imgs.push_back(
-                        {c_pos, c_pos + n_im,
-                         vision_->encode(im.rgb->data(), im.height_px, im.width_px)});
-                }
-                c_pos += n_im;
-                p += std::max(nx, ny);
-            } else {
-                const std::size_t off = static_cast<std::size_t>(c_pos) * 3;
-                mrope_thw[off + 0] = mrope_thw[off + 1] = mrope_thw[off + 2] = p++;
-                ++c_pos;
+        std::vector<MropeImageSpan> mrope_imgs;
+        mrope_imgs.reserve(req.images.size());
+        for (const PromptImage& im : req.images) {
+            const int ny = math::ceil_div(im.height_px, vision_kernels::k_tile_px);
+            const int nx = math::ceil_div(im.width_px, vision_kernels::k_tile_px);
+            const int n_im = ny * nx;
+            mrope_imgs.push_back(MropeImageSpan{im.token_pos, ny, nx});
+            if (im.token_pos + n_im > req.start_pos && im.token_pos < full_len) {
+                SEPPIA_CHECK(vision_ != nullptr,
+                             "qwen4::prefill: prompt contains images but vision is disabled");
+                encoded_imgs.push_back(
+                    {im.token_pos, im.token_pos + n_im,
+                     vision_->encode(im.rgb->data(), im.height_px, im.width_px)});
             }
         }
-        state_->rope_pos_delta = static_cast<int64_t>(p) - static_cast<int64_t>(full_len);
+        const int64_t prev_delta =
+            state_->rope_pos_delta[static_cast<std::size_t>(slot_id)];
+        mrope_pos = build_mrope_positions(req.start_pos, total, prev_delta, mrope_imgs);
+        state_->rope_pos_delta[static_cast<std::size_t>(slot_id)] = mrope_pos.rope_pos_delta;
         img_spans.reserve(encoded_imgs.size());
         for (const PrefillEncodedImage& ei : encoded_imgs) {
             img_spans.push_back({ei.begin, ei.end, ei.emb.data()});
         }
-    } else if (req.start_pos == 0) {
-        state_->rope_pos_delta = 0;
     }
 
     std::vector<int32_t> all_sanitized;
@@ -3876,8 +3873,10 @@ PrefillResult Qwen4Runtime::prefill(const PrefillRequest& req, draft::Drafter* d
         if (spill_decode_chunk) weights_->spill_moe->begin_window(stream_.get());
         run_prefill_chunk(std::span<PrefillSlice>(&slice, 1), false, n, use_ple_async, ple_uva,
                           chunk_ple_slot, prefetch_next_ple,
-                          has_images ? (mrope_thw.data() + static_cast<std::size_t>(pos0) * 3)
-                                     : nullptr,
+                          has_images
+                              ? (mrope_pos.thw.data() +
+                                 static_cast<std::size_t>(pos0 - mrope_pos.base_pos) * 3u)
+                              : nullptr,
                           img_spans, false, active_drafter,
                           slot_id == 0 && done + n == total && state_->aux_stream && !has_images,
                           paged);

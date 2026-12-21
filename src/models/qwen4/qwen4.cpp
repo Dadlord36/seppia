@@ -1109,7 +1109,7 @@ void Qwen4Runtime::reset_state() {
     if (!state_->host_slot_pages.empty()) state_->host_slot_pages[0].clear();
     if (!state_->host_slot_pos.empty()) state_->host_slot_pos[0] = 0;
     state_->cur_pos = 0;
-    state_->rope_pos_delta = 0;
+    state_->rope_pos_delta.fill(0);
 }
 
 void Qwen4Runtime::copy_logits_to_host(const float* logits_dev, std::span<float> out_host) const {

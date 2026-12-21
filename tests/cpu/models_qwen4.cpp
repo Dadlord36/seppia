@@ -1427,6 +1427,65 @@ void test_qwen4_mtp_window_and_batch_keys() {
     SEPPIA_TEST_CHECK(!(base == diff_stoch));
 }
 
+void test_mrope_positions_and_incremental_delta() {
+    const std::array<q4::MropeImageSpan, 1> img_256{{{.token_pos = 10, .grid_h = 8, .grid_w = 8}}};
+    const q4::MropePositions p256 = q4::build_mrope_positions(0, 102, 0, img_256);
+    SEPPIA_TEST_EQ(p256.base_pos, 0);
+    SEPPIA_TEST_EQ(p256.rope_pos_delta, -56);
+    SEPPIA_TEST_EQ(p256.thw.size(), std::size_t{102} * 3u);
+    SEPPIA_TEST_EQ(p256.thw[9u * 3u + 0u], 9);
+    SEPPIA_TEST_EQ(p256.thw[10u * 3u + 0u], 10);
+    SEPPIA_TEST_EQ(p256.thw[10u * 3u + 1u], 10);
+    SEPPIA_TEST_EQ(p256.thw[10u * 3u + 2u], 10);
+    SEPPIA_TEST_EQ(p256.thw[73u * 3u + 0u], 10);
+    SEPPIA_TEST_EQ(p256.thw[73u * 3u + 1u], 17);
+    SEPPIA_TEST_EQ(p256.thw[73u * 3u + 2u], 17);
+    SEPPIA_TEST_EQ(p256.thw[74u * 3u + 0u], 18);
+    SEPPIA_TEST_EQ(p256.thw[101u * 3u + 0u], 45);
+
+    const std::array<q4::MropeImageSpan, 1> img_wide{
+        {{.token_pos = 10, .grid_h = 2, .grid_w = 94}}};
+    const q4::MropePositions pwide = q4::build_mrope_positions(0, 227, 0, img_wide);
+    SEPPIA_TEST_EQ(pwide.base_pos, 0);
+    SEPPIA_TEST_EQ(pwide.rope_pos_delta, -94);
+
+    const std::array<q4::MropeImageSpan, 2> both_imgs{{
+        {.token_pos = 10, .grid_h = 8, .grid_w = 8},
+        {.token_pos = 110, .grid_h = 2, .grid_w = 94},
+    }};
+    const q4::MropePositions single = q4::build_mrope_positions(0, 320, 0, both_imgs);
+    SEPPIA_TEST_EQ(single.rope_pos_delta, -150);
+
+    const q4::MropePositions turn1 = q4::build_mrope_positions(0, 96, 0, img_256);
+    SEPPIA_TEST_EQ(turn1.rope_pos_delta, -56);
+    const std::array<q4::MropeImageSpan, 1> img2_only{
+        {{.token_pos = 110, .grid_h = 2, .grid_w = 94}}};
+    const q4::MropePositions turn2 =
+        q4::build_mrope_positions(96, 320 - 96, turn1.rope_pos_delta, img2_only);
+    SEPPIA_TEST_EQ(turn2.base_pos, 96);
+    SEPPIA_TEST_EQ(turn2.rope_pos_delta, single.rope_pos_delta);
+    SEPPIA_TEST_EQ(turn2.thw.size(), std::size_t{320 - 96} * 3u);
+    for (int pos = 96; pos < 320; ++pos) {
+        for (std::size_t axis = 0; axis < 3u; ++axis) {
+            SEPPIA_TEST_EQ(turn2.thw[static_cast<std::size_t>(pos - 96) * 3u + axis],
+                           single.thw[static_cast<std::size_t>(pos) * 3u + axis]);
+        }
+    }
+
+    const q4::MropePositions text_followup =
+        q4::build_mrope_positions(96, 24, turn1.rope_pos_delta, {});
+    SEPPIA_TEST_EQ(text_followup.base_pos, 96);
+    SEPPIA_TEST_EQ(text_followup.rope_pos_delta, turn1.rope_pos_delta);
+    SEPPIA_TEST_EQ(text_followup.thw.size(), std::size_t{24} * 3u);
+    SEPPIA_TEST_EQ(text_followup.thw[0], 40);
+
+    const q4::MropePositions full_list_resumed =
+        q4::build_mrope_positions(96, 320 - 96, 0, both_imgs);
+    SEPPIA_TEST_EQ(full_list_resumed.base_pos, 0);
+    SEPPIA_TEST_EQ(full_list_resumed.rope_pos_delta, single.rope_pos_delta);
+    SEPPIA_TEST_CHECK(full_list_resumed.thw == single.thw);
+}
+
 }  // namespace
 
 int main() {
@@ -1446,5 +1505,6 @@ int main() {
         test_ple_path_override_duplicate_tensor();
         test_spilled_moe_decode_routing_sweep();
         test_qwen4_mtp_window_and_batch_keys();
+        test_mrope_positions_and_incremental_delta();
     });
 }
