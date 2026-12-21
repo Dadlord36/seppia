@@ -2,6 +2,7 @@
 
 #include "core/check.h"
 #include "core/cuda_check.h"
+#include "core/log.h"
 #include "core/math.h"
 #include "core/perf.h"
 #include "kernels/attn/gqa_qsa.h"
@@ -23,6 +24,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdio>
 #include <cstring>
 #include <initializer_list>
 #include <vector>
@@ -214,7 +216,7 @@ void Qwen35Runtime::run_linear_layer(nn::Ctx& c, const LayerWeights& lw, int gdn
     auto gated_out = c.alloc<__nv_bfloat16>(tokens, val_dim);
     auto o_out = c.alloc<__nv_bfloat16>(tokens, hidden);
     const bool want_out_q8 = !is_prefill && kernels::dense::can_prepare_q8_1(gw.out, tokens);
-    const auto out_q8 = q8_scratch_if(want_out_q8);
+    const auto out_q8 = q8_scratch_if(!c.is_measuring() && want_out_q8);
     bool out_q8_ready = false;
 
     const auto shape = make_gdn_shape(
@@ -363,8 +365,8 @@ void Qwen35Runtime::run_linear_layer(nn::Ctx& c, const LayerWeights& lw, int gdn
     const bool want_post_q8 =
         !is_prefill &&
         any_dp4a_weight(tokens, {&lw.moe.shared_gate, &lw.moe.shared_up, &lw.moe.shared_gate_inp});
-    const auto post_q8 = q8_scratch_if(want_post_q8);
     if (!c.is_measuring()) {
+        const auto post_q8 = q8_scratch_if(want_post_q8);
         post_q8_ready = hybrid_ops::hc_post_combine(
             h.data, nullptr, o_out.data, nullptr, nullptr, nullptr, lw.post_norm,
             post_norm_out.data, tokens, hidden, 1, model_.rms_norm_eps, c.stream, post_q8.qs,
@@ -447,7 +449,7 @@ void Qwen35Runtime::run_full_attn_layer(nn::Ctx& c, const LayerWeights& lw, int 
     auto attn_ws = c.alloc_ws(attn_ws_bytes);
 
     const bool want_o_q8 = !is_prefill && kernels::dense::can_prepare_q8_1(aw.o, tokens);
-    const auto o_q8 = q8_scratch_if(want_o_q8);
+    const auto o_q8 = q8_scratch_if(!c.is_measuring() && want_o_q8);
     bool o_q8_ready = false;
 
     if (!c.is_measuring()) {
@@ -797,8 +799,8 @@ void Qwen35Runtime::run_full_attn_layer(nn::Ctx& c, const LayerWeights& lw, int 
     const bool want_post_q8 =
         !is_prefill &&
         any_dp4a_weight(tokens, {&lw.moe.shared_gate, &lw.moe.shared_up, &lw.moe.shared_gate_inp});
-    const auto post_q8 = q8_scratch_if(want_post_q8);
     if (!c.is_measuring()) {
+        const auto post_q8 = q8_scratch_if(want_post_q8);
         post_q8_ready = hybrid_ops::hc_post_combine(
             h.data, nullptr, o_out.data, nullptr, nullptr, nullptr, lw.post_norm,
             post_norm_out.data, tokens, hidden, 1, model_.rms_norm_eps, c.stream, post_q8.qs,
@@ -1083,7 +1085,8 @@ void Qwen35Runtime::seal_step_all_layers(int m, const int32_t* block_table, Stre
     kernels::attn::gqa_seal_step(st, stream);
 }
 
-void Qwen35Runtime::forward_step(nn::Ctx& c, const StepGraphKey& key, const BatchStepSlots* bs) {
+void Qwen35Runtime::forward_step(nn::Ctx& c, const StepGraphKey& key,
+                                 const BatchStepSlots* bs) const {
     auto sc = c.scope();
     const int tokens = static_cast<int>(key.bucket_rows);
     const int hidden = model_.hidden;
@@ -1139,8 +1142,9 @@ void Qwen35Runtime::forward_step(nn::Ctx& c, const StepGraphKey& key, const Batc
     }
 
     const int32_t* active_rows_dev =
-        (key.mode == StepKind::batch_verify && bs != nullptr) ? &state_->dev_step_in->active_rows
-                                                              : nullptr;
+        (key.mode == StepKind::batch_verify && bs != nullptr && state_->dev_step_in != nullptr)
+            ? &state_->dev_step_in->active_rows
+            : nullptr;
     const int bg_proj_after_layer =
         (!c.is_measuring() && key.draft_ctx_proj() && num_taps_ > 0 && state_->dev_taps != nullptr &&
          can_overlap_draft_ctx_proj(tokens))
@@ -1148,13 +1152,15 @@ void Qwen35Runtime::forward_step(nn::Ctx& c, const StepGraphKey& key, const Batc
             : -1;
     bool bg_proj_launched = false;
 
+    const int64_t* const step_pos_dev =
+        state_->dev_step_in != nullptr ? state_->dev_step_in->pos : nullptr;
     for (int il = 0; il < model_.num_layers; ++il) {
         const LayerWeights& lw = weights_->layers[static_cast<std::size_t>(il)];
 
         bool post_q8_ready = false;
         if (lw.full_attn) {
             run_full_attn_layer(c, lw, full_layer_slot(il, full_iv), x_norm, h, post_norm_buf,
-                                false, 0, state_->dev_step_in->pos, 0, state_->dev_block_tables,
+                                false, 0, step_pos_dev, 0, state_->dev_block_tables,
                                 bs, solo_tree_spec, nullptr, x_q8_ready, post_q8_ready);
         } else {
             run_linear_layer(c, lw, gdn_layer_slot(il, full_iv), x_norm, h, post_norm_buf, false,
@@ -1221,7 +1227,8 @@ void Qwen35Runtime::forward_step(nn::Ctx& c, const StepGraphKey& key, const Batc
             .top_k = want_k,
             .pruned_max_m = kernels::head::pruned::k_max_batch_rows,
             .pruned_max_k = k_graph_top_k,
-            .has_pruned = state_->pruned_unembed.ready,
+            .has_pruned = state_->pruned_unembed.ready ||
+                          (c.is_measuring() && pruned_unembed_reserve_bytes() > 0),
             .has_s8tc_q6k = kernels::dense::supports_s8tc_q6k_topk(weights_->lm_head, tokens,
                                                                    want_k),
         });
@@ -1662,11 +1669,14 @@ void Qwen35Runtime::run_prefill_chunk(std::span<const int32_t> tokens,
     }
 }
 
-void Qwen35Runtime::ensure_decode_scratch() {
-    std::size_t peak = 0;
-    const int max_rows = std::max(k_max_decode_m, state_->batch_logits_rows);
+std::size_t Qwen35Runtime::measure_decode_scratch_bytes(int max_rows) const {
+    std::size_t peak = 4096;
+    const int cap_rows = std::clamp(std::max(k_max_decode_m, max_rows), 1, k_max_step_rows);
+    const int eff_slots = std::max(1, state_->max_slots);
+    const int64_t* const rope_deltas =
+        state_->dev_step_in != nullptr ? state_->dev_step_in->slot_rope_deltas : nullptr;
     const auto probe = [&](int rows, StepHeadKind hk, StepKind mode) {
-        if (rows <= 0 || rows > max_rows) return;
+        if (rows <= 0 || rows > cap_rows) return;
         nn::Ctx m = nn::Ctx::measure();
         const bool is_batch = (mode == StepKind::batch_verify);
         const StepGraphKey key{
@@ -1674,18 +1684,18 @@ void Qwen35Runtime::ensure_decode_scratch() {
             .head_kind = hk,
             .mode = mode,
             .flags = current_step_flags(true),
-            .bucket_slots = static_cast<uint8_t>(is_batch ? std::min(state_->max_slots, rows) : 1),
+            .bucket_slots = static_cast<uint8_t>(is_batch ? std::min(eff_slots, rows) : 1),
         };
         const BatchStepSlots dummy_bs{state_->dev_batch_slots, static_cast<int>(key.bucket_slots),
-                                      nullptr, state_->dev_step_in->slot_rope_deltas};
+                                      nullptr, rope_deltas};
         forward_step(m, key, is_batch ? &dummy_bs : nullptr);
         peak = std::max(peak, m.total_bytes());
     };
     const bool has_fast_head =
-        state_->pruned_unembed.ready ||
+        state_->pruned_unembed.ready || pruned_unembed_reserve_bytes() > 0 ||
         kernels::dense::supports_s8tc_q6k_topk(weights_->lm_head, 1, 1);
     const auto probe_row = [&](int rows) {
-        if (rows <= 0 || rows > max_rows) return;
+        if (rows <= 0 || rows > cap_rows) return;
         if (rows <= k_max_decode_m) {
             probe(rows, StepHeadKind::dense_logits, StepKind::linear_decode);
             probe(rows, StepHeadKind::prefill_last, StepKind::linear_decode);
@@ -1703,8 +1713,13 @@ void Qwen35Runtime::ensure_decode_scratch() {
     };
     for (uint8_t b : k_step_row_buckets) probe_row(static_cast<int>(b));
     probe_row(k_max_decode_m);
-    probe_row(max_rows);
-    const std::size_t need = math::align_up(peak, model::k_align_bytes);
+    probe_row(cap_rows);
+    return math::align_up(peak, model::k_align_bytes);
+}
+
+void Qwen35Runtime::ensure_decode_scratch() {
+    const int max_rows = std::max(k_max_decode_m, state_->batch_logits_rows);
+    const std::size_t need = measure_decode_scratch_bytes(max_rows);
     if (state_->decode_scratch.capacity_bytes() < need) {
         state_->decode_scratch = cuda::Arena(need);
     }
@@ -1738,6 +1753,53 @@ std::size_t Qwen35Runtime::measure_prefill_scratch_bytes(int chunk_tokens, int m
     const nn::LmHead head{weights_->lm_head, &cfg_.facts, &cfg_.profile.precision.paths};
     head.forward(m, last_x, tmp_logits);
     return math::align_up(m.total_bytes(), model::k_align_bytes);
+}
+
+void Qwen35Runtime::allocate_scratch() {
+    ensure_decode_scratch();
+
+    int cap = std::clamp(cfg_.profile.prefill_chunk_tokens, 64, k_max_prefill_chunk_tokens);
+    if (state_->max_ctx > 0) cap = std::min(cap, state_->max_ctx);
+    const int init_kv_len = state_->max_ctx > 0 ? std::min(state_->max_ctx, 4096) : 4096;
+    auto measure_peak = [&](int cap_m) -> std::size_t {
+        std::size_t peak = 4096;
+        for (int g : nn::prefill_measure_grid(cap_m)) {
+            peak = std::max(peak, measure_prefill_scratch_bytes(g, init_kv_len));
+        }
+        return peak;
+    };
+    std::size_t peak_prefill = measure_peak(cap);
+    if (cap > k_min_vram_clamped_chunk) {
+        std::size_t free_bytes = 0;
+        std::size_t total_bytes = 0;
+        CUDA_CHECK(cudaMemGetInfo(&free_bytes, &total_bytes));
+        const std::size_t avail_bytes = free_bytes + state_->prefill_scratch.capacity_bytes();
+        constexpr std::size_t k_prefill_headroom_bytes = std::size_t{256} << 20;
+        const std::size_t reserve_bytes =
+            pruned_unembed_reserve_bytes() +
+            std::max(k_prefill_headroom_bytes, cfg_.vram_floor_bytes);
+        const std::size_t budget_bytes =
+            avail_bytes > reserve_bytes ? (avail_bytes - reserve_bytes) : std::size_t{0};
+        const int req_cap = cap;
+        while (cap > k_min_vram_clamped_chunk && peak_prefill > budget_bytes) {
+            cap = std::max(k_min_vram_clamped_chunk, cap / 2);
+            peak_prefill = measure_peak(cap);
+        }
+        if (cap < req_cap) {
+            char msg[160];
+            std::snprintf(msg, sizeof(msg),
+                          "qwen35: clamped prefill_chunk %d -> %d to fit VRAM (scratch %.0f MiB)",
+                          req_cap, cap, static_cast<double>(peak_prefill) / (1024.0 * 1024.0));
+            log::info(msg);
+        }
+    }
+    state_->prefill_chunk_cap = cap;
+    if (state_->prefill_scratch.capacity_bytes() < peak_prefill) {
+        state_->prefill_scratch = cuda::Arena(peak_prefill);
+        state_->prefill_scratch_cap_bytes = peak_prefill;
+    }
+    state_->prefill_scratch_hwm = cap;
+    state_->prefill_measured_kv_len = init_kv_len;
 }
 
 void Qwen35Runtime::ensure_prefill_scratch(int chunk_tokens, int max_kv_len) {
