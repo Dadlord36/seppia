@@ -970,6 +970,73 @@ void test_prefill_span_plan_and_contiguous_runs() {
     SEPPIA_TEST_EQ(borrow_no_vmm.chunks_per_span, 4);
 }
 
+void test_crossover_pcie_noise_and_outlier_matrix() {
+    const std::size_t slab = static_cast<std::size_t>(3) * 2048u * 512u * 17u / 32u;
+
+    for (double pcie_gbps : {8.0, 12.0, 20.0, 24.0, 32.0, 52.0, 64.0}) {
+        for (double dram_gbps : {60.0, 100.0, 200.0, 400.0}) {
+            for (double hit_rate : {0.0, 0.25, 0.5, 0.75, 1.0}) {
+                for (int experts : {32, 128, 256, 512}) {
+                    for (double cpu_gflops : {600.0, 1600.0, 3200.0}) {
+                        CrossoverInput in{};
+                        in.dram_gbps = dram_gbps;
+                        in.pcie_h2d_gbps = pcie_gbps;
+                        in.hbm_gbps = 1008.0;
+                        in.cpu_gflops = cpu_gflops;
+                        in.hit_rate = hit_rate;
+                        in.experts = experts;
+                        in.top_k = 8;
+                        in.hidden = 2048;
+                        in.expert_slab_bytes = slab;
+                        const int m = compute_crossover_tokens(in);
+                        SEPPIA_TEST_CHECK(m >= 32 && m <= 2048);
+                        if (dram_gbps >= 0.85 * pcie_gbps && experts >= 128 &&
+                            cpu_gflops >= 1600.0 && pcie_gbps <= 32.0) {
+                            SEPPIA_TEST_CHECK(m > 64);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    CrossoverInput base{};
+    base.dram_gbps = 120.0;
+    base.pcie_h2d_gbps = 24.0;
+    base.hbm_gbps = 1008.0;
+    base.cpu_gflops = 2400.0;
+    base.hit_rate = 0.4;
+    base.experts = 256;
+    base.top_k = 8;
+    base.hidden = 2048;
+    base.expert_slab_bytes = slab;
+
+    const int m_slow_pcie = compute_crossover_tokens(base);
+    CrossoverInput fast_pcie = base;
+    fast_pcie.pcie_h2d_gbps = 48.0;
+    const int m_fast_pcie = compute_crossover_tokens(fast_pcie);
+    SEPPIA_TEST_CHECK(m_slow_pcie >= m_fast_pcie);
+    SEPPIA_TEST_CHECK(m_fast_pcie > 64);
+
+    for (const double bad_val : {0.0, -10.0, std::numeric_limits<double>::quiet_NaN(),
+                                 std::numeric_limits<double>::infinity()}) {
+        CrossoverInput bad_pcie = base;
+        bad_pcie.pcie_h2d_gbps = bad_val;
+        const int mp = compute_crossover_tokens(bad_pcie);
+        SEPPIA_TEST_CHECK(mp >= 32 && mp <= 2048);
+
+        CrossoverInput bad_cpu = base;
+        bad_cpu.cpu_gflops = bad_val;
+        const int mc = compute_crossover_tokens(bad_cpu);
+        SEPPIA_TEST_CHECK(mc >= 32 && mc <= 2048);
+
+        CrossoverInput bad_dram = base;
+        bad_dram.dram_gbps = bad_val;
+        const int md = compute_crossover_tokens(bad_dram);
+        SEPPIA_TEST_CHECK(md >= 32 && md <= 2048);
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -977,6 +1044,7 @@ int main() {
         test_lru_in_flight_evict_before_land_and_accepted_only();
         test_pe128_ranking();
         test_crossover_and_pool_plan();
+        test_crossover_pcie_noise_and_outlier_matrix();
         test_mxfp4_quant_and_isa_parity();
         test_expert_pool_end_to_end_and_quarter_tail();
         test_expert_pool_worker_exception_and_tsan_stress();

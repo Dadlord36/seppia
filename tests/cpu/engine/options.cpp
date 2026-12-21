@@ -9,6 +9,7 @@
 #include "core/os.h"
 #include "core/perf.h"
 #include "engine/options.h"
+#include "gguf_writer.h"
 #include "inkling2_chat_fixture.h"
 #include "test_support.h"
 #include "text/chat.h"
@@ -634,6 +635,10 @@ void test_vram_budget_and_moe_host() {
                           ap.help(false).find("--gpu-plan") != std::string::npos &&
                           ap.help(false).find("--moe-host-mb") == std::string::npos &&
                           ap.help(true).find("--moe-host-mb") != std::string::npos &&
+                          ap.help(true).find("mutually exclusive with --moe-host-mb") !=
+                              std::string::npos &&
+                          ap.help(true).find("mutually exclusive with --moe-host-budget") !=
+                              std::string::npos &&
                           ap.help(true).find("--vram-reserve-mib") != std::string::npos &&
                           ap.help(true).find("--peer-gpus") != std::string::npos &&
                           ap.help(true).find("--plan-reclaim-mib") != std::string::npos);
@@ -2093,6 +2098,298 @@ void test_v26_all_env_vars_models_config_and_peer_gpus() {
     }
 }
 
+void test_sidecar_mtp_auto_discovery_and_off_reasons() {
+    auto write_nemochonk_base_gguf = [](const std::filesystem::path& p) {
+        test::GgufWriter w;
+        w.header(1, 6);
+        w.kv_str("general.architecture", "nemochonk");
+        w.kv_u32("nemochonk.embedding_length", 256);
+        w.kv_u32("nemochonk.block_count", 4);
+        w.kv_u32("nemochonk.attention.head_count", 4);
+        w.kv_u32("nemochonk.attention.head_count_kv", 1);
+        w.kv_str("nemochonk.hybrid_layer_pattern", "M-ME*EM-");
+        const std::vector<float> dummy(4, 1.0f);
+        w.add_f32_tensor("output_norm.weight", {4}, dummy);
+        w.emit_tensors(32);
+        w.write_to(p);
+    };
+    auto write_nemochonk_mtp_gguf = [](const std::filesystem::path& p, std::size_t elems = 4) {
+        test::GgufWriter w;
+        w.header(1, 1);
+        w.kv_str("general.architecture", "nemochonk");
+        const std::vector<float> dummy(elems, 1.0f);
+        w.add_f32_tensor("mtp.enorm.weight", {static_cast<uint64_t>(elems)}, dummy);
+        w.emit_tensors(32);
+        w.write_to(p);
+    };
+
+    const gpu::Facts f4090 = make_4090_facts();
+
+    {
+        test::TempDir tmp("seppia_issue498_sibling_same_dir");
+        const auto model_dir = tmp.child("UD-Q4_K_XL");
+        std::filesystem::create_directories(model_dir);
+        const auto model_gguf = model_dir / "NemoChonk-Nano-UD-Q4_K_XL-00001-of-00002.gguf";
+        const auto mtp_gguf = model_dir / "mtp-Q8_0.gguf";
+        const auto junk_mtp = model_dir / "mtp-BF16.gguf";
+        const auto wrong_arch_mtp = model_dir / "mtp-F16.gguf";
+        const auto unrelated_gguf = tmp.child("other-model.gguf");
+        const auto mmproj_gguf = model_dir / "mmproj-BF16.gguf";
+        write_nemochonk_base_gguf(model_gguf);
+        test::write_text_file(junk_mtp, "not a gguf");
+        {
+            test::GgufWriter w;
+            w.header(1, 1);
+            w.kv_str("general.architecture", "llama");
+            const std::vector<float> dummy(4, 1.0f);
+            w.add_f32_tensor("blk.0.attn_q.weight", {4}, dummy);
+            w.emit_tensors(32);
+            w.write_to(wrong_arch_mtp);
+        }
+        write_nemochonk_base_gguf(unrelated_gguf);
+        write_nemochonk_base_gguf(mmproj_gguf);
+        write_nemochonk_mtp_gguf(mtp_gguf);
+
+        const models::DetectedModel det = models::detect_model(model_gguf);
+        SEPPIA_TEST_CHECK(det.family == models::ArchFamily::nemochonk);
+        SEPPIA_TEST_CHECK(!det.config.has_mtp);
+
+        const models::DetectedModel det_dir = models::detect_model(model_dir);
+        SEPPIA_TEST_CHECK(det_dir.family == models::ArchFamily::nemochonk);
+
+        write_nemochonk_base_gguf(model_dir / "sibling-other.gguf");
+
+        Options opt_auto{};
+        opt_auto.model_path = model_gguf;
+        const ResolvedOptions res_auto = resolve_options(opt_auto, f4090, det.config);
+        const models::FootprintProbeInput pin =
+            build_footprint_probe_input(res_auto, det, true);
+        SEPPIA_TEST_CHECK(pin.drafter_path.has_value());
+        SEPPIA_TEST_EQ(std::filesystem::weakly_canonical(*pin.drafter_path),
+                       std::filesystem::weakly_canonical(mtp_gguf));
+
+        draft::Settings ds = res_auto.options.drafter;
+        ds.weights_path = pin.drafter_path;
+        const DrafterResolution dres = resolve_drafter(res_auto, det, ds, false, false, true);
+        SEPPIA_TEST_EQ(dres.kind, draft::Kind::hybrid);
+        SEPPIA_TEST_CHECK(dres.off_reason.empty());
+
+        Options opt_none = opt_auto;
+        opt_none.overrides.drafter = draft::Kind::none;
+        const ResolvedOptions res_none = resolve_options(opt_none, f4090, det.config);
+        const models::FootprintProbeInput pin_none =
+            build_footprint_probe_input(res_none, det, true);
+        SEPPIA_TEST_CHECK(!pin_none.drafter_path.has_value());
+        const DrafterResolution dres_none =
+            resolve_drafter(res_none, det, res_none.options.drafter, false, false, true);
+        SEPPIA_TEST_EQ(dres_none.kind, draft::Kind::none);
+        SEPPIA_TEST_CHECK(dres_none.off_reason.empty());
+
+        Options opt_explicit_path = opt_auto;
+        const auto ext_mtp = tmp.child("custom-sidecar.gguf");
+        write_nemochonk_mtp_gguf(ext_mtp);
+        opt_explicit_path.drafter.weights_path = ext_mtp;
+        const ResolvedOptions res_exp = resolve_options(opt_explicit_path, f4090, det.config);
+        const auto found_exp = discover_drafter_path(res_exp, det, true, false);
+        SEPPIA_TEST_CHECK(found_exp.has_value());
+        SEPPIA_TEST_EQ(*found_exp, ext_mtp);
+        const DrafterResolution dres_exp =
+            resolve_drafter(res_exp, det, res_exp.options.drafter, false, false, true);
+        SEPPIA_TEST_EQ(dres_exp.kind, draft::Kind::hybrid);
+        SEPPIA_TEST_CHECK(dres_exp.off_reason.empty());
+    }
+
+    {
+        test::TempDir tmp("seppia_issue498_sibling_parent_dir");
+        const auto shard_dir = tmp.child("UD-Q4_K_XL");
+        std::filesystem::create_directories(shard_dir);
+        const auto model_gguf = shard_dir / "NemoChonk-Nano-UD-Q4_K_XL-00001-of-00002.gguf";
+        const auto mtp_q8 = tmp.child("mtp-Q8_0.gguf");
+        const auto mtp_bf16 = tmp.child("mtp-BF16.gguf");
+        write_nemochonk_base_gguf(model_gguf);
+        write_nemochonk_mtp_gguf(mtp_q8);
+
+        const models::DetectedModel det = models::detect_model(model_gguf);
+        Options opt{};
+        opt.model_path = model_gguf;
+        const ResolvedOptions res = resolve_options(opt, f4090, det.config);
+        const auto found_q8 = discover_drafter_path(res, det, true, false);
+        SEPPIA_TEST_CHECK(found_q8.has_value());
+        SEPPIA_TEST_EQ(std::filesystem::weakly_canonical(*found_q8),
+                       std::filesystem::weakly_canonical(mtp_q8));
+
+        write_nemochonk_mtp_gguf(mtp_bf16);
+        const auto found_bf16 = discover_drafter_path(res, det, true, false);
+        SEPPIA_TEST_CHECK(found_bf16.has_value());
+        SEPPIA_TEST_EQ(std::filesystem::weakly_canonical(*found_bf16),
+                       std::filesystem::weakly_canonical(mtp_bf16));
+
+        const auto found_embedded = discover_drafter_path(res, det, true, true);
+        SEPPIA_TEST_CHECK(!found_embedded.has_value());
+
+        const auto found_from_dir = models::discover_sidecar_drafter(det.family, shard_dir);
+        SEPPIA_TEST_CHECK(found_from_dir.has_value());
+        SEPPIA_TEST_EQ(std::filesystem::weakly_canonical(*found_from_dir),
+                       std::filesystem::weakly_canonical(mtp_bf16));
+    }
+
+    {
+        test::TempDir tmp("seppia_issue498_no_sibling");
+        const auto model_gguf = tmp.child("NemoChonk-Nano.gguf");
+        const auto bogus_path = tmp.child("not-a-drafter.gguf");
+        write_nemochonk_base_gguf(model_gguf);
+        test::write_text_file(bogus_path, "invalid");
+
+        const models::DetectedModel det = models::detect_model(model_gguf);
+        Options opt{};
+        opt.model_path = model_gguf;
+        const ResolvedOptions res = resolve_options(opt, f4090, det.config);
+        SEPPIA_TEST_CHECK(!discover_drafter_path(res, det, true, false).has_value());
+
+        const DrafterResolution no_found =
+            resolve_drafter(res, det, res.options.drafter, false, false, true, false);
+        SEPPIA_TEST_EQ(no_found.kind, draft::Kind::none);
+        SEPPIA_TEST_EQ(no_found.off_reason, std::string("no drafter found"));
+
+        const DrafterResolution no_vram =
+            resolve_drafter(res, det, res.options.drafter, false, false, true, true);
+        SEPPIA_TEST_EQ(no_vram.kind, draft::Kind::none);
+        SEPPIA_TEST_EQ(no_vram.off_reason, std::string("insufficient VRAM"));
+
+        draft::Settings bogus_ds = res.options.drafter;
+        bogus_ds.weights_path = bogus_path;
+        const DrafterResolution unsupported =
+            resolve_drafter(res, det, bogus_ds, false, false, true, false);
+        SEPPIA_TEST_EQ(unsupported.kind, draft::Kind::none);
+        SEPPIA_TEST_EQ(unsupported.off_reason, std::string("unsupported drafter"));
+
+        Options opt_prof_none = opt;
+        opt_prof_none.preset = gpu::Preset::none;
+        const ResolvedOptions res_prof_none = resolve_options(opt_prof_none, f4090, det.config);
+        const DrafterResolution prof_none = resolve_drafter(
+            res_prof_none, det, res_prof_none.options.drafter, false, false, true, false);
+        SEPPIA_TEST_EQ(prof_none.kind, draft::Kind::none);
+        SEPPIA_TEST_EQ(prof_none.off_reason, std::string("profile none"));
+    }
+
+    {
+        for (const models::Family& fam : models::families()) {
+            models::DetectedModel det{};
+            det.family = fam.id;
+            det.arch_name = std::string(fam.name);
+            det.config = fam.default_config != nullptr ? fam.default_config() : ModelConfig{};
+            Options opt{};
+            const ResolvedOptions res = resolve_options(opt, f4090, det.config);
+
+            const DrafterResolution with_mtp =
+                resolve_drafter(res, det, res.options.drafter, false, true, true, false);
+            if (fam.caps.default_drafter != draft::Kind::none) {
+                SEPPIA_TEST_EQ(with_mtp.kind, fam.caps.default_drafter);
+                SEPPIA_TEST_CHECK(with_mtp.off_reason.empty());
+            } else {
+                SEPPIA_TEST_EQ(with_mtp.kind, draft::Kind::none);
+                SEPPIA_TEST_EQ(with_mtp.off_reason, std::string("no drafter found"));
+            }
+
+            const DrafterResolution without_mtp =
+                resolve_drafter(res, det, res.options.drafter, false, false, true, false);
+            if (fam.caps.default_drafter != draft::Kind::none &&
+                !fam.caps.default_drafter_requires_mtp) {
+                SEPPIA_TEST_EQ(without_mtp.kind, fam.caps.default_drafter);
+                SEPPIA_TEST_CHECK(without_mtp.off_reason.empty());
+            } else {
+                SEPPIA_TEST_EQ(without_mtp.kind, draft::Kind::none);
+                SEPPIA_TEST_EQ(without_mtp.off_reason, std::string("no drafter found"));
+            }
+
+            const DrafterResolution with_dflash =
+                resolve_drafter(res, det, res.options.drafter, true, false, true, false);
+            SEPPIA_TEST_EQ(with_dflash.kind, draft::Kind::hybrid);
+            SEPPIA_TEST_CHECK(with_dflash.off_reason.empty());
+
+            const DrafterResolution vram_drop =
+                resolve_drafter(res, det, res.options.drafter, true, true, true, true);
+            SEPPIA_TEST_EQ(vram_drop.kind, draft::Kind::none);
+            SEPPIA_TEST_EQ(vram_drop.off_reason, std::string("insufficient VRAM"));
+
+            const DrafterResolution no_embed =
+                resolve_drafter(res, det, res.options.drafter, true, true, false, false);
+            SEPPIA_TEST_EQ(no_embed.kind, draft::Kind::none);
+            SEPPIA_TEST_EQ(no_embed.off_reason, std::string("no shared embeddings"));
+
+            Options opt_off = opt;
+            opt_off.overrides.drafter = draft::Kind::none;
+            const ResolvedOptions res_off = resolve_options(opt_off, f4090, det.config);
+            const DrafterResolution user_off =
+                resolve_drafter(res_off, det, res_off.options.drafter, true, true, true, false);
+            SEPPIA_TEST_EQ(user_off.kind, draft::Kind::none);
+            SEPPIA_TEST_CHECK(user_off.off_reason.empty());
+        }
+    }
+}
+
+void test_cli_mutual_exclusion_help_parity() {
+    auto check_pair_in_help = [](const cli::ArgParser& ap, std::string_view a, std::string_view b) {
+        const auto ca = ap.conflicts_with(a);
+        const auto cb = ap.conflicts_with(b);
+        SEPPIA_TEST_CHECK(std::find(ca.begin(), ca.end(), b) != ca.end());
+        SEPPIA_TEST_CHECK(std::find(cb.begin(), cb.end(), a) != cb.end());
+        const std::string help_all = ap.help(true);
+        SEPPIA_TEST_CHECK(help_all.find("mutually exclusive with " + std::string(b)) !=
+                              std::string::npos ||
+                          help_all.find(", " + std::string(b)) != std::string::npos);
+        SEPPIA_TEST_CHECK(help_all.find("mutually exclusive with " + std::string(a)) !=
+                              std::string::npos ||
+                          help_all.find(", " + std::string(a)) != std::string::npos);
+    };
+
+    {
+        cli::EngineFlags flags{};
+        cli::ArgParser ap("seppia", "test");
+        cli::add_engine_flags(ap, flags);
+        check_pair_in_help(ap, "--moe-host-budget", "--moe-host-mb");
+        check_pair_in_help(ap, "--vram-reserve", "--vram-reserve-mib");
+        check_pair_in_help(ap, "--plan-reclaim", "--plan-reclaim-mib");
+        check_pair_in_help(ap, "--drafter", "--spec");
+
+        const std::vector<std::vector<const char*>> bad_combos = {
+            {"seppia", "m", "--moe-host-budget", "4G", "--moe-host-mb", "4096"},
+            {"seppia", "m", "--vram-reserve", "512M", "--vram-reserve-mib", "512"},
+            {"seppia", "m", "--plan-reclaim", "0:512M", "--plan-reclaim-mib", "0:512"},
+            {"seppia", "m", "--drafter", "mtp", "--spec"},
+        };
+        for (const auto& combo : bad_combos) {
+            cli::EngineFlags f_try{};
+            cli::ArgParser ap_try("seppia", "test");
+            cli::add_engine_flags(ap_try, f_try);
+            SEPPIA_TEST_THROWS(parse_argv_with(ap_try, combo), cli::ArgError);
+        }
+    }
+
+    {
+        cli::ServeFlags sflags{};
+        cli::ArgParser ap("seppia serve", "test");
+        cli::add_flags(ap, sflags);
+        check_pair_in_help(ap, "--listen", "--host");
+        check_pair_in_help(ap, "--listen", "--port");
+        check_pair_in_help(ap, "--api-key", "--api-key-file");
+        check_pair_in_help(ap, "--admin-api-key", "--admin-api-key-file");
+
+        const std::vector<std::vector<const char*>> bad_serve_combos = {
+            {"seppia", "m", "--listen", "127.0.0.1:8080", "--host", "127.0.0.1"},
+            {"seppia", "m", "--listen", "127.0.0.1:8080", "--port", "8080"},
+            {"seppia", "m", "--api-key", "secret", "--api-key-file", "/tmp/k"},
+            {"seppia", "m", "--admin-api-key", "secret", "--admin-api-key-file", "/tmp/k"},
+        };
+        for (const auto& combo : bad_serve_combos) {
+            cli::ServeFlags sf_try{};
+            cli::ArgParser ap_try("seppia serve", "test");
+            cli::add_flags(ap_try, sf_try);
+            SEPPIA_TEST_THROWS(parse_argv_with(ap_try, combo), cli::ArgError);
+        }
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -2118,5 +2415,7 @@ int main() {
         test_auto_batch_kv_budget_and_elastic_spec_parity();
         test_zdr_kv_disk_conflict_rejected();
         test_v26_all_env_vars_models_config_and_peer_gpus();
+        test_sidecar_mtp_auto_discovery_and_off_reasons();
+        test_cli_mutual_exclusion_help_parity();
     });
 }

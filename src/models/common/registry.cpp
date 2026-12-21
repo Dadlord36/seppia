@@ -16,6 +16,7 @@
 
 #include <nlohmann/json.hpp>
 
+#include <algorithm>
 #include <array>
 #include <fstream>
 #include <mutex>
@@ -117,6 +118,59 @@ struct RegistryState {
 };
 static_assert(k_arch_family_names.size() > static_cast<std::size_t>(ArchFamily::nemochonk));
 
+int sidecar_drafter_rank(const std::filesystem::path& path) {
+    const std::string lower = parse::ascii_lower(os::path_utf8(path.filename()));
+    if (lower.find("bf16") != std::string::npos) return 0;
+    if (lower.find("f16") != std::string::npos) return 1;
+    if (lower.find("q8_0") != std::string::npos) return 2;
+    if (lower.find("f32") != std::string::npos) return 3;
+    return 4;
+}
+
+std::optional<std::filesystem::path> scan_sidecar_drafter_dir(
+    const std::filesystem::path& root, const std::filesystem::path& model_file,
+    const Family& family) {
+    namespace fs = std::filesystem;
+    if (root.empty()) return std::nullopt;
+    std::error_code dir_ec;
+    if (!fs::is_directory(root, dir_ec) || dir_ec) return std::nullopt;
+
+    std::vector<fs::path> matches;
+    for (fs::directory_iterator it(root, dir_ec), end; !dir_ec && it != end; it.increment(dir_ec)) {
+        std::error_code entry_ec;
+        const bool is_file = it->is_regular_file(entry_ec) && !entry_ec;
+        entry_ec.clear();
+        const bool is_dir = !is_file && it->is_directory(entry_ec) && !entry_ec;
+        if (!is_file && !is_dir) continue;
+
+        const fs::path candidate = it->path();
+        if (!model_file.empty() && is_file) {
+            std::error_code eq_ec;
+            if (candidate == model_file || (fs::equivalent(candidate, model_file, eq_ec) && !eq_ec)) {
+                continue;
+            }
+        }
+        const std::string name = parse::ascii_lower(os::path_utf8(candidate.filename()));
+        if (is_file ? checkpoint::is_mtp_sidecar_gguf(name) : (name == "mtp")) {
+            matches.push_back(candidate);
+        }
+    }
+
+    std::sort(matches.begin(), matches.end(), [](const fs::path& a, const fs::path& b) {
+        const int rank_a = sidecar_drafter_rank(a);
+        const int rank_b = sidecar_drafter_rank(b);
+        return rank_a != rank_b ? (rank_a < rank_b)
+                                : (os::path_utf8(a.filename()) < os::path_utf8(b.filename()));
+    });
+    for (const fs::path& candidate : matches) {
+        const draft::Kind kind = family.drafter_for_path(candidate);
+        if (kind != draft::Kind::none && kind != draft::Kind::dflash2) {
+            return candidate;
+        }
+    }
+    return std::nullopt;
+}
+
 RegistryState& registry_state() {
     static RegistryState state;
     return state;
@@ -210,6 +264,41 @@ DetectedModel detect_model(const std::filesystem::path& model_path) {
         if (def->default_config != nullptr) out.config = def->default_config();
     }
     return out;
+}
+
+std::optional<std::filesystem::path> discover_sidecar_drafter(
+    ArchFamily family, const std::filesystem::path& model_path) {
+    namespace fs = std::filesystem;
+    if (model_path.empty()) return std::nullopt;
+    const Family* fam = find_family(family);
+    if (fam == nullptr || fam->drafter_for_path == nullptr) return std::nullopt;
+
+    fs::path resolved = model_path;
+    try {
+        resolved = checkpoint::resolve_model_path(model_path);
+    } catch (...) {
+    }
+    std::error_code ec;
+    fs::path abs = fs::weakly_canonical(resolved, ec);
+    if (ec || abs.empty()) {
+        ec.clear();
+        abs = fs::absolute(resolved, ec).lexically_normal();
+    }
+    const bool is_file = fs::is_regular_file(abs, ec);
+    ec.clear();
+    const fs::path model_file = is_file ? abs : fs::path{};
+    fs::path dir = fs::is_directory(abs, ec) ? abs : abs.parent_path();
+    ec.clear();
+    if (dir.empty()) dir = fs::current_path(ec);
+    if (dir.empty()) return std::nullopt;
+
+    if (auto found = scan_sidecar_drafter_dir(dir, model_file, *fam)) return found;
+    if (dir.has_parent_path() && dir.parent_path() != dir) {
+        if (auto found = scan_sidecar_drafter_dir(dir.parent_path(), model_file, *fam)) {
+            return found;
+        }
+    }
+    return std::nullopt;
 }
 
 gpu::ModelFootprint probe_footprint(const DetectedModel& detected, const FootprintProbeInput& in) {

@@ -36,6 +36,7 @@ struct AutoSpecInput {
     weights::DenseFormat explicit_weight_format = weights::DenseFormat::bf16;
     bool max_tokens_explicit = false;
     int explicit_max_tokens = 0;
+    std::string off_reason;
 };
 
 struct AutoSpecPlan {

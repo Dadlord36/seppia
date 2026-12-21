@@ -50,6 +50,7 @@ bool is_non_part1_pack_stem(const std::filesystem::path& path) {
 
 bool is_sidecar_gguf(std::string_view lower_filename) noexcept {
     return lower_filename.starts_with("mmproj") || lower_filename.starts_with("dspark") ||
+           lower_filename.starts_with("dflash-") || is_mtp_sidecar_gguf(lower_filename) ||
            lower_filename == "ple.gguf" || lower_filename.starts_with("ple-") ||
            lower_filename.starts_with("ple_");
 }
@@ -278,6 +279,13 @@ bool is_gguf_file(const std::filesystem::path& path) {
     } catch (...) {
         return false;
     }
+}
+
+bool is_mtp_sidecar_gguf(std::string_view lower_filename) noexcept {
+    if (!lower_filename.ends_with(".gguf")) return false;
+    return lower_filename == "mtp.gguf" || lower_filename.starts_with("mtp-") ||
+           lower_filename.starts_with("mtp_") || lower_filename.ends_with("-mtp.gguf") ||
+           lower_filename.ends_with("_mtp.gguf");
 }
 
 bool is_checkpoint_file(const std::filesystem::path& path) noexcept {

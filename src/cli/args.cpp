@@ -545,7 +545,17 @@ std::string ArgParser::help(bool all) const {
                 left += al.name;
             }
         }
-        out += format_help_row(left, a.help);
+        std::string help_text = a.help;
+        const std::vector<std::string> conflicts = conflicts_with(a.name);
+        if (!conflicts.empty() && help_text.find("mutually exclusive") == std::string::npos) {
+            help_text += " (mutually exclusive with ";
+            for (std::size_t idx = 0; idx < conflicts.size(); ++idx) {
+                if (idx > 0) help_text += ", ";
+                help_text += conflicts[idx];
+            }
+            help_text += ')';
+        }
+        out += format_help_row(left, help_text);
     }
     if (hidden > 0) {
         out += "\n" + std::to_string(hidden) + " advanced options hidden; run '" + prog_ +

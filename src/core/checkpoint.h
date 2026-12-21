@@ -22,6 +22,7 @@ class PackFile;
 namespace seppia::checkpoint {
 
 bool is_gguf_file(const std::filesystem::path& path);
+bool is_mtp_sidecar_gguf(std::string_view lower_filename) noexcept;
 bool is_checkpoint_file(const std::filesystem::path& path) noexcept;
 std::filesystem::path resolve_model_path(const std::filesystem::path& path);
 

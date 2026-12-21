@@ -57,7 +57,12 @@ weights::DenseFormat resolve_auto_drafter_format(const AutoSpecInput& in) noexce
 
 std::string format_auto_spec_summary(const AutoSpecInput& in, const AutoSpecPlan& plan) {
     const char* const mode_tag = plan.is_auto ? "auto" : "user";
-    if (in.drafter_kind == Kind::none) return {};
+    if (in.drafter_kind == Kind::none) {
+        if (!in.off_reason.empty()) {
+            return "off (" + in.off_reason + ")";
+        }
+        return {};
+    }
     if (in.drafter_kind == Kind::suffix) {
         return std::string("Suffix (") + mode_tag + ")";
     }

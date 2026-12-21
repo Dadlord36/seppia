@@ -5,6 +5,7 @@
 
 #include <filesystem>
 #include <memory>
+#include <optional>
 #include <span>
 #include <string_view>
 #include <type_traits>
@@ -84,6 +85,8 @@ const Family* probe_family(std::string_view arch_name) noexcept;
 
 ArchFamily classify_arch(std::string_view name) noexcept;
 DetectedModel detect_model(const std::filesystem::path& model_path);
+std::optional<std::filesystem::path> discover_sidecar_drafter(
+    ArchFamily family, const std::filesystem::path& model_path);
 gpu::ModelFootprint probe_footprint(const DetectedModel& detected, const FootprintProbeInput& in);
 text::ChatFormat load_chat_format(const std::filesystem::path& model_path);
 

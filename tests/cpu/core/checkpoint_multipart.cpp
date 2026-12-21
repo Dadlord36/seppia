@@ -600,6 +600,181 @@ void test_fd_vma_headroom_matrix() {
     }
 }
 
+void test_split_gguf_boundary_and_corruption_matrix() {
+    auto build_multi_tensor_shard = [](const std::vector<std::pair<std::string, std::vector<float>>>& ts,
+                                       bool include_meta, uint64_t split_no, uint64_t split_count,
+                                       std::optional<uint64_t> split_tensors,
+                                       std::optional<uint64_t> corrupt_last_offset = std::nullopt) {
+        uint64_t kv_count = 2 + (include_meta ? 2u : 0u) + (split_tensors.has_value() ? 1u : 0u);
+        test::GgufWriter w;
+        w.header(ts.size(), kv_count);
+        if (include_meta) {
+            w.kv_str("general.architecture", "qwen3");
+            w.kv_u32("qwen3.context_length", 4096);
+        }
+        w.kv_header("split.no", gguf::ValueType::uint64);
+        w.pod<uint64_t>(split_no);
+        w.kv_header("split.count", gguf::ValueType::uint64);
+        w.pod<uint64_t>(split_count);
+        if (split_tensors.has_value()) {
+            w.kv_header("split.tensors.count", gguf::ValueType::uint64);
+            w.pod<uint64_t>(*split_tensors);
+        }
+        for (const auto& [name, vals] : ts) {
+            w.add_f32_tensor(name, {static_cast<uint64_t>(vals.size())}, vals);
+        }
+        w.emit_tensors(32);
+        if (corrupt_last_offset.has_value()) {
+            const std::size_t off_pos = w.buf.size() -
+                                        ts.back().second.size() * sizeof(float);
+            std::size_t scan = 24;
+            test::GgufWriter header_probe;
+            header_probe.header(ts.size(), kv_count);
+            if (include_meta) {
+                header_probe.kv_str("general.architecture", "qwen3");
+                header_probe.kv_u32("qwen3.context_length", 4096);
+            }
+            header_probe.kv_header("split.no", gguf::ValueType::uint64);
+            header_probe.pod<uint64_t>(split_no);
+            header_probe.kv_header("split.count", gguf::ValueType::uint64);
+            header_probe.pod<uint64_t>(split_count);
+            if (split_tensors.has_value()) {
+                header_probe.kv_header("split.tensors.count", gguf::ValueType::uint64);
+                header_probe.pod<uint64_t>(*split_tensors);
+            }
+            for (const auto& [name, vals] : ts) {
+                header_probe.str(name);
+                header_probe.pod<uint32_t>(1);
+                header_probe.pod<uint64_t>(static_cast<uint64_t>(vals.size()));
+                header_probe.pod<uint32_t>(0);
+                scan = header_probe.buf.size();
+                header_probe.pod<uint64_t>(0);
+            }
+            SEPPIA_TEST_CHECK(scan + sizeof(uint64_t) <= off_pos);
+            const uint64_t bad = *corrupt_last_offset;
+            std::memcpy(w.buf.data() + scan, &bad, sizeof(bad));
+        }
+        return w.buf;
+    };
+
+    for (uint64_t num_shards : {uint64_t{2}, uint64_t{3}}) {
+        test::TempDir tmp("seppia_issue500_split_" + std::to_string(num_shards));
+        const fs::path dir = tmp.child("valid");
+        fs::create_directories(dir);
+        std::vector<fs::path> shard_paths;
+        std::vector<std::pair<std::string, std::vector<float>>> all_expected;
+        const uint64_t total_tensors = num_shards * 2u;
+
+        for (uint64_t s = 0; s < num_shards; ++s) {
+            char fname[64]{};
+            std::snprintf(fname, sizeof(fname), "split-%05llu-of-%05llu.gguf",
+                          static_cast<unsigned long long>(s + 1),
+                          static_cast<unsigned long long>(num_shards));
+            const fs::path p = dir / fname;
+            shard_paths.push_back(p);
+            std::vector<float> a(32);
+            std::vector<float> b(48);
+            for (std::size_t i = 0; i < a.size(); ++i) {
+                a[i] = static_cast<float>(s * 1000u + i) * 0.25f - 3.5f;
+            }
+            for (std::size_t i = 0; i < b.size(); ++i) {
+                b[i] = static_cast<float>(s * 2000u + i) * -0.125f + 7.25f;
+            }
+            const std::string na = "blk." + std::to_string(s) + ".attn_q.weight";
+            const std::string nb = "blk." + std::to_string(s) + ".tail_proj.weight";
+            const std::vector<std::pair<std::string, std::vector<float>>> shard_ts{{na, a},
+                                                                                    {nb, b}};
+            write_bytes(p, build_multi_tensor_shard(
+                               shard_ts, s == 0, s, num_shards,
+                               s == 0 ? std::optional<uint64_t>{total_tensors} : std::nullopt));
+            all_expected.emplace_back(na, std::move(a));
+            all_expected.emplace_back(nb, std::move(b));
+        }
+
+        std::vector<fs::path> open_entries = shard_paths;
+        open_entries.push_back(dir);
+        for (const fs::path& entry : open_entries) {
+            const checkpoint::Bundle bundle(entry);
+            SEPPIA_TEST_EQ(bundle.size(), static_cast<std::size_t>(total_tensors));
+            for (const auto& [name, expected] : all_expected) {
+                const auto* ti = bundle.find(name);
+                SEPPIA_TEST_CHECK(ti != nullptr);
+                SEPPIA_TEST_EQ(ti->bytes, expected.size() * sizeof(float));
+                const std::vector<float> got_f32 = bundle.read_f32(name);
+                SEPPIA_TEST_EQ(got_f32.size(), expected.size());
+                std::vector<std::byte> got_raw(ti->bytes);
+                bundle.read_bytes(name, got_raw.data(), got_raw.size());
+                SEPPIA_TEST_EQ(std::memcmp(got_raw.data(), expected.data(), ti->bytes), 0);
+                SEPPIA_TEST_EQ(std::memcmp(got_f32.data(), expected.data(), ti->bytes), 0);
+            }
+        }
+
+        std::vector<std::byte> s2_bytes;
+        {
+            std::ifstream ifs(shard_paths[1], std::ios::binary);
+            const std::string raw_str(std::istreambuf_iterator<char>(ifs), {});
+            s2_bytes.resize(raw_str.size());
+            std::memcpy(s2_bytes.data(), raw_str.data(), raw_str.size());
+        }
+
+        {
+            std::vector<std::byte> truncated = s2_bytes;
+            truncated.resize(truncated.size() - 16);
+            write_bytes(shard_paths[1], truncated);
+            SEPPIA_TEST_THROWS((void)checkpoint::Bundle(shard_paths[0]), std::runtime_error);
+            write_bytes(shard_paths[1], s2_bytes);
+        }
+
+        {
+            const std::vector<std::pair<std::string, std::vector<float>>> oob_ts{
+                {"blk.1.attn_q.weight", {1.0f, 2.0f, 3.0f, 4.0f}},
+                {"blk.1.tail_proj.weight", {5.0f, 6.0f, 7.0f, 8.0f}},
+            };
+            write_bytes(shard_paths[1],
+                        build_multi_tensor_shard(oob_ts, false, 1, num_shards, std::nullopt,
+                                                 uint64_t{1} << 40));
+            SEPPIA_TEST_THROWS((void)checkpoint::Bundle(shard_paths[0]), std::runtime_error);
+
+            write_bytes(shard_paths[1],
+                        build_multi_tensor_shard(oob_ts, false, 1, num_shards, std::nullopt,
+                                                 std::numeric_limits<uint64_t>::max() - 8u));
+            SEPPIA_TEST_THROWS((void)checkpoint::Bundle(shard_paths[0]), std::runtime_error);
+            write_bytes(shard_paths[1], s2_bytes);
+        }
+
+        {
+            const std::vector<std::pair<std::string, std::vector<float>>> dup_idx_ts{
+                {"blk.1.attn_q.weight", {1.0f, 2.0f}},
+                {"blk.1.tail_proj.weight", {3.0f, 4.0f}},
+            };
+            write_bytes(shard_paths[1],
+                        build_multi_tensor_shard(dup_idx_ts, false, 0, num_shards, std::nullopt));
+            SEPPIA_TEST_THROWS((void)checkpoint::Bundle(shard_paths[0]), std::runtime_error);
+
+            write_bytes(shard_paths[1], build_multi_tensor_shard(dup_idx_ts, false, 1,
+                                                                 num_shards + 1u, std::nullopt));
+            SEPPIA_TEST_THROWS((void)checkpoint::Bundle(shard_paths[0]), std::runtime_error);
+            write_bytes(shard_paths[1], s2_bytes);
+        }
+
+        {
+            const std::vector<std::pair<std::string, std::vector<float>>> dup_name_ts{
+                {"blk.0.attn_q.weight", {1.0f, 2.0f}},
+                {"blk.1.tail_proj.weight", {3.0f, 4.0f}},
+            };
+            write_bytes(shard_paths[1],
+                        build_multi_tensor_shard(dup_name_ts, false, 1, num_shards, std::nullopt));
+            SEPPIA_TEST_THROWS((void)checkpoint::Bundle(shard_paths[0]), std::runtime_error);
+            write_bytes(shard_paths[1], s2_bytes);
+        }
+
+        {
+            fs::remove(shard_paths.back());
+            SEPPIA_TEST_THROWS((void)checkpoint::Bundle(shard_paths[0]), std::runtime_error);
+        }
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -609,5 +784,6 @@ int main() {
         test_safetensors_discovery_and_security();
         test_heterogeneous_overlays_and_pack_metadata();
         test_fd_vma_headroom_matrix();
+        test_split_gguf_boundary_and_corruption_matrix();
     });
 }

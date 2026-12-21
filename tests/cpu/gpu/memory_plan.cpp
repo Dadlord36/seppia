@@ -15,6 +15,7 @@
 #include "seppia/memory_plan.h"
 #include "seppia/vram.h"
 #include "test_support.h"
+#include "tier/budget.h"
 
 #include <nlohmann/json.hpp>
 
@@ -2782,6 +2783,151 @@ void test_489_qwen35_finalize_reserve_vmm_graph_and_resident_pool_parity() {
                    res_explicit_spilled.pool.max_spec_verify_rows);
 }
 
+void test_issue499_combined_host_pin_and_kv_ctx_drafter_matrix() {
+    gpu::ModelFootprint fp =
+        make_moe_footprint(24, 128, 8, 12 * k_mib, 2 * k_gib, 512 * k_mib);
+    fp.kv_by_format[static_cast<std::size_t>(kv::Format::int8)] = {16, 176 * k_kib, 0};
+    fp.supports_nvme_experts = false;
+    fp.supports_mmap_experts = false;
+    const gpu::DeviceSnapshot dev24 = make_dev(0, 24, 23, false, false, true);
+    const std::array<gpu::DeviceSnapshot, 1> devs{dev24};
+
+    const std::array<kv::Format, 4> k_kv_fmts = {
+        kv::Format::bf16, kv::Format::fp8, kv::Format::int8, kv::Format::seal2};
+    const std::array<std::size_t, 3> k_ram_gibs = {32, 64, 128};
+    struct KvHostCase {
+        tier::HostMode mode;
+        std::size_t budget_bytes;
+    };
+    const std::array<KvHostCase, 3> k_kv_host_cases = {{
+        {tier::HostMode::auto_size, 0},
+        {tier::HostMode::fixed_bytes, 16 * k_gib},
+        {tier::HostMode::disabled, 0},
+    }};
+
+    for (kv::Format fmt : k_kv_fmts) {
+        for (std::size_t ram_gib : k_ram_gibs) {
+            const gpu::HostSnapshot host = make_host(ram_gib, ram_gib - 4, false, 0);
+            const std::size_t pin_cap = vram::probe_host_budget(
+                host.mem, host.pinned_bytes, host.pin_limit_bytes, host.pin_headroom_bytes,
+                host.has_pin_limit_override, host.is_windows, false);
+            for (const KvHostCase& hc : k_kv_host_cases) {
+                gpu::PlanRequest req{};
+                req.ctx = gpu::CtxLimit{gpu::CtxMode::auto_fit, 65536};
+                req.kv_format = fmt;
+                req.is_kv_format_explicit = true;
+                req.kv_grow = true;
+                req.kv_host_mode = hc.mode;
+                req.kv_host_budget_bytes = hc.budget_bytes;
+                req.has_drafter = false;
+                const gpu::MemoryPlan plan = gpu::plan_memory(devs, host, fp, req);
+
+                if (plan.is_feasible) {
+                    const std::size_t fixed_host = plan.is_embed_host ? fp.embed_bytes : 0;
+                    const std::size_t total_pinned =
+                        fixed_host + plan.expert_ram_bytes + plan.host_kv_budget_bytes;
+                    SEPPIA_TEST_CHECK(total_pinned <= pin_cap);
+                    if (hc.mode == tier::HostMode::disabled) {
+                        SEPPIA_TEST_EQ(plan.host_kv_budget_bytes, std::size_t{0});
+                    } else if (hc.mode == tier::HostMode::fixed_bytes) {
+                        SEPPIA_TEST_EQ(plan.host_kv_budget_bytes, hc.budget_bytes);
+                    } else {
+                        const std::size_t tier_budget = tier::detail::resolve_auto_host_budget(
+                            tier::detail::AutoHostBudgetInput{
+                                .mem = host.mem,
+                                .currently_pinned_bytes = fixed_host + plan.expert_ram_bytes,
+                                .pin_limit_bytes = host.pin_limit_bytes,
+                                .pin_headroom_bytes = host.pin_headroom_bytes,
+                                .page_bytes = host.page_bytes,
+                                .full_snapshot_bytes = plan.cards[0].kv_reserved_bytes,
+                                .planned_budget_bytes = plan.host_kv_budget_bytes,
+                                .has_pin_limit_override = host.has_pin_limit_override,
+                                .is_windows = host.is_windows,
+                            });
+                        SEPPIA_TEST_CHECK(tier_budget <= plan.host_kv_budget_bytes);
+                        SEPPIA_TEST_CHECK(fixed_host + plan.expert_ram_bytes + tier_budget <=
+                                          pin_cap);
+                    }
+                } else {
+                    SEPPIA_TEST_CHECK(!plan.reject_reason.empty());
+                    if (ram_gib == 32 && hc.mode == tier::HostMode::fixed_bytes) {
+                        SEPPIA_TEST_CHECK(plan.reject_reason.find("pin budget") !=
+                                              std::string::npos ||
+                                          plan.reject_reason.find("--kv-host-budget") !=
+                                              std::string::npos);
+                    }
+                }
+            }
+        }
+    }
+
+    const gpu::DeviceSnapshot dev96 = make_dev(0, 96, 92, false, false, true);
+    const std::array<gpu::DeviceSnapshot, 1> devs96{dev96};
+    const gpu::HostSnapshot host128 = make_host(128, 96, false, 0);
+    const std::array<models::ArchFamily, 5> k_families = {
+        models::ArchFamily::inkling2, models::ArchFamily::qwen4, models::ArchFamily::qwen35,
+        models::ArchFamily::nemochonk, models::ArchFamily::deepseek};
+    const std::array<int, 4> k_ctxs = {4096, 65536, 262144, 1048576};
+
+    for (models::ArchFamily fam_id : k_families) {
+        const models::Family* fam = models::find_family(fam_id);
+        SEPPIA_TEST_CHECK(fam != nullptr && fam->default_config != nullptr);
+        models::DetectedModel det{};
+        det.family = fam_id;
+        det.arch_name = std::string(fam->name);
+        det.config = fam->default_config();
+
+        for (kv::Format fmt : k_kv_fmts) {
+            int prev_fitted = 0;
+            for (int ctx_tok : k_ctxs) {
+                Options opt{};
+                opt.overrides.kv = fmt;
+                opt.overrides.ctx = gpu::CtxLimit{gpu::CtxMode::auto_fit, ctx_tok};
+                const ResolvedOptions resolved = resolve_options(opt, dev96.facts, det.config);
+                gpu::PlanRequest req = build_plan_request(resolved, true);
+                req.is_kv_format_explicit = false;
+                const gpu::MemoryPlan plan = gpu::plan_memory(devs96, host128, fp, req);
+                SEPPIA_TEST_CHECK(plan.is_feasible);
+                SEPPIA_TEST_CHECK(plan.fitted_ctx_tokens >= 16);
+                SEPPIA_TEST_CHECK(plan.fitted_ctx_tokens <= ctx_tok);
+                SEPPIA_TEST_CHECK(plan.fitted_ctx_tokens >= prev_fitted);
+                prev_fitted = plan.fitted_ctx_tokens;
+
+                const DrafterResolution dres = resolve_drafter(
+                    resolved, det, resolved.options.drafter, false, det.config.has_mtp, true,
+                    false);
+                const gpu::ResidencySummary res =
+                    gpu::summarize_residency(plan, det.config.num_layers, det.config.experts);
+                const AutoSpecContext sc{
+                    .facts = dev96.facts,
+                    .model = det.config,
+                    .residency = res,
+                    .drafter_kind = dres.kind,
+                    .dflash2_path = std::nullopt,
+                    .has_dflash2_path = false,
+                    .is_spill_active = plan.has_spilled_experts,
+                    .avail_vram_bytes = dev96.cuda_free_bytes,
+                    .vram_headroom_bytes = plan.cards[0].estimated_free_vram_bytes,
+                    .draft_ctx_tokens = plan.fitted_ctx_tokens,
+                    .probe_warning = nullptr,
+                    .family = fam_id,
+                    .drafter_budgeted_bytes = fp.drafter_bytes,
+                    .drafter_off_reason = dres.off_reason,
+                };
+                const draft::AutoSpecPlan spec = plan_auto_spec(resolved, plan, sc);
+                SEPPIA_TEST_CHECK(spec.is_auto);
+                if (dres.kind == draft::Kind::none) {
+                    SEPPIA_TEST_EQ(spec.max_verify_nodes, 1);
+                    SEPPIA_TEST_CHECK(spec.summary_label.starts_with("off ("));
+                } else {
+                    SEPPIA_TEST_CHECK(spec.max_verify_nodes >= 2 && spec.max_verify_nodes <= 16);
+                    SEPPIA_TEST_CHECK(!spec.summary_label.empty());
+                }
+            }
+        }
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -2808,5 +2954,6 @@ int main() {
         test_489_qwen4_and_qwen35_probe_vs_finalize_reserve_vs_pool_ssot();
         test_489_16_thread_tsan_planner_and_probe();
         test_489_qwen35_finalize_reserve_vmm_graph_and_resident_pool_parity();
+        test_issue499_combined_host_pin_and_kv_ctx_drafter_matrix();
     });
 }

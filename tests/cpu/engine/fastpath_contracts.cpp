@@ -137,16 +137,22 @@ void test_registered_model_family_contracts() {
             models::DetectedModel det{};
             det.family = fam.id;
             det.config = fam.default_config();
-            const draft::Kind k_mtp = resolve_drafter_kind(
+            const DrafterResolution r_mtp = resolve_drafter(
                 res, det, res.options.drafter, false, det.config.has_mtp, true);
             const draft::Kind want =
                 (!fam.caps.default_drafter_requires_mtp || det.config.has_mtp)
                     ? fam.caps.default_drafter
                     : draft::Kind::none;
-            SEPPIA_TEST_EQ(k_mtp, want);
-            const draft::Kind k_no_embed = resolve_drafter_kind(
+            SEPPIA_TEST_EQ(r_mtp.kind, want);
+            if (want == draft::Kind::none) {
+                SEPPIA_TEST_EQ(r_mtp.off_reason, std::string("no drafter found"));
+            }
+            const DrafterResolution r_no_embed = resolve_drafter(
                 res, det, res.options.drafter, false, det.config.has_mtp, false);
-            SEPPIA_TEST_EQ(k_no_embed, draft::Kind::none);
+            SEPPIA_TEST_EQ(r_no_embed.kind, draft::Kind::none);
+            if (want != draft::Kind::none) {
+                SEPPIA_TEST_EQ(r_no_embed.off_reason, std::string("no shared embeddings"));
+            }
         }
     }
 }

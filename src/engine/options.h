@@ -8,6 +8,8 @@
 #include <cstddef>
 #include <filesystem>
 #include <optional>
+#include <span>
+#include <string>
 #include <string_view>
 #include <utility>
 #include <vector>
@@ -43,17 +45,42 @@ Options options_from_env(Options base = {});
 void validate_options(const Options& options);
 ResolvedOptions resolve_options(const Options& options, const gpu::Facts& facts,
                                 const ModelConfig& model = {});
+std::optional<std::filesystem::path> discover_drafter_path(const ResolvedOptions& resolved,
+                                                           const models::DetectedModel& detected,
+                                                           bool has_drafter,
+                                                           bool has_native_mtp = false);
 models::FootprintProbeInput build_footprint_probe_input(const ResolvedOptions& resolved,
                                                         const models::DetectedModel& detected,
                                                         bool has_drafter);
 bool has_attachable_drafter(const ResolvedOptions& resolved, const models::DetectedModel& detected,
                             const models::FootprintProbeInput& probe_in,
                             const gpu::ModelFootprint& footprint) noexcept;
-draft::Kind resolve_drafter_kind(const ResolvedOptions& resolved,
-                                 const models::DetectedModel& detected,
-                                 const draft::Settings& draft_settings, bool has_dflash2_path,
-                                 bool has_native_mtp = true, bool has_shared_embed = true);
+
+struct DrafterResolution {
+    draft::Kind kind = draft::Kind::none;
+    std::string off_reason;
+};
+
+DrafterResolution resolve_drafter(const ResolvedOptions& resolved,
+                                  const models::DetectedModel& detected,
+                                  const draft::Settings& draft_settings, bool has_dflash2_path,
+                                  bool has_native_mtp = true, bool has_shared_embed = true,
+                                  bool dropped_for_vram = false);
 gpu::PlanRequest build_plan_request(const ResolvedOptions& resolved, bool has_drafter);
+
+struct MemoryPlanResult {
+    gpu::MemoryPlan plan{};
+    models::FootprintProbeInput probe_in{};
+    gpu::ModelFootprint footprint{};
+    bool has_drafter = false;
+    bool drafter_dropped_for_vram = false;
+};
+
+MemoryPlanResult plan_model_memory(const ResolvedOptions& resolved,
+                                   const models::DetectedModel& detected,
+                                   std::span<const gpu::DeviceSnapshot> devices,
+                                   const gpu::HostSnapshot& host, bool vmm_supported,
+                                   bool enable_spec = true);
 
 struct AutoSpecContext {
     gpu::Facts facts{};
@@ -69,6 +96,7 @@ struct AutoSpecContext {
     std::string* probe_warning = nullptr;
     models::ArchFamily family = models::ArchFamily::unknown;
     std::size_t drafter_budgeted_bytes = 0;
+    std::string drafter_off_reason;
 };
 
 draft::AutoSpecPlan plan_auto_spec(const ResolvedOptions& resolved, const gpu::MemoryPlan& plan,

@@ -19,7 +19,7 @@ gpu::SpecPlanSummary build_spec_plan_summary(const PlanHardware& hw,
                                              const gpu::ModelFootprint& footprint,
                                              const gpu::MemoryPlan& plan,
                                              const gpu::ResidencySummary& residency,
-                                             bool eff_drafter) {
+                                             bool has_drafter, bool drafter_dropped_for_vram) {
     draft::Settings draft_settings = resolved.options.drafter;
     if (!draft_settings.weights_path.has_value() && probe_in.drafter_path.has_value()) {
         draft_settings.weights_path = probe_in.drafter_path;
@@ -29,8 +29,10 @@ gpu::SpecPlanSummary build_spec_plan_summary(const PlanHardware& hw,
         dflash2::is_dflash2_checkpoint(*draft_settings.weights_path);
     const bool has_native_mtp =
         detected.config.has_mtp || detected.config.num_nextn_predict_layers > 0;
-    const draft::Kind drafter_kind = resolve_drafter_kind(
-        resolved, detected, draft_settings, has_dflash2_path, has_native_mtp, true);
+    const DrafterResolution drafter_res = resolve_drafter(
+        resolved, detected, draft_settings, has_dflash2_path, has_native_mtp, true,
+        drafter_dropped_for_vram);
+    const draft::Kind drafter_kind = drafter_res.kind;
     gpu::Facts facts = hw.devices[0].facts;
     if (hw.devices[0].total_vram_bytes > 0) facts.vram_bytes = hw.devices[0].total_vram_bytes;
     const std::size_t avail_vram = hw.devices[0].cuda_free_bytes > 0
@@ -40,7 +42,7 @@ gpu::SpecPlanSummary build_spec_plan_summary(const PlanHardware& hw,
         !plan.cards.empty()
             ? vram::sat_sub(plan.cards[0].estimated_free_vram_bytes, plan.cards[0].vram_floor_bytes)
             : std::size_t{0},
-        eff_drafter ? footprint.drafter_bytes : std::size_t{0});
+        has_drafter ? footprint.drafter_bytes : std::size_t{0});
 
     const AutoSpecContext spec_ctx{
         .facts = facts,
@@ -55,7 +57,8 @@ gpu::SpecPlanSummary build_spec_plan_summary(const PlanHardware& hw,
         .draft_ctx_tokens = plan.fitted_ctx_tokens,
         .probe_warning = nullptr,
         .family = detected.family,
-        .drafter_budgeted_bytes = eff_drafter ? footprint.drafter_bytes : std::size_t{0},
+        .drafter_budgeted_bytes = has_drafter ? footprint.drafter_bytes : std::size_t{0},
+        .drafter_off_reason = drafter_res.off_reason,
     };
     const draft::AutoSpecPlan spec = plan_auto_spec(resolved, plan, spec_ctx);
     return gpu::SpecPlanSummary{
@@ -90,16 +93,9 @@ int run_plan_options(const Options& options, bool as_json, const PlanHardwarePro
         const models::DetectedModel detected = models::detect_model(options.model_path);
         const ResolvedOptions resolved =
             resolve_options(options, hw.devices[0].facts, detected.config);
-        const bool has_drafter = resolved.profile.drafter != draft::Kind::none;
-        models::FootprintProbeInput probe_in =
-            build_footprint_probe_input(resolved, detected, has_drafter);
-        probe_in.facts = hw.devices[0].facts;
-        const gpu::ModelFootprint footprint = models::probe_footprint(detected, probe_in);
-        const bool eff_drafter =
-            has_drafter && has_attachable_drafter(resolved, detected, probe_in, footprint);
-        gpu::PlanRequest req = build_plan_request(resolved, eff_drafter);
-        if (req.kv_grow && !hw.vmm_supported) req.kv_grow = false;
-        gpu::MemoryPlan plan = gpu::plan_memory(hw.devices, hw.host, footprint, req);
+        const MemoryPlanResult mem =
+            plan_model_memory(resolved, detected, hw.devices, hw.host, hw.vmm_supported, true);
+        gpu::MemoryPlan plan = mem.plan;
         plan.mem_bw_gbps = hw.devices[0].facts.mem_bw_gbps;
         if (plan.is_feasible) {
             const gpu::ResidencySummary residency =
@@ -107,8 +103,9 @@ int run_plan_options(const Options& options, bool as_json, const PlanHardwarePro
             plan.resident_layers = residency.resident_layers;
             plan.total_layers = residency.total_layers;
             plan.resident_ratio = residency.resident_ratio;
-            plan.spec_plan = build_spec_plan_summary(hw, detected, resolved, probe_in, footprint,
-                                                     plan, residency, eff_drafter);
+            plan.spec_plan = build_spec_plan_summary(
+                hw, detected, resolved, mem.probe_in, mem.footprint, plan, residency,
+                mem.has_drafter, mem.drafter_dropped_for_vram);
         } else {
             plan.resident_layers = 0;
             plan.total_layers = 0;

@@ -1221,6 +1221,42 @@ void test_gguf_vision_probe_and_mmproj_metadata() {
     }
 }
 
+void test_prefill_chunk_ceiling_invariants() {
+    constexpr int k_profile_chunk = 4096;
+    constexpr int k_spill_decode_cap = 16;
+
+    int ceiling = 0;
+
+    const nc::PrefillChunkDecision short_unstaged = nc::resolve_prefill_chunk_decision(
+        k_profile_chunk, k_profile_chunk, ceiling, true, k_spill_decode_cap);
+    SEPPIA_TEST_EQ(short_unstaged.exec_chunk_cap, k_spill_decode_cap);
+    SEPPIA_TEST_EQ(short_unstaged.updated_ceiling, 0);
+    ceiling = short_unstaged.updated_ceiling;
+
+    const nc::PrefillChunkDecision long_30k_staged = nc::resolve_prefill_chunk_decision(
+        k_profile_chunk, k_profile_chunk, ceiling, false, k_spill_decode_cap);
+    SEPPIA_TEST_EQ(long_30k_staged.exec_chunk_cap, k_profile_chunk);
+    SEPPIA_TEST_EQ(long_30k_staged.updated_ceiling, 0);
+    ceiling = long_30k_staged.updated_ceiling;
+
+    const nc::PrefillChunkDecision vram_pressure = nc::resolve_prefill_chunk_decision(
+        k_profile_chunk, 1024, ceiling, false, k_spill_decode_cap);
+    SEPPIA_TEST_EQ(vram_pressure.exec_chunk_cap, 1024);
+    SEPPIA_TEST_EQ(vram_pressure.updated_ceiling, 1024);
+    ceiling = vram_pressure.updated_ceiling;
+
+    const nc::PrefillChunkDecision short_after_pressure = nc::resolve_prefill_chunk_decision(
+        k_profile_chunk, k_profile_chunk, ceiling, true, k_spill_decode_cap);
+    SEPPIA_TEST_EQ(short_after_pressure.exec_chunk_cap, k_spill_decode_cap);
+    SEPPIA_TEST_EQ(short_after_pressure.updated_ceiling, 1024);
+    ceiling = short_after_pressure.updated_ceiling;
+
+    const nc::PrefillChunkDecision deeper_pressure = nc::resolve_prefill_chunk_decision(
+        k_profile_chunk, 512, ceiling, false, k_spill_decode_cap);
+    SEPPIA_TEST_EQ(deeper_pressure.exec_chunk_cap, 512);
+    SEPPIA_TEST_EQ(deeper_pressure.updated_ceiling, 512);
+}
+
 }  // namespace
 
 int main() {
@@ -1238,5 +1274,6 @@ int main() {
     test_repacked_mxfp4_cache_probe_before_space_check();
     test_sparse_safetensors_footprint_and_mtp_qscale();
     test_gguf_vision_probe_and_mmproj_metadata();
+    test_prefill_chunk_ceiling_invariants();
     return 0;
 }
