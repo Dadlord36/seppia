@@ -87,7 +87,9 @@ void validate_prompt_images(const Prompt& prompt, bool has_vision, int tile_px) 
 }
 
 std::string derive_model_id(std::string_view family, edit::Kind edit_kind) {
-    const std::string base = (family == "qwen4") ? "qwen4-35b-a3b" : "inkling-2-mini";
+    const std::string base = family == "qwen4" ? "qwen4-35b-a3b"
+                             : family == "nemochonk" ? "nemochonk-nano-95b-a7b"
+                                                     : "inkling-2-mini";
     if (edit_kind == edit::Kind::ablation || edit_kind == edit::Kind::combined) {
         return base + "-abliterated";
     }
@@ -108,10 +110,12 @@ class LiveEngine final : public Engine {
 #endif
 
         register_builtin_models();
+        const models::DetectedModel detected = models::detect_model(resolved.options.model_path);
+        const bool enable_spec = detected.family != models::ArchFamily::nemochonk &&
+                                 resolved.profile.drafter != draft::Kind::none;
         models::RuntimeConfig cfg = make_runtime_config(
-            resolved, facts, resolved.options.use_pruned_unembed,
-            resolved.profile.drafter != draft::Kind::none);
-        cfg.model = models::detect_model(cfg.model_path).config;
+            resolved, facts, resolved.options.use_pruned_unembed, enable_spec);
+        cfg.model = detected.config;
         edit::Plan edit_plan = edit::load(resolved.options.edit, nullptr, cfg.model);
         runtime_ = models::open_model(cfg, std::move(edit_plan));
 
@@ -144,6 +148,11 @@ class LiveEngine final : public Engine {
                 drafter_kind = draft::Kind::none;
             }
         }
+        if (runtime_->family_name() == "nemochonk" && requested &&
+            *requested != draft::Kind::none) {
+            throw std::invalid_argument("nemochonk: drafters are not supported");
+        }
+        if (runtime_->family_name() == "nemochonk" && !requested) drafter_kind = draft::Kind::none;
         if (draft_settings.suffix_corpus_path.has_value() &&
             (drafter_kind == draft::Kind::dflash2 || drafter_kind == draft::Kind::dspark ||
              drafter_kind == draft::Kind::mtp)) {

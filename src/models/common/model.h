@@ -153,6 +153,7 @@ class ModelRuntime {
                                       CancelToken cancel,
                                       std::span<const int32_t> prompt_ids = {}) = 0;
 
+    virtual bool supports_device_checkpoint() const noexcept { return true; }
     virtual std::size_t checkpoint_bytes() const noexcept = 0;
     virtual std::size_t full_rows_bytes(int tokens) const noexcept = 0;
     virtual void save_device_checkpoint() = 0;

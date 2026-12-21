@@ -1,0 +1,10 @@
+[
+  {
+    "name": "hello",
+    "prompt": "Hello"
+  },
+  {
+    "name": "python_sum",
+    "prompt": "Write a short Python function that returns the sum of two numbers."
+  }
+]

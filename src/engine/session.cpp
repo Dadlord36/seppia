@@ -1,6 +1,7 @@
 #include "engine/session.h"
 
 #include "models/inkling2/inkling2.h"
+#include "models/nemochonk/model_runtime.h"
 #include "models/qwen4/qwen4.h"
 
 #include <mutex>
@@ -27,6 +28,7 @@ void register_builtin_models() {
     static std::once_flag once;
     std::call_once(once, [] {
         models::inkling2::register_family();
+        models::nemochonk::register_family();
         models::qwen4::register_family();
     });
 }
@@ -102,7 +104,7 @@ void Session::wait_pending_park() {
 }
 
 bool Session::park_checkpoint(bool warmed_prefix, uint64_t protected_id) {
-    if (store_ == nullptr || !has_checkpoint_) return false;
+    if (store_ == nullptr || !has_checkpoint_ || !runtime_.supports_device_checkpoint()) return false;
     if (checkpoint_parked_ && !warmed_prefix) {
         wait_pending_park();
         return true;
@@ -134,7 +136,7 @@ bool Session::park_checkpoint(bool warmed_prefix, uint64_t protected_id) {
 
 void Session::park_checkpoint_async() {
     if (store_ == nullptr || !has_checkpoint_ || checkpoint_parked_ ||
-        !runtime_.supports_async_park()) {
+        !runtime_.supports_device_checkpoint() || !runtime_.supports_async_park()) {
         return;
     }
     const int n = static_cast<int>(checkpoint_ids_.size());
@@ -202,7 +204,7 @@ Session::PrefillOutcome Session::prepare_and_prefill(
         std::equal(tokens_in_state_.begin(), tokens_in_state_.end(), ids.begin());
 
     const bool can_checkpoint =
-        !can_extend && has_checkpoint_ && !checkpoint_ids_.empty() &&
+        runtime_.supports_device_checkpoint() && !can_extend && has_checkpoint_ && !checkpoint_ids_.empty() &&
         checkpoint_ids_.size() <= n &&
         std::equal(checkpoint_ids_.begin(), checkpoint_ids_.end(), ids.begin());
 
@@ -230,7 +232,7 @@ Session::PrefillOutcome Session::prepare_and_prefill(
     }
 
     std::optional<tier::PrefixMatch> parked_match;
-    if (store_ != nullptr) {
+    if (store_ != nullptr && runtime_.supports_device_checkpoint()) {
         const int min_tokens = std::max(min_park_tokens_, static_cast<int>(live_matched) + 1);
         parked_match = store_->find_prefix(ids, min_tokens);
         if (parked_match.has_value()) miss_parked = parked_match->matched_tokens;
@@ -375,6 +377,7 @@ Session::PrefillOutcome Session::prepare_and_prefill(
         };
 
         auto save_checkpoint_at = [&](std::size_t ckpt_len) {
+            if (!runtime_.supports_device_checkpoint()) return;
             if (has_checkpoint_ && !checkpoint_parked_) {
                 (void)park_checkpoint();
             }

@@ -11,8 +11,9 @@ namespace {
 
 using Command = int (*)(int, char**);
 
-constexpr std::array<std::pair<std::string_view, Command>, 7> k_commands{{
+constexpr std::array<std::pair<std::string_view, Command>, 8> k_commands{{
     {"serve", seppia::cli::serve},
+    {"nemo-chonk", seppia::cli::nemo_chonk},
     {"bench", seppia::cli::bench},
     {"ppl", seppia::cli::ppl},
     {"validate", seppia::cli::validate},
@@ -38,6 +39,7 @@ int main(int argc, char** argv) {
     std::fprintf(is_help ? stdout : stderr,
                  "usage: seppia <command> [MODEL] [options]\n\n"
                  "  serve         OpenAI-compatible HTTP/SSE server + seppia chat UI\n"
+                 "  nemo-chonk    run native NemoChonk .strata inference\n"
                  "  warmup        park an agent prompt prefix (OpenCode) in the NVMe KV cache\n"
                  "  suffix-build  build a Tier-2 suffix corpus from OpenCode / Claude Code history\n"
                  "  bench         throughput and llm-serving-bench v3.3 benchmark\n"

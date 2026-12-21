@@ -550,6 +550,22 @@ if(SEPPIA_ENABLE_CUDA)
     seppia_kernels_control
   )
 
+  seppia_static_library(seppia_model_nemochonk
+    src/models/nemochonk/model_runtime.cpp
+    src/models/nemochonk/runtime.cpp
+    src/models/nemochonk/runtime_kernels.cu
+  )
+  target_link_libraries(seppia_model_nemochonk PUBLIC
+    seppia_model_nemochonk_host
+    seppia_strata_host
+    seppia_kernels_blas
+    seppia_kernels_norm
+    seppia_kernels_head
+    seppia_core_cuda
+    seppia_text
+    CUDA::cublasLt
+  )
+
   seppia_static_library(seppia_engine_cuda
     src/engine/live.cpp
     src/engine/session.cpp
@@ -563,6 +579,7 @@ if(SEPPIA_ENABLE_CUDA)
     seppia_models_common
     seppia_model_inkling2
     seppia_model_qwen4
+    seppia_model_nemochonk
   )
 
   if(SEPPIA_BUILD_CLI)
@@ -570,6 +587,7 @@ if(SEPPIA_ENABLE_CUDA)
       src/cli/bench.cpp
       src/cli/doctor.cpp
       src/cli/main.cpp
+      src/cli/nemochonk.cpp
       src/cli/ppl.cpp
       src/cli/serve.cpp
       src/cli/suffix_build.cpp
@@ -588,6 +606,7 @@ if(SEPPIA_ENABLE_CUDA)
       seppia_text
       seppia_image
       seppia_engine_cuda
+      seppia_model_nemochonk
     )
     if(WIN32)
       target_sources(seppia PRIVATE src/cli/seppia.manifest)
