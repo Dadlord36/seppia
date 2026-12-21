@@ -2426,17 +2426,16 @@ void Qwen4Runtime::run_moe_and_combine(nn::Ctx& c, const LayerWeights& lw,
     const bool spill_staged_prefill =
         use_spill_moe && state_->active_spill_prefill != nullptr &&
         state_->active_spill_prefill->is_staged();
+    const int decode_limit = kernels::moe::decode_chunk_limit(lw.moe.experts, shape);
     const bool can_s8tc =
-        !is_prefill && tokens <= kernels::moe::k_s8tc_max_decode_m &&
-        kernels::moe::supports_fused_s8tc_decode(lw.moe.experts, tokens, shape);
+        !is_prefill && kernels::moe::supports_fused_s8tc_decode(lw.moe.experts, tokens, shape);
     const bool can_nvfp4 =
-        !is_prefill && tokens <= kernels::moe::k_nvfp4_max_decode_m &&
-        kernels::moe::supports_nvfp4_bf16tc_decode(lw.moe.experts, tokens, shape);
+        !is_prefill && kernels::moe::supports_nvfp4_bf16tc_decode(lw.moe.experts, tokens, shape);
     const bool use_prefill_moe =
         use_spill_moe
             ? (is_prefill && (spill_staged_prefill || c.is_measuring() ||
                               tokens > k_spill_max_decode_rows))
-            : should_use_prefill_moe(is_prefill, tokens, can_s8tc, can_nvfp4, cache.active(),
+            : should_use_prefill_moe(is_prefill, tokens, decode_limit, cache.active(),
                                      cache.live_slots, cache.fetch_scratch_slots, shape.experts,
                                      shape.top_k);
     const bool piggyback_gate =
@@ -2469,7 +2468,9 @@ void Qwen4Runtime::run_moe_and_combine(nn::Ctx& c, const LayerWeights& lw,
             (cache.is_backed() || use_spill_moe) ? c.alloc<int32_t>(tokens, shape.top_k) : top_idx;
         top_wts = c.alloc<float>(tokens, shape.top_k);
         if (!fused_s8tc && !use_sh9 && (!fused_nvfp4 || fused_nvfp4_combine)) {
-            up_act = c.alloc<__nv_bfloat16>(tokens * shape.top_k, shape.inter);
+            if (fused_nvfp4_combine) {
+                up_act = c.alloc<__nv_bfloat16>(tokens * shape.top_k, shape.inter);
+            }
             moe_acc = c.alloc<float>(tokens, hidden);
         }
     }
@@ -2481,61 +2482,61 @@ void Qwen4Runtime::run_moe_and_combine(nn::Ctx& c, const LayerWeights& lw,
                      prepare_shared_x(c, x,
                                       {&lw.moe.shared_gate, &lw.moe.shared_up,
                                        piggyback_gate ? nullptr : &lw.moe.shared_gate_inp}));
-    auto run_shared = [&]() {
+    auto run_shared = [&](nn::Ctx& sc) {
         const bool q8_x = q8_x_shared;
         if (!piggyback_gate) {
-            run_linear_bf16_prepared(c, lw.moe.shared_gate_inp, x, shared_gate, q8_x);
+            run_linear_bf16_prepared(sc, lw.moe.shared_gate_inp, x, shared_gate, q8_x);
         }
         bool gate_q8_ready = false;
         const int gate_q8_slot = 1;
         nn::Tensor<__nv_bfloat16> gate_buf{nullptr, tokens, lw.moe.shared_gate.rows};
         if (shared_pair_mx) {
-            gate_buf = c.alloc<__nv_bfloat16>(tokens, lw.moe.shared_gate.rows);
-            auto mws_sc = c.scope();
-            const auto mws = alloc_mx_mma_ws(c, lw.moe.shared_gate.rows, lw.moe.shared_gate.cols,
+            gate_buf = sc.alloc<__nv_bfloat16>(tokens, lw.moe.shared_gate.rows);
+            auto mws_sc = sc.scope();
+            const auto mws = alloc_mx_mma_ws(sc, lw.moe.shared_gate.rows, lw.moe.shared_gate.cols,
                                              tokens, cfg_.facts, true);
-            if (!c.is_measuring()) {
+            if (!sc.is_measuring()) {
                 kernels::dense::mx_mma_gate_up_bf16(x.data, tokens, lw.moe.shared_gate,
                                                     lw.moe.shared_up, gate_buf.data, cfg_.facts,
-                                                    cfg_.profile.precision.paths, c.stream, mws);
+                                                    cfg_.profile.precision.paths, sc.stream, mws);
             }
         } else if (shared_pair_fp8) {
-            gate_buf = c.alloc<__nv_bfloat16>(tokens, lw.moe.shared_gate.rows);
-            auto fws_sc = c.scope();
-            const auto fws = alloc_fp8_a16_ws(c, lw.moe.shared_gate.rows, lw.moe.shared_gate.cols,
+            gate_buf = sc.alloc<__nv_bfloat16>(tokens, lw.moe.shared_gate.rows);
+            auto fws_sc = sc.scope();
+            const auto fws = alloc_fp8_a16_ws(sc, lw.moe.shared_gate.rows, lw.moe.shared_gate.cols,
                                               tokens, cfg_.facts, true);
-            if (!c.is_measuring()) {
+            if (!sc.is_measuring()) {
                 kernels::dense::fp8_a16_swiglu_bf16(
                     x.data, tokens, lw.moe.shared_gate, lw.moe.shared_up, gate_buf.data,
                     lw.moe.shared_gate.rows, fws, cfg_.facts, cfg_.profile.precision.paths,
-                    c.stream);
+                    sc.stream);
             }
         } else if ((q8_x || kernels::dense::is_native_format(lw.moe.shared_gate.format)) &&
                    kernels::dense::supports_gemv_swiglu(lw.moe.shared_gate, lw.moe.shared_up,
                                                         tokens)) {
             gate_q8_ready = shared_down_q8 && shared_swiglu_q8;
-            if (!gate_q8_ready) gate_buf = c.alloc<__nv_bfloat16>(tokens, lw.moe.shared_gate.rows);
-            if (!c.is_measuring()) {
+            if (!gate_q8_ready) gate_buf = sc.alloc<__nv_bfloat16>(tokens, lw.moe.shared_gate.rows);
+            if (!sc.is_measuring()) {
                 (void)kernels::dense::gemv_swiglu_bf16_prepared(
                     x.data, tokens, x.cols, lw.moe.shared_gate, lw.moe.shared_up, gate_buf.data,
-                    cfg_.facts, cfg_.profile.precision.paths, c.stream, 0,
+                    cfg_.facts, cfg_.profile.precision.paths, sc.stream, 0,
                     gate_q8_ready ? gate_q8_slot : -1);
             }
         } else {
             const nn::QuantAct qx_sh =
                 (tokens > kernels::dense::k_max_decode_m)
-                    ? nn::prepare_quant_act(c, x, {&lw.moe.shared_gate, &lw.moe.shared_up},
+                    ? nn::prepare_quant_act(sc, x, {&lw.moe.shared_gate, &lw.moe.shared_up},
                                             cfg_.facts, cfg_.profile.precision.paths)
                     : nn::QuantAct{};
-            gate_buf = run_linear_bf16_prepared(c, lw.moe.shared_gate, x, q8_x, &qx_sh);
-            auto up_sc = c.scope();
-            auto up_buf = run_linear_bf16_prepared(c, lw.moe.shared_up, x, q8_x, &qx_sh);
-            if (!c.is_measuring()) {
+            gate_buf = run_linear_bf16_prepared(sc, lw.moe.shared_gate, x, q8_x, &qx_sh);
+            auto up_sc = sc.scope();
+            auto up_buf = run_linear_bf16_prepared(sc, lw.moe.shared_up, x, q8_x, &qx_sh);
+            if (!sc.is_measuring()) {
                 kernels::norm::swiglu_split(gate_buf.data, up_buf.data, gate_buf.data,
-                                            gate_buf.numel(), c.stream);
+                                            gate_buf.numel(), sc.stream);
             }
         }
-        run_linear_bf16_prepared(c, lw.moe.shared_down, gate_buf, shared_out, gate_q8_ready,
+        run_linear_bf16_prepared(sc, lw.moe.shared_down, gate_buf, shared_out, gate_q8_ready,
                                  nullptr, gate_q8_slot);
     };
 
@@ -2553,32 +2554,45 @@ void Qwen4Runtime::run_moe_and_combine(nn::Ctx& c, const LayerWeights& lw,
         auto sh9_ws =
             use_sh9 ? c.alloc_ws(kernels::moe::s8tc_decode_scratch_bytes(tokens, shape, sh_spec.inter()))
                     : nn::Workspace{};
+        const bool fork_shared = !use_sh9 && static_cast<bool>(state_->aux_stream);
+        nn::Workspace shared_ws{};
+        if (fork_shared) {
+            nn::Ctx sh_m = nn::Ctx::measure();
+            run_shared(sh_m);
+            shared_ws = c.alloc_ws(std::max<std::size_t>(sh_m.peak_bytes, 256));
+        }
+        const kernels::moe::Workspace mws{state_->moe_scratch, state_->moe_scratch_bytes,
+                                          state_->moe_counters, state_->moe_counter_bytes};
+        const nn::MoE moe{lw.moe.experts, lw.moe.router_w, nullptr, &cfg_.facts,
+                          &cfg_.profile.precision.paths, shape};
         if (c.is_measuring()) {
-            if (!use_sh9) run_shared();
+            if (!use_sh9 && !fork_shared) run_shared(c);
+            if (!use_exl3_v2 && !use_sh9 && !fused_s8tc && !fused_nvfp4) {
+                auto dec_sc = c.scope();
+                moe.decode_chunked(c, x, nullptr, nullptr, nullptr, mws);
+            }
             if (cache.is_backed() && weights_->moe_cache.floor_slots < shape.experts &&
                 !moe_cache_fits_decode(true, weights_->moe_cache.floor_slots,
                                        cache.fetch_scratch_slots, shape.experts, tokens,
                                        shape.top_k)) {
                 auto prefill_sc = c.scope();
                 auto moe_bf16 = c.alloc<__nv_bfloat16>(tokens, hidden);
-                const nn::MoE moe{lw.moe.experts, lw.moe.router_w, nullptr, &cfg_.facts,
-                                  &cfg_.profile.precision.paths, shape};
                 moe.prefill(c, x, nullptr, moe_bf16, {}, &cache, RouterScore::softmax);
             }
             return;
         }
         constexpr std::size_t k_early_fork_min_l2_bytes = std::size_t{32} << 20;
         const bool early_aux_fork = cfg_.facts.l2_bytes >= k_early_fork_min_l2_bytes;
-        const bool fork_shared = !use_sh9 && static_cast<bool>(state_->aux_stream);
+        auto launch_forked_shared = [&]() {
+            state_->fork_event.wait(state_->aux_stream.get());
+            nn::Ctx aux_ctx =
+                nn::Ctx::over(shared_ws.data, shared_ws.bytes, state_->aux_stream.get());
+            run_shared(aux_ctx);
+            state_->join_event.record(state_->aux_stream.get());
+        };
         if (fork_shared) {
             state_->fork_event.record(main_stream);
-            if (early_aux_fork) {
-                state_->fork_event.wait(state_->aux_stream.get());
-                c.stream = state_->aux_stream.get();
-                run_shared();
-                state_->join_event.record(state_->aux_stream.get());
-                c.stream = main_stream;
-            }
+            if (early_aux_fork) launch_forked_shared();
         }
         const kernels::dense::Workspace rws{state_->router_scratch, state_->router_scratch_bytes,
                                             state_->router_counters, state_->router_counter_bytes};
@@ -2607,8 +2621,6 @@ void Qwen4Runtime::run_moe_and_combine(nn::Ctx& c, const LayerWeights& lw,
         const auto* x_u16 = reinterpret_cast<const uint16_t*>(x.data);
         const float* moe_slots_f32 = nullptr;
         const auto mpol = nn::moe_policy(cfg_.facts, cfg_.profile.precision.paths);
-        const kernels::moe::Workspace mws{state_->moe_scratch, state_->moe_scratch_bytes,
-                                          state_->moe_counters, state_->moe_counter_bytes};
         const bool fused_nvfp4_hc_write =
             fused_nvfp4_combine && next_norm_w == nullptr && cvec_dir == nullptr &&
             hc_count == k_hc_count && shared_out.cols == hidden && shared_gate.cols == 1;
@@ -2650,27 +2662,7 @@ void Qwen4Runtime::run_moe_and_combine(nn::Ctx& c, const LayerWeights& lw,
                 x_u16, tokens, exec_idx, top_wts.data, lw.moe.experts, mws, mpol, c.stream, shape,
                 nullptr);
         } else {
-            auto* act_u16 = reinterpret_cast<uint16_t*>(up_act.data);
-            if (use_spill_moe && tokens > kernels::moe::k_max_decode_m) {
-                for (int r0 = 0; r0 < tokens; r0 += kernels::moe::k_max_decode_m) {
-                    const int chunk_m = std::min(kernels::moe::k_max_decode_m, tokens - r0);
-                    const std::size_t p_off =
-                        static_cast<std::size_t>(r0) * static_cast<std::size_t>(shape.top_k);
-                    kernels::moe::up(x_u16 + static_cast<std::size_t>(r0) * shape.hidden, chunk_m,
-                                     exec_idx + p_off, lw.moe.experts,
-                                     act_u16 + p_off * shape.inter, mpol, c.stream, shape, nullptr,
-                                     &mws);
-                    kernels::moe::down(act_u16 + p_off * shape.inter, chunk_m, exec_idx + p_off,
-                                       top_wts.data + p_off, lw.moe.experts, nullptr, nullptr,
-                                       moe_acc.data + static_cast<std::size_t>(r0) * shape.hidden,
-                                       nullptr, mws, mpol, c.stream, shape);
-                }
-            } else {
-                kernels::moe::up(x_u16, tokens, exec_idx, lw.moe.experts, act_u16, mpol, c.stream,
-                                 shape, nullptr, &mws);
-                kernels::moe::down(act_u16, tokens, exec_idx, top_wts.data, lw.moe.experts, nullptr,
-                                   nullptr, moe_acc.data, nullptr, mws, mpol, c.stream, shape);
-            }
+            moe.decode_chunked(c, x, exec_idx, top_wts.data, moe_acc.data, mws);
             if (use_spill_moe) {
                 weights_->spill_moe->record_layer_merge(lw.moe.spill_index, tokens, top_idx.data,
                                                         top_wts.data, moe_acc.data, false, nullptr,
@@ -2679,16 +2671,10 @@ void Qwen4Runtime::run_moe_and_combine(nn::Ctx& c, const LayerWeights& lw,
         }
         if (!use_sh9) {
             if (fork_shared) {
-                if (!early_aux_fork) {
-                    state_->fork_event.wait(state_->aux_stream.get());
-                    c.stream = state_->aux_stream.get();
-                    run_shared();
-                    state_->join_event.record(state_->aux_stream.get());
-                    c.stream = main_stream;
-                }
+                if (!early_aux_fork) launch_forked_shared();
                 state_->join_event.wait(main_stream);
             } else {
-                run_shared();
+                run_shared(c);
             }
         }
         if (fused_nvfp4_hc_write) {
@@ -2718,7 +2704,7 @@ void Qwen4Runtime::run_moe_and_combine(nn::Ctx& c, const LayerWeights& lw,
         return;
     }
 
-    run_shared();
+    run_shared(c);
 
     const nn::MoE moe{lw.moe.experts, lw.moe.router_w, nullptr, &cfg_.facts,
                       &cfg_.profile.precision.paths, shape};

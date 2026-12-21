@@ -1279,12 +1279,10 @@ void test_spilled_moe_decode_routing_sweep() {
         for (int fetch_scratch : {8, 64}) {
             const bool active = live_slots < k_exp || fetch_scratch > 0;
             for (int tokens : {1, 8, 16, 20, 24, 32, 48}) {
-                for (bool fast_wide : {false, true}) {
-                    const bool can_s8tc = fast_wide && tokens <= 32;
-                    const bool can_nvfp4 = !fast_wide && tokens <= 32;
+                for (int decode_limit : {8, 32}) {
                     const bool use_prefill = q4::should_use_prefill_moe(
-                        false, tokens, can_s8tc, can_nvfp4, active, live_slots, fetch_scratch,
-                        k_exp, k_tk);
+                        false, tokens, decode_limit, active, live_slots, fetch_scratch, k_exp,
+                        k_tk);
                     if (!use_prefill) {
                         SEPPIA_TEST_CHECK(!active || live_slots >= k_exp ||
                                           tokens * k_tk <= live_slots + fetch_scratch);
@@ -1293,17 +1291,17 @@ void test_spilled_moe_decode_routing_sweep() {
                         SEPPIA_TEST_EQ(use_prefill, tokens > 8);
                     }
                     if (live_slots == k_exp) {
-                        SEPPIA_TEST_EQ(use_prefill, tokens > 32);
+                        SEPPIA_TEST_EQ(use_prefill, tokens > decode_limit);
                     }
                 }
             }
         }
     }
-    SEPPIA_TEST_CHECK(q4::should_use_prefill_moe(true, 1, true, true, false, 256, 0, k_exp, k_tk));
-    SEPPIA_TEST_CHECK(!q4::should_use_prefill_moe(false, 16, true, false, false, 256, 0, k_exp, k_tk));
-    SEPPIA_TEST_CHECK(q4::should_use_prefill_moe(false, 16, true, false, true, 19, 64, k_exp, k_tk));
-    SEPPIA_TEST_CHECK(q4::should_use_prefill_moe(false, 32, false, true, true, 191, 64, k_exp, k_tk));
-    SEPPIA_TEST_CHECK(!q4::should_use_prefill_moe(false, 32, false, true, true, 192, 64, k_exp, k_tk));
+    SEPPIA_TEST_CHECK(q4::should_use_prefill_moe(true, 1, 32, false, 256, 0, k_exp, k_tk));
+    SEPPIA_TEST_CHECK(!q4::should_use_prefill_moe(false, 16, 32, false, 256, 0, k_exp, k_tk));
+    SEPPIA_TEST_CHECK(q4::should_use_prefill_moe(false, 16, 32, true, 19, 64, k_exp, k_tk));
+    SEPPIA_TEST_CHECK(q4::should_use_prefill_moe(false, 32, 32, true, 191, 64, k_exp, k_tk));
+    SEPPIA_TEST_CHECK(!q4::should_use_prefill_moe(false, 32, 32, true, 192, 64, k_exp, k_tk));
 }
 
 void test_qwen4_mtp_window_and_batch_keys() {
