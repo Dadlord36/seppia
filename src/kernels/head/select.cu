@@ -3,6 +3,7 @@
 #include "kernels/head/head_device.cuh"
 
 #include <algorithm>
+#include <cmath>
 #include <cstdint>
 
 namespace seppia::kernels::head {
@@ -43,32 +44,32 @@ argmax_single_cta_kernel(const float* __restrict__ logits, int vocab, int64_t st
 }
 
 __device__ __forceinline__ void finalize_part_argmax(int r, int b, int parts, float bv, int bi,
-                                                     FastReduce& red,
-                                                     SelectPartials* __restrict__ part,
+                                                     FastReduce& red, SelectPartialsView part,
                                                      uint32_t* __restrict__ done,
                                                      int32_t* __restrict__ out) {
     fast_argmax(bv, bi, red);
+    float* pv = part.v + static_cast<std::size_t>(r) * k_fast_parts;
+    int32_t* pi = part.i + static_cast<std::size_t>(r) * k_fast_parts;
     if (threadIdx.x == 0) {
-        part->v[r][b] = bv;
-        part->i[r][b] = bi;
+        __stcg(&pv[b], bv);
+        __stcg(&pi[b], bi);
     }
     if (!finish_nparts(&done[r], parts, red)) return;
     bv = -CUDART_INF_F;
     bi = INT_MAX;
     if (threadIdx.x < parts) {
-        bv = const_cast<volatile float&>(part->v[r][threadIdx.x]);
-        bi = const_cast<volatile int32_t&>(part->i[r][threadIdx.x]);
+        bv = __ldcg(&pv[threadIdx.x]);
+        bi = __ldcg(&pi[threadIdx.x]);
     }
     fast_argmax(bv, bi, red);
     if (threadIdx.x == 0) {
         out[r] = bi == INT_MAX ? 0 : bi;
-        done[r] = 0u;
     }
 }
 
 __global__ void __launch_bounds__(k_fast)
 argmax_fast_kernel(const float* __restrict__ logits, int vocab, int64_t stride, int parts,
-                   SelectPartials* __restrict__ part, uint32_t* __restrict__ done,
+                   SelectPartialsView part, uint32_t* __restrict__ done,
                    int32_t* __restrict__ out) {
     __shared__ FastReduce red;
     const int r = blockIdx.y;
@@ -86,7 +87,7 @@ template <SelectScore k_score>
 __global__ void __launch_bounds__(k_fast)
 select_gumbel_kernel(const float* __restrict__ in, int vocab, int64_t stride, int parts,
                      float softcap, float inv_softcap, float inv_t, unsigned long long seed,
-                     unsigned long long counter, SelectPartials* __restrict__ part,
+                     unsigned long long counter, SelectPartialsView part,
                      uint32_t* __restrict__ done, int32_t* __restrict__ out,
                      const uint32_t* __restrict__ thr) {
     __shared__ FastReduce red;
@@ -170,6 +171,7 @@ residual_kernel(const float* __restrict__ p, const float* __restrict__ draft_log
         int acc = 0;
         for (; acc < n; ++acc) {
             const int d = drafts[acc];
+            if (d < 0 || d >= vocab) break;
             const float pd = p[static_cast<std::size_t>(acc) * vocab + d];
             const float lhs = Dist ? __fmul_rn(u[acc], q_of(draft_logits, draft_stride, acc, d,
                                                             temperature, qstats))
@@ -263,6 +265,7 @@ residual_sparse_kernel(const float* __restrict__ p, int vocab,
         int acc = 0;
         for (; acc < n; ++acc) {
             const int32_t d = drafts[acc];
+            if (d < 0 || d >= vocab) break;
             const float pd = p[static_cast<std::size_t>(acc) * vocab + d];
             const int32_t* s_ids = sparse_ids + static_cast<std::size_t>(acc) * sparse_stride;
             const float* s_probs = sparse_probs + static_cast<std::size_t>(acc) * sparse_stride;
@@ -400,6 +403,21 @@ __device__ __forceinline__ int32_t sample_cdf_topk(const int32_t* ids, const flo
     return ids[last_nz];
 }
 
+__device__ __forceinline__ int32_t sample_cdf_topk_f64(const int32_t* ids, const double* probs,
+                                                       int k, double u) {
+    double cdf = 0.0;
+    int last_nz = 0;
+    for (int i = 0; i < k; ++i) {
+        const double p = probs[i];
+        if (p > 0.0) {
+            last_nz = i;
+            cdf += p;
+            if (cdf > u) return ids[i];
+        }
+    }
+    return ids[last_nz];
+}
+
 __global__ void __launch_bounds__(32)
 sample_topk_kernel(const int32_t* __restrict__ topk_ids, const float* __restrict__ topk_vals,
                    int rows, int top_k, float temperature, float top_p, float min_p, float softcap,
@@ -427,7 +445,7 @@ verify_accept_topk_kernel(const int32_t* __restrict__ topk_ids,
                           unsigned long long seed, unsigned long long counter,
                           AcceptResult* __restrict__ out) {
     __shared__ float probs[k_max_pruned_topk];
-    __shared__ float resid[k_max_pruned_topk];
+    __shared__ double resid[k_max_pruned_topk];
     if (threadIdx.x != 0) return;
     const int n = min(m - 1, (count_dev != nullptr) ? min(max(*count_dev, 0), n_cap) : n_cap);
     const bool use_sparse = (sparse_ids != nullptr && sparse_probs != nullptr && sparse_k > 0);
@@ -491,32 +509,32 @@ verify_accept_topk_kernel(const int32_t* __restrict__ topk_ids,
     if (acc == n) {
         compute_sorted_topk_probs(vals, top_k, temperature, top_p, min_p, softcap, probs);
     }
-    float rsum = 0.0f;
+    double rsum = 0.0;
     if (acc < n) {
         const int32_t* s_ids = sparse_ids + static_cast<std::size_t>(acc) * sparse_stride;
         const float* s_probs = sparse_probs + static_cast<std::size_t>(acc) * sparse_stride;
         for (int k = 0; k < top_k; ++k) {
             const int32_t tok = ids[k];
-            float qx = 0.0f;
+            double qx = 0.0;
             for (int j = 0; j < sparse_k; ++j) {
-                if (s_ids[j] == tok) qx += s_probs[j];
+                if (s_ids[j] == tok) qx += static_cast<double>(s_probs[j]);
             }
-            const float w = fmaxf(__fsub_rn(probs[k], qx), 0.0f);
+            const double w = fmax(static_cast<double>(probs[k]) - qx, 0.0);
             resid[k] = w;
             rsum += w;
         }
     }
-    if (rsum > 0.0f && rsum == rsum) {
-        const float inv_r = 1.0f / rsum;
+    if (rsum > 0.0 && rsum == rsum) {
+        const double inv_r = 1.0 / rsum;
         for (int k = 0; k < top_k; ++k) resid[k] *= inv_r;
     } else {
-        for (int k = 0; k < top_k; ++k) resid[k] = probs[k];
+        for (int k = 0; k < top_k; ++k) resid[k] = static_cast<double>(probs[k]);
     }
-    const float u_res =
-        static_cast<float>(random_bits(seed, counter + 1ULL, 0x544F504Bu, 0u)) *
-        (1.0f / 16777216.0f);
+    const double u_res =
+        static_cast<double>(random64(seed, counter + 1ULL, 0x544F504Bu, 0u) >> 11) *
+        (1.0 / 9007199254740992.0);
     out->accepted = acc;
-    out->next = sample_cdf_topk(ids, resid, top_k, u_res);
+    out->next = sample_cdf_topk_f64(ids, resid, top_k, u_res);
 }
 
 __global__ void __launch_bounds__(32)
@@ -534,10 +552,10 @@ verify_accept_tree_greedy_kernel(const int32_t* __restrict__ target_argmax,
         const int32_t pred = target_argmax[cur];
         emitted_out[accepted] = pred;
         int next_c = -1;
-        uint32_t cm = static_cast<uint32_t>(tree_spec->child_mask[cur]);
-        while (cm != 0u) {
-            const int c = __ffs(static_cast<int>(cm)) - 1;
-            cm &= (cm - 1u);
+        uint64_t cm = tree_spec->child_mask[cur] & prefix_bitmask_u64(n_nodes);
+        while (cm != 0ULL) {
+            const int c = __ffsll(static_cast<long long>(cm)) - 1;
+            cm &= (cm - 1ULL);
             if (c > cur && c < n_nodes && tree_spec->tokens[c] == pred) {
                 next_c = c;
                 break;
@@ -581,10 +599,10 @@ verify_accept_tree_topk_kernel(const int32_t* __restrict__ topk_ids,
         const int32_t pred = sample_cdf_topk(ids, probs, top_k, u);
         emitted_out[accepted] = pred;
         int next_c = -1;
-        uint32_t cm = static_cast<uint32_t>(tree_spec->child_mask[cur]);
-        while (cm != 0u) {
-            const int c = __ffs(static_cast<int>(cm)) - 1;
-            cm &= (cm - 1u);
+        uint64_t cm = tree_spec->child_mask[cur] & prefix_bitmask_u64(n_nodes);
+        while (cm != 0ULL) {
+            const int c = __ffsll(static_cast<long long>(cm)) - 1;
+            cm &= (cm - 1ULL);
             if (c > cur && c < n_nodes && tree_spec->tokens[c] == pred) {
                 next_c = c;
                 break;
@@ -630,8 +648,8 @@ void argmax(const float* logits, int rows, int vocab, int64_t logits_stride_elem
                  "head::argmax: logits must be 16-byte aligned");
     SEPPIA_CHECK((logits_stride_elems % 4) == 0,
                  "head::argmax: logits_stride_elems must be a multiple of 4");
-    if (rows <= k_fast_max_rows) {
-        const WorkspaceView wv = bind_workspace(ws, rows);
+    if (rows <= k_split_fast_max_rows) {
+        const WorkspaceView wv = bind_workspace_view(ws, rows);
         const int parts = fast_parts_for(rows);
         argmax_fast_kernel<<<dim3(static_cast<unsigned>(parts), static_cast<unsigned>(rows)),
                              k_fast, 0, stream>>>(
@@ -654,7 +672,7 @@ void uniform(int n, SamplerRng& rng, float* out, Stream stream) {
 void verify_accept_greedy(const int32_t* target_argmax, int m, const draft::Proposal& proposal,
                           AcceptResult* out, Stream stream) {
     SEPPIA_CHECK(m >= 1 && m <= k_fast_max_rows,
-                 "head::verify_accept_greedy: m must be in 1..8");
+                 "head::verify_accept_greedy: m must be in 1..64");
     SEPPIA_CHECK(target_argmax != nullptr && out != nullptr,
                  "head::verify_accept_greedy: null pointer");
     const int n_cap =
@@ -672,7 +690,7 @@ void verify_accept(const float* target_logits, int m, int vocab, int64_t target_
                    const draft::Proposal& proposal, const SamplingParams& params, SamplerRng& rng,
                    const VerifyScratch& scratch, AcceptResult* out, const Workspace& ws,
                    Stream stream) {
-    SEPPIA_CHECK(m >= 1 && m <= k_fast_max_rows, "head::verify_accept: m must be in 1..8");
+    SEPPIA_CHECK(m >= 1 && m <= k_fast_max_rows, "head::verify_accept: m must be in 1..64");
     SEPPIA_CHECK(vocab > 0 && target_stride_elems >= vocab, "head::verify_accept: invalid vocab");
     SEPPIA_CHECK(target_logits != nullptr && out != nullptr, "head::verify_accept: null pointer");
     SEPPIA_CHECK((reinterpret_cast<std::uintptr_t>(target_logits) & 15u) == 0,
@@ -680,7 +698,7 @@ void verify_accept(const float* target_logits, int m, int vocab, int64_t target_
     SEPPIA_CHECK((target_stride_elems % 4) == 0,
                  "head::verify_accept: target_stride_elems must be a multiple of 4");
 
-    const WorkspaceView wv = bind_workspace(ws, m);
+    const WorkspaceView wv = bind_workspace_view(ws, m);
     const int n_cap =
         proposal.max_tokens > 0 ? std::min(m - 1, proposal.max_tokens) : (m - 1);
     if (n_cap > 0) {
@@ -689,9 +707,9 @@ void verify_accept(const float* target_logits, int m, int vocab, int64_t target_
     }
 
     if (params.temperature <= 0.0f || scratch.forced_target_dev != nullptr) {
-        argmax(target_logits, m, vocab, target_stride_elems, wv.verify->target_argmax, ws, stream);
+        argmax(target_logits, m, vocab, target_stride_elems, wv.verify.target_argmax, ws, stream);
         const int32_t* tgt = scratch.forced_target_dev != nullptr ? scratch.forced_target_dev
-                                                                  : wv.verify->target_argmax;
+                                                                  : wv.verify.target_argmax;
         greedy_accept_kernel<<<1, 1, 0, stream>>>(tgt, proposal.tokens_dev, proposal.count_dev,
                                                   n_cap, out);
         CUDA_CHECK(cudaGetLastError());
@@ -705,7 +723,7 @@ void verify_accept(const float* target_logits, int m, int vocab, int64_t target_
 
     sampling_probs(target_logits, m, vocab, target_stride_elems, params, scratch.probs_f32, ws,
                    stream);
-    if (n_cap > 0) uniform(n_cap, rng, wv.verify->uniforms, stream);
+    if (n_cap > 0) uniform(n_cap, rng, wv.verify.uniforms, stream);
 
     const unsigned blocks = static_cast<unsigned>(residual_blocks(vocab));
     const bool use_sparse = (proposal.sparse_ids_dev != nullptr &&
@@ -718,7 +736,7 @@ void verify_accept(const float* target_logits, int m, int vocab, int64_t target_
         residual_sparse_kernel<<<blocks, k_res_threads, 0, stream>>>(
             scratch.probs_f32, vocab, proposal.tokens_dev, proposal.count_dev, n_cap,
             proposal.sparse_ids_dev, proposal.sparse_probs_dev, proposal.sparse_stride_elems,
-            proposal.sparse_k_elems, wv.verify->uniforms, wv.verify->residual_ws,
+            proposal.sparse_k_elems, wv.verify.uniforms, wv.verify.residual_ws,
             scratch.resid_f32, out);
     } else if (proposal.mode == draft::Mode::distribution) {
         if (n_cap > 0) {
@@ -731,22 +749,22 @@ void verify_accept(const float* target_logits, int m, int vocab, int64_t target_
         const float* qstats = scratch.draft_qstats_f32;
         if (qstats == nullptr && n_cap > 0) {
             launch_qstats(proposal.logits_dev, n_cap, vocab, proposal.logits_stride_elems,
-                          params.temperature, wv, wv.verify->qstats, stream);
-            qstats = wv.verify->qstats;
+                          params.temperature, wv, wv.verify.qstats, stream);
+            qstats = wv.verify.qstats;
         }
         residual_kernel<true><<<blocks, k_res_threads, 0, stream>>>(
             scratch.probs_f32, proposal.logits_dev, vocab, proposal.logits_stride_elems,
             proposal.tokens_dev, proposal.count_dev, n_cap, params.temperature, qstats,
-            wv.verify->uniforms, wv.verify->residual_ws, scratch.resid_f32, out);
+            wv.verify.uniforms, wv.verify.residual_ws, scratch.resid_f32, out);
     } else {
         residual_kernel<false><<<blocks, k_res_threads, 0, stream>>>(
             scratch.probs_f32, nullptr, vocab, 0, proposal.tokens_dev, proposal.count_dev, n_cap,
-            0.0f, nullptr, wv.verify->uniforms, wv.verify->residual_ws, scratch.resid_f32, out);
+            0.0f, nullptr, wv.verify.uniforms, wv.verify.residual_ws, scratch.resid_f32, out);
     }
     CUDA_CHECK(cudaGetLastError());
 
     residual_fallback_kernel<<<blocks, k_res_threads, 0, stream>>>(
-        scratch.probs_f32, vocab, wv.verify->residual_ws, scratch.resid_f32, out);
+        scratch.probs_f32, vocab, wv.verify.residual_ws, scratch.resid_f32, out);
     CUDA_CHECK(cudaGetLastError());
 
     select_gumbel_kernel<SelectScore::gumbel_prob>
@@ -825,6 +843,23 @@ void verify_accept_tree_greedy(const int32_t* target_argmax, const TreeSpec* tre
     CUDA_CHECK(cudaGetLastError());
 }
 
+__global__ void __launch_bounds__(256, 4)
+apply_logit_softcap_kernel(float* __restrict__ logits, std::size_t elems, float scale,
+                           float softcap) {
+    const std::size_t idx =
+        static_cast<std::size_t>(blockIdx.x) * 256u + static_cast<std::size_t>(threadIdx.x);
+    const std::size_t stride = static_cast<std::size_t>(gridDim.x) * 256u;
+    if (softcap > 0.0f) {
+        for (std::size_t i = idx; i < elems; i += stride) {
+            logits[i] = softcap * tanhf(logits[i] * scale);
+        }
+    } else {
+        for (std::size_t i = idx; i < elems; i += stride) {
+            logits[i] *= scale;
+        }
+    }
+}
+
 void verify_accept_tree_topk(const int32_t* topk_ids, const float* topk_vals, int top_k,
                              const TreeSpec* tree_spec, const SamplingParams& params,
                              uint64_t rng_seed, uint64_t rng_counter, AcceptResult* accept_out,
@@ -836,6 +871,21 @@ void verify_accept_tree_topk(const int32_t* topk_ids, const float* topk_vals, in
     verify_accept_tree_topk_kernel<<<1, 32, 0, stream>>>(
         topk_ids, topk_vals, top_k, tree_spec, params.temperature, params.top_p, params.min_p,
         params.softcap, rng_seed, rng_counter, accept_out, commit_out, emitted_out);
+    CUDA_CHECK(cudaGetLastError());
+}
+
+void apply_logit_softcap(float* logits, std::size_t elems, float output_multiplier, float softcap,
+                         Stream stream) {
+    if (elems == 0) return;
+    const bool has_cap = softcap > 0.0f;
+    if (!has_cap && output_multiplier == 1.0f) return;
+    SEPPIA_CHECK(logits != nullptr, "head::apply_logit_softcap: null pointer");
+    SEPPIA_CHECK(std::isfinite(output_multiplier) && std::isfinite(softcap) && softcap >= 0.0f,
+                 "head::apply_logit_softcap: invalid scale or softcap");
+    const float scale = has_cap ? (output_multiplier / softcap) : output_multiplier;
+    const std::size_t blocks = std::min<std::size_t>((elems + 255u) / 256u, 4096u);
+    apply_logit_softcap_kernel<<<static_cast<unsigned>(blocks), 256u, 0, stream>>>(
+        logits, elems, scale, has_cap ? softcap : 0.0f);
     CUDA_CHECK(cudaGetLastError());
 }
 

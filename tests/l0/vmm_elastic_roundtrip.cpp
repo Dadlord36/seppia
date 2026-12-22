@@ -1,0 +1,937 @@
+#include "l0_common.h"
+
+#include "core/arena.h"
+#include "core/cuda_check.h"
+#include "core/graph.h"
+#include "core/heap.h"
+#include "core/memory.h"
+#include "core/perf.h"
+#include "core/vmm.h"
+#include "kernels/attn/gqa_qsa.h"
+#include "kernels/common/slot_input.h"
+#include "kernels/moe/cache.h"
+#include "kernels/rope/rope.h"
+#include "models/common/elastic_vmm.h"
+#include "models/inkling2/internal.h"
+#include "seppia/kv.h"
+
+#include <cuda_bf16.h>
+#include <cuda_runtime.h>
+
+#include <algorithm>
+#include <array>
+#include <cmath>
+#include <cstddef>
+#include <cstdint>
+#include <cstdio>
+#include <cstring>
+#include <limits>
+#include <stdexcept>
+#include <vector>
+
+namespace {
+
+using namespace seppia;
+using namespace seppia::test::l0;
+
+constexpr std::size_t k_mib = std::size_t{1} << 20;
+
+void test_elastic_vmm_roundtrip_and_oom_rollback(const GpuContext& ctx, bool skip_oom_inject) {
+    if (!cuda::vmm_supported()) return;
+
+    constexpr int k_kv_layers = 4;
+    constexpr int k_kv_planes = k_kv_layers * 2;
+    constexpr int k_init_pages = 16;
+    constexpr int k_grow_pages = 128;
+    constexpr int k_max_pages = 256;
+    constexpr std::size_t k_page_stride = 256 * std::size_t{1024};
+
+    constexpr int k_moe_layers = 4;
+    constexpr int k_moe_experts = 64;
+    constexpr int k_moe_max_slots = 64;
+    constexpr std::size_t k_moe_slot_stride = 256 * std::size_t{1024};
+
+    std::array<cuda::Heap, k_kv_planes> kv_heaps;
+    std::vector<model::KvVmmPlane> kv_planes;
+    kv_planes.reserve(k_kv_planes);
+    for (int i = 0; i < k_kv_planes; ++i) {
+        kv_heaps[static_cast<std::size_t>(i)].reserve(static_cast<std::size_t>(k_max_pages) *
+                                                      k_page_stride);
+        const std::size_t gran =
+            std::max<std::size_t>(kv_heaps[static_cast<std::size_t>(i)].granularity_bytes(),
+                                  2 * k_mib);
+        kv_heaps[static_cast<std::size_t>(i)].grow(
+            static_cast<std::size_t>(k_init_pages) * k_page_stride, gran);
+        kv_planes.push_back(model::KvVmmPlane{
+            .heap = &kv_heaps[static_cast<std::size_t>(i)],
+            .base = kv_heaps[static_cast<std::size_t>(i)].base(),
+            .page_stride_bytes = k_page_stride,
+            .chunk_bytes = gran,
+        });
+    }
+
+    const std::size_t table_bytes = kernels::moe::cache::bytes(k_moe_experts, k_moe_max_slots, 0);
+    std::vector<cuda::Arena> table_arenas;
+    std::vector<kernels::moe::cache::Table> tables(k_moe_layers);
+    model::MoeCacheBank bank{};
+    bank.max_slots = k_moe_max_slots;
+    bank.live_slots = k_moe_max_slots;
+    bank.floor_slots = 8;
+    bank.planes.reserve(k_moe_layers * 2);
+    bank.tables.reserve(k_moe_layers);
+    table_arenas.reserve(k_moe_layers);
+
+    for (int l = 0; l < k_moe_layers; ++l) {
+        table_arenas.emplace_back(table_bytes);
+        tables[static_cast<std::size_t>(l)] =
+            kernels::moe::cache::bind(table_arenas.back().data(), k_moe_experts, k_moe_max_slots, 0);
+        kernels::moe::cache::seed(tables[static_cast<std::size_t>(l)], ctx.stream.get());
+        bank.tables.push_back(&tables[static_cast<std::size_t>(l)]);
+        for (int p = 0; p < 2; ++p) {
+            model::MoeCachePlane mp{};
+            mp.stride_bytes = k_moe_slot_stride;
+            mp.fetch_scratch_slots = 0;
+            mp.max_slots = k_moe_max_slots;
+            const std::size_t total_b = static_cast<std::size_t>(k_moe_max_slots) * k_moe_slot_stride;
+            mp.heap.reserve(total_b);
+            mp.chunk_bytes = std::max<std::size_t>(mp.heap.granularity_bytes(), 2 * k_mib);
+            mp.heap.grow(total_b, mp.chunk_bytes);
+            bank.planes.push_back(std::move(mp));
+        }
+    }
+    ctx.sync();
+
+    std::size_t free_baseline = 0;
+    std::size_t total_vram = 0;
+    CUDA_CHECK(cudaMemGetInfo(&free_baseline, &total_vram));
+
+    cuda::VmmReservoir reservoir;
+
+    // Write sentinel into initial mapped page 0 and verify it survives grow/shrink/OOM rollback
+    const std::size_t sentinel_words = 1024;
+    std::vector<uint32_t> sentinel_p0(sentinel_words);
+    for (std::size_t i = 0; i < sentinel_words; ++i) {
+        sentinel_p0[i] = 0xCAFE0000u + static_cast<uint32_t>(i);
+    }
+    CUDA_CHECK(cudaMemcpyAsync(kv_planes[0].base, sentinel_p0.data(),
+                               sentinel_words * sizeof(uint32_t), cudaMemcpyHostToDevice,
+                               ctx.stream.get()));
+    ctx.sync();
+
+    // Force MoE cache shrink during grow by setting a tight vram_floor right below current free
+    const std::size_t tight_floor = free_baseline > (32 * k_mib) ? (free_baseline - 32 * k_mib) : 0;
+
+    model::ElasticVmmContext gctx{
+        .kv_planes = kv_planes,
+        .reservoir = &reservoir,
+        .moe_bank = &bank,
+        .spill_moe = nullptr,
+        .stream = ctx.stream.get(),
+        .aux_sync_stream = nullptr,
+        .vram_floor_bytes = tight_floor,
+        .grow_headroom_bytes = 64 * k_mib,
+        .init_mapped_pages = k_init_pages,
+        .max_pages = k_max_pages,
+        .current_mapped_pages = k_init_pages,
+        .is_initial_map = false,
+        .log_prefix = "l0_vmm",
+    };
+
+    const model::ElasticVmmResult gres = model::ElasticVmmController::grow(gctx, k_grow_pages);
+    SEPPIA_TEST_CHECK(!gres.oom_clamped);
+    SEPPIA_TEST_EQ(gres.mapped_pages, k_grow_pages);
+    SEPPIA_TEST_CHECK(bank.live_slots < bank.max_slots);
+    SEPPIA_TEST_EQ(reservoir.cached_bytes(), std::size_t{0});
+
+    // Touch highest newly mapped page (page 127) and verify sentinel roundtrip
+    std::vector<uint32_t> sentinel_hi(sentinel_words);
+    for (std::size_t i = 0; i < sentinel_words; ++i) {
+        sentinel_hi[i] = 0xBEEF0000u + static_cast<uint32_t>(i);
+    }
+    auto* hi_ptr = static_cast<std::byte*>(kv_planes[k_kv_planes - 1].base) +
+                   static_cast<std::size_t>(k_grow_pages - 1) * k_page_stride;
+    CUDA_CHECK(cudaMemcpyAsync(hi_ptr, sentinel_hi.data(), sentinel_words * sizeof(uint32_t),
+                               cudaMemcpyHostToDevice, ctx.stream.get()));
+    std::vector<uint32_t> got_hi(sentinel_words, 0);
+    CUDA_CHECK(cudaMemcpyAsync(got_hi.data(), hi_ptr, sentinel_words * sizeof(uint32_t),
+                               cudaMemcpyDeviceToHost, ctx.stream.get()));
+    ctx.sync();
+    SEPPIA_TEST_CHECK(got_hi == sentinel_hi);
+
+    // Shrink back to k_init_pages: MUST restore exact 64/64 (100%) MoE slots & leak 0 MiB VRAM!
+    gctx.current_mapped_pages = gres.mapped_pages;
+    const model::ElasticVmmResult sres = model::ElasticVmmController::shrink(gctx, k_init_pages);
+    SEPPIA_TEST_EQ(sres.mapped_pages, k_init_pages);
+    SEPPIA_TEST_EQ(bank.live_slots, k_moe_max_slots);
+    SEPPIA_TEST_EQ(reservoir.cached_bytes(), std::size_t{0});
+
+    std::size_t free_after_shrink = 0;
+    CUDA_CHECK(cudaMemGetInfo(&free_after_shrink, &total_vram));
+    const std::size_t leak_delta =
+        free_baseline > free_after_shrink ? (free_baseline - free_after_shrink) : 0;
+    SEPPIA_TEST_CHECK(leak_delta <= 4 * k_mib);
+
+    // Re-grow after shrink (simulating L1 flush -> large prompt) and verify page 127 is accessible
+    gctx.current_mapped_pages = k_init_pages;
+    const model::ElasticVmmResult gres2 = model::ElasticVmmController::grow(gctx, k_grow_pages);
+    SEPPIA_TEST_EQ(gres2.mapped_pages, k_grow_pages);
+    CUDA_CHECK(cudaMemcpyAsync(hi_ptr, sentinel_hi.data(), sentinel_words * sizeof(uint32_t),
+                               cudaMemcpyHostToDevice, ctx.stream.get()));
+    ctx.sync();
+
+    gctx.current_mapped_pages = gres2.mapped_pages;
+    const model::ElasticVmmResult sres2 = model::ElasticVmmController::shrink(gctx, k_init_pages);
+    SEPPIA_TEST_EQ(sres2.mapped_pages, k_init_pages);
+    SEPPIA_TEST_EQ(bank.live_slots, k_moe_max_slots);
+
+    if (!skip_oom_inject) {
+        cuda::Heap oom_heap;
+        const std::size_t huge_va = std::max<std::size_t>(total_vram * 2u, std::size_t{64} << 30);
+        oom_heap.reserve(huge_va);
+        const std::size_t oom_stride = std::size_t{1} << 30;
+        const int oom_target_pages = static_cast<int>(huge_va / oom_stride);
+        std::vector<model::KvVmmPlane> oom_planes = kv_planes;
+        oom_planes.push_back(model::KvVmmPlane{
+            .heap = &oom_heap,
+            .base = oom_heap.base(),
+            .page_stride_bytes = oom_stride,
+            .chunk_bytes = std::max<std::size_t>(oom_heap.granularity_bytes(), 2 * k_mib),
+        });
+
+        perf::EnginePerf ep;
+        {
+            perf::RequestScope scope(&ep);
+            scope.forward_notes_to_engine = true;
+            model::ElasticVmmContext octx = gctx;
+            octx.kv_planes = oom_planes;
+            octx.max_pages = oom_target_pages;
+            octx.current_mapped_pages = k_init_pages;
+            const model::ElasticVmmResult ores =
+                model::ElasticVmmController::grow(octx, oom_target_pages);
+            SEPPIA_TEST_CHECK(ores.oom_clamped);
+            SEPPIA_TEST_EQ(ores.mapped_pages, k_init_pages);
+            SEPPIA_TEST_EQ(bank.live_slots, k_moe_max_slots);
+            SEPPIA_TEST_EQ(reservoir.cached_bytes(), std::size_t{0});
+            for (int i = 0; i < k_kv_planes; ++i) {
+                SEPPIA_TEST_EQ(kv_heaps[static_cast<std::size_t>(i)].mapped_bytes(),
+                               math::align_up(static_cast<std::size_t>(k_init_pages) * k_page_stride,
+                                              kv_planes[static_cast<std::size_t>(i)].chunk_bytes));
+            }
+            SEPPIA_TEST_EQ(oom_heap.mapped_bytes(), std::size_t{0});
+        }
+        const auto notes = ep.snapshot_fallbacks();
+        bool saw_oom_note = false;
+        for (const auto& [tag, count] : notes) {
+            if (tag == "kv_grow_oom_clamped" && count > 0) saw_oom_note = true;
+        }
+        SEPPIA_TEST_CHECK(saw_oom_note);
+        oom_heap.release();
+    }
+
+    // Verify page 0 sentinel survived all grows, shrinks, and OOM rollback intact
+    std::vector<uint32_t> got_p0(sentinel_words, 0);
+    CUDA_CHECK(cudaMemcpyAsync(got_p0.data(), kv_planes[0].base, sentinel_words * sizeof(uint32_t),
+                               cudaMemcpyDeviceToHost, ctx.stream.get()));
+    ctx.sync();
+    SEPPIA_TEST_CHECK(got_p0 == sentinel_p0);
+
+    for (auto& h : kv_heaps) h.release();
+    for (auto& mp : bank.planes) mp.heap.release();
+}
+
+void test_fallback_heap_grow_and_zero(const GpuContext& ctx) {
+    constexpr std::size_t k_page_stride = std::size_t{256} << 10;
+    constexpr int k_init_pages = 8;
+    constexpr int k_max_pages = 16;
+    cuda::Heap fb = cuda::Heap::make_fallback();
+    fb.reserve(static_cast<std::size_t>(k_max_pages) * k_page_stride);
+    SEPPIA_TEST_CHECK(fb.is_fallback());
+    SEPPIA_TEST_EQ(fb.mapped_bytes(), std::size_t{0});
+
+    const std::size_t init_bytes = static_cast<std::size_t>(k_init_pages) * k_page_stride;
+    CUDA_CHECK(cudaMemsetAsync(fb.base(), 0xA5, static_cast<std::size_t>(k_max_pages) * k_page_stride,
+                               ctx.stream.get()));
+    ctx.sync();
+
+    std::vector<model::KvVmmPlane> planes{{&fb, fb.base(), k_page_stride, 0}};
+    const model::ElasticVmmContext ectx{
+        .kv_planes = planes,
+        .reservoir = nullptr,
+        .moe_bank = nullptr,
+        .spill_moe = nullptr,
+        .stream = ctx.stream.get(),
+        .aux_sync_stream = nullptr,
+        .vram_floor_bytes = 0,
+        .grow_headroom_bytes = 0,
+        .init_mapped_pages = k_init_pages,
+        .max_pages = k_max_pages,
+        .current_mapped_pages = 0,
+        .is_initial_map = true,
+        .log_prefix = "fallback_test",
+    };
+    const model::ElasticVmmResult res = model::ElasticVmmController::grow(ectx, k_init_pages);
+    ctx.sync();
+    SEPPIA_TEST_CHECK(!res.oom_clamped);
+    SEPPIA_TEST_EQ(res.mapped_pages, k_init_pages);
+    SEPPIA_TEST_EQ(fb.mapped_bytes(), init_bytes);
+
+    std::vector<uint8_t> host_buf(init_bytes, 0xFF);
+    CUDA_CHECK(cudaMemcpy(host_buf.data(), fb.base(), init_bytes, cudaMemcpyDeviceToHost));
+    for (uint8_t b : host_buf) {
+        SEPPIA_TEST_EQ(b, uint8_t{0});
+    }
+    fb.release();
+}
+
+void test_vmm_grow_elastic_partial_attach_oom_rollback(const GpuContext& ctx,
+                                                       bool skip_oom_inject) {
+    if (skip_oom_inject || !cuda::vmm_supported()) return;
+    std::size_t free_vram = 0;
+    std::size_t total_vram = 0;
+    CUDA_CHECK(cudaMemGetInfo(&free_vram, &total_vram));
+
+    cuda::Heap donor;
+    donor.reserve(16 * k_mib);
+    const std::size_t gran = std::max<std::size_t>(donor.granularity_bytes(), 2 * k_mib);
+    donor.grow(4 * gran, gran);
+    cuda::VmmReservoir reservoir(16 * gran);
+    const std::size_t freed = cuda::vmm_shrink_elastic(donor, gran, ctx.stream.get(), &reservoir);
+    SEPPIA_TEST_EQ(freed, 3 * gran);
+    SEPPIA_TEST_EQ(reservoir.cached_bytes(), 3 * gran);
+
+    cuda::Heap target;
+    const std::size_t huge_va =
+        math::align_up(std::max<std::size_t>(total_vram * 2u, std::size_t{64} << 30), gran);
+    target.reserve(huge_va);
+    target.grow(gran, gran);
+    SEPPIA_TEST_EQ(target.mapped_bytes(), gran);
+
+    bool threw = false;
+    try {
+        cuda::vmm_grow_elastic(target, huge_va, &reservoir, gran);
+    } catch (...) {
+        (void)cudaGetLastError();
+        threw = true;
+    }
+    SEPPIA_TEST_CHECK(threw);
+    SEPPIA_TEST_EQ(target.mapped_bytes(), gran);
+    target.release();
+    donor.release();
+}
+
+void test_inkling2_state_vmm_grow_and_shrink(const GpuContext& ctx, bool skip_oom_inject) {
+    if (!cuda::vmm_supported()) return;
+    auto st = models::inkling2::State::create(512000, kv::Format::int8, ctx.stream.get());
+    st->map_ctx(2048, ctx.stream.get());
+    SEPPIA_TEST_EQ(st->max_ctx_tokens, 2048);
+    const std::size_t mapped_init = st->k_heaps[0].mapped_bytes();
+    SEPPIA_TEST_CHECK(mapped_init > 0);
+    SEPPIA_TEST_EQ(st->k_heaps[0].used_bytes(), std::size_t{0});
+
+    st->map_ctx(65536, ctx.stream.get());
+    SEPPIA_TEST_EQ(st->max_ctx_tokens, 65536);
+    const std::size_t mapped_grown = st->k_heaps[0].mapped_bytes();
+    SEPPIA_TEST_CHECK(mapped_grown > mapped_init);
+
+    st->shrink_ctx(2048, ctx.stream.get());
+    SEPPIA_TEST_EQ(st->max_ctx_tokens, 2048);
+    SEPPIA_TEST_EQ(st->k_heaps[0].mapped_bytes(), mapped_init);
+
+    if (!skip_oom_inject) {
+        std::size_t free_vram = 0;
+        std::size_t total_vram = 0;
+        CUDA_CHECK(cudaMemGetInfo(&free_vram, &total_vram));
+        const std::size_t bytes_per_tok =
+            (kv::k_bytes(kv::Format::int8, 16) + kv::v_bytes(kv::Format::int8, 16)) *
+            static_cast<std::size_t>(models::inkling2::k_full_visits) / 16u;
+        const int huge_ctx = static_cast<int>(
+            math::align_up(std::min<std::size_t>((total_vram * 2u) / std::max<std::size_t>(bytes_per_tok, 1u),
+                                                 std::size_t{1} << 29),
+                           std::size_t{16}));
+        auto oom_st = models::inkling2::State::create(huge_ctx, kv::Format::int8, ctx.stream.get());
+        oom_st->map_ctx(2048, ctx.stream.get());
+        std::array<std::size_t, models::inkling2::k_full_visits> prev_k{};
+        std::array<std::size_t, models::inkling2::k_full_visits> prev_v{};
+        for (int i = 0; i < models::inkling2::k_full_visits; ++i) {
+            const auto idx = static_cast<std::size_t>(i);
+            prev_k[idx] = oom_st->k_heaps[idx].mapped_bytes();
+            prev_v[idx] = oom_st->v_heaps[idx].mapped_bytes();
+        }
+        bool threw = false;
+        try {
+            oom_st->map_ctx(huge_ctx, ctx.stream.get());
+        } catch (...) {
+            (void)cudaGetLastError();
+            threw = true;
+        }
+        SEPPIA_TEST_CHECK(threw);
+        SEPPIA_TEST_EQ(oom_st->max_ctx_tokens, 2048);
+        for (int i = 0; i < models::inkling2::k_full_visits; ++i) {
+            const auto idx = static_cast<std::size_t>(i);
+            SEPPIA_TEST_EQ(oom_st->k_heaps[idx].mapped_bytes(), prev_k[idx]);
+            SEPPIA_TEST_EQ(oom_st->v_heaps[idx].mapped_bytes(), prev_v[idx]);
+        }
+    }
+}
+
+void test_graphed_kv_replay_across_elastic_shrink_regrow(const GpuContext& ctx) {
+    if (!cuda::vmm_supported()) return;
+    namespace attn = seppia::kernels::attn;
+
+    const attn::GqaShape shape{16, 2, 256};
+    constexpr kv::Format k_fmt = kv::Format::fp8;
+    constexpr int k_init_pages = 8;
+    constexpr int k_grow_pages = 1024;
+    constexpr int k_max_pages = 2048;
+    constexpr int k_kv_len = 64;
+    constexpr int k_active_pages = k_kv_len / attn::k_kv_page_tokens;
+
+    const std::size_t k_stride =
+        attn::gqa_k_bytes(k_fmt, attn::k_kv_page_tokens, shape.kv_heads, shape.head_dim);
+    const std::size_t v_stride =
+        attn::gqa_v_bytes(k_fmt, attn::k_kv_page_tokens, shape.kv_heads, shape.head_dim);
+    const std::size_t aux_stride =
+        attn::gqa_aux_bytes(k_fmt, attn::k_kv_page_tokens, shape.kv_heads, shape.head_dim);
+
+    std::array<cuda::Heap, 3> kv_heaps;
+    const std::array<std::size_t, 3> strides = {k_stride, v_stride, aux_stride};
+    std::vector<model::KvVmmPlane> kv_planes;
+    kv_planes.reserve(3);
+    for (std::size_t i = 0; i < 3; ++i) {
+        const std::size_t gran =
+            std::max<std::size_t>(kv_heaps[i].granularity_bytes(), 2 * k_mib);
+        kv_heaps[i].reserve(std::max<std::size_t>(static_cast<std::size_t>(k_max_pages) * strides[i], gran));
+        kv_heaps[i].grow(static_cast<std::size_t>(k_init_pages) * strides[i], gran);
+        kv_planes.push_back(model::KvVmmPlane{
+            .heap = &kv_heaps[i],
+            .base = kv_heaps[i].base(),
+            .page_stride_bytes = strides[i],
+            .chunk_bytes = gran,
+        });
+    }
+
+    constexpr int k_moe_layers = 2;
+    constexpr int k_moe_experts = 64;
+    constexpr int k_moe_max_slots = 64;
+    constexpr std::size_t k_moe_slot_stride = 256 * std::size_t{1024};
+
+    const std::size_t table_bytes = kernels::moe::cache::bytes(k_moe_experts, k_moe_max_slots, 0);
+    std::vector<cuda::Arena> table_arenas;
+    std::vector<kernels::moe::cache::Table> tables(k_moe_layers);
+    model::MoeCacheBank bank{};
+    bank.max_slots = k_moe_max_slots;
+    bank.live_slots = k_moe_max_slots;
+    bank.floor_slots = 8;
+    for (int l = 0; l < k_moe_layers; ++l) {
+        table_arenas.emplace_back(table_bytes);
+        tables[static_cast<std::size_t>(l)] =
+            kernels::moe::cache::bind(table_arenas.back().data(), k_moe_experts, k_moe_max_slots, 0);
+        kernels::moe::cache::seed(tables[static_cast<std::size_t>(l)], ctx.stream.get());
+        bank.tables.push_back(&tables[static_cast<std::size_t>(l)]);
+        for (int p = 0; p < 2; ++p) {
+            model::MoeCachePlane mp{};
+            mp.stride_bytes = k_moe_slot_stride;
+            mp.max_slots = k_moe_max_slots;
+            const std::size_t total_b = static_cast<std::size_t>(k_moe_max_slots) * k_moe_slot_stride;
+            mp.heap.reserve(total_b);
+            mp.chunk_bytes = std::max<std::size_t>(mp.heap.granularity_bytes(), 2 * k_mib);
+            mp.heap.grow(total_b, mp.chunk_bytes);
+            bank.planes.push_back(std::move(mp));
+        }
+    }
+    ctx.sync();
+
+    Rng rng(0x68A9E123ULL);
+    auto make_bf16 = [&](std::size_t n) {
+        std::vector<__nv_bfloat16> v(n);
+        for (auto& x : v) x = __float2bfloat16_rn(static_cast<float>(0.3 * rng.normal()));
+        return v;
+    };
+    const auto h_k = make_bf16(static_cast<std::size_t>(k_kv_len * shape.kv_heads * shape.head_dim));
+    const auto h_v = make_bf16(static_cast<std::size_t>(k_kv_len * shape.kv_heads * shape.head_dim));
+    const auto h_q = make_bf16(static_cast<std::size_t>(shape.q_heads * shape.head_dim));
+
+    DeviceArray<__nv_bfloat16> d_k(h_k);
+    DeviceArray<__nv_bfloat16> d_v(h_v);
+    DeviceArray<__nv_bfloat16> d_q(h_q);
+
+    std::vector<int32_t> bt(k_max_pages, -1);
+    for (int p = 0; p < k_active_pages; ++p) bt[static_cast<std::size_t>(p)] = p;
+    DeviceArray<int32_t> d_bt(bt);
+
+    attn::GqaPackKvPaged pack{};
+    pack.format = k_fmt;
+    pack.k = d_k.get();
+    pack.v = d_v.get();
+    pack.tokens = k_kv_len;
+    pack.pos0 = 0;
+    pack.block_table = d_bt.get();
+    pack.max_pages = k_max_pages;
+    pack.k_cache = kv_planes[0].base;
+    pack.v_cache = kv_planes[1].base;
+    pack.aux_cache = kv_planes[2].base;
+    pack.k_page_stride_bytes = static_cast<int64_t>(k_stride);
+    pack.v_page_stride_bytes = static_cast<int64_t>(v_stride);
+    pack.aux_page_stride_bytes = static_cast<int64_t>(aux_stride);
+    pack.shape = shape;
+    attn::gqa_pack_kv_paged(pack, ctx.stream.get());
+    ctx.sync();
+
+    kernels::SlotInput slot{};
+    slot.slot_id = 0;
+    slot.seq_tokens = k_kv_len - 1;
+    slot.offset_rows = 0;
+    slot.draft_tokens = 0;
+    slot.new_logical_page = -1;
+    slot.new_page_id = -1;
+    DeviceArray<kernels::SlotInput> d_slot(std::vector<kernels::SlotInput>{slot});
+
+    const std::size_t out_elems = static_cast<std::size_t>(shape.q_heads * shape.head_dim);
+    DeviceArray<__nv_bfloat16> d_out(out_elems);
+    const std::size_t scratch_b = std::max<std::size_t>(attn::gqa_decode_paged_scratch_bytes(1, shape), 4096u);
+    DeviceArray<uint8_t> d_scratch(scratch_b);
+
+    const float scale = 1.0f / std::sqrt(static_cast<float>(shape.head_dim));
+    auto launch_decode = [&] {
+        attn::GqaDecodePaged args{};
+        args.q = d_q.get();
+        args.format = k_fmt;
+        args.k_cache = kv_planes[0].base;
+        args.v_cache = kv_planes[1].base;
+        args.aux_cache = kv_planes[2].base;
+        args.k_page_stride_bytes = static_cast<int64_t>(k_stride);
+        args.v_page_stride_bytes = static_cast<int64_t>(v_stride);
+        args.aux_page_stride_bytes = static_cast<int64_t>(aux_stride);
+        args.block_tables = d_bt.get();
+        args.max_pages_per_slot = k_max_pages;
+        args.slots_dev = d_slot.get();
+        args.bucket_slots = 1;
+        args.max_rows = 1;
+        args.scale = scale;
+        args.scratch = d_scratch.get();
+        args.scratch_bytes = scratch_b;
+        args.out = d_out.get();
+        args.shape = shape;
+        args.sms = ctx.facts.sms;
+        (void)attn::gqa_decode_paged(args, ctx.stream.get());
+    };
+
+    d_out.poison_nan(ctx.stream.get());
+    launch_decode();
+    ctx.sync();
+    const auto eager_baseline = d_out.download();
+
+    cuda::Graph graph;
+    graph.capture(ctx.stream.get(), launch_decode);
+    graph.instantiate(ctx.stream.get());
+
+    auto assert_graph_matches = [&](const char* phase) {
+        d_out.poison_nan(ctx.stream.get());
+        d_scratch.poison(0xA5, ctx.stream.get());
+        graph.launch(ctx.stream.get());
+        ctx.sync();
+        const auto got = d_out.download();
+        SEPPIA_TEST_EQ(
+            std::memcmp(got.data(), eager_baseline.data(), got.size() * sizeof(__nv_bfloat16)), 0);
+        std::printf("PASS graphed_kv_replay[%s] bit-identical\n", phase);
+    };
+
+    assert_graph_matches("before_shrink");
+
+    std::size_t free_vram = 0;
+    std::size_t total_vram = 0;
+    CUDA_CHECK(cudaMemGetInfo(&free_vram, &total_vram));
+    const std::size_t tight_floor = free_vram;
+
+    cuda::VmmReservoir reservoir;
+    model::ElasticVmmContext gctx{
+        .kv_planes = kv_planes,
+        .reservoir = &reservoir,
+        .moe_bank = &bank,
+        .spill_moe = nullptr,
+        .stream = ctx.stream.get(),
+        .aux_sync_stream = nullptr,
+        .vram_floor_bytes = tight_floor,
+        .grow_headroom_bytes = 32 * k_mib,
+        .init_mapped_pages = k_init_pages,
+        .max_pages = k_max_pages,
+        .current_mapped_pages = k_init_pages,
+        .is_initial_map = false,
+        .log_prefix = "l0_graph_vmm",
+    };
+
+    const auto gres = model::ElasticVmmController::grow(gctx, k_grow_pages);
+    SEPPIA_TEST_CHECK(!gres.oom_clamped);
+    SEPPIA_TEST_EQ(gres.mapped_pages, k_grow_pages);
+    SEPPIA_TEST_CHECK(bank.live_slots < bank.max_slots);
+    assert_graph_matches("while_shrunk");
+
+    gctx.current_mapped_pages = gres.mapped_pages;
+    const auto sres = model::ElasticVmmController::shrink(gctx, k_init_pages);
+    SEPPIA_TEST_EQ(sres.mapped_pages, k_init_pages);
+    SEPPIA_TEST_EQ(bank.live_slots, k_moe_max_slots);
+    assert_graph_matches("after_regrow");
+
+    graph.reset();
+    for (auto& h : kv_heaps) h.release();
+    for (auto& mp : bank.planes) mp.heap.release();
+}
+
+void test_graph_capture_oom_unwind_raii(const GpuContext& ctx, bool skip_oom_inject) {
+    constexpr int k_tokens = 4;
+    constexpr int k_q_heads = 4;
+    constexpr int k_kv_heads = 2;
+    constexpr int k_head_dim = 128;
+
+    Rng rng(0xC4970011ULL);
+    std::vector<__nv_bfloat16> h_q(static_cast<std::size_t>(k_tokens * k_q_heads * k_head_dim));
+    std::vector<__nv_bfloat16> h_k(static_cast<std::size_t>(k_tokens * k_kv_heads * k_head_dim));
+    for (auto& v : h_q) v = __float2bfloat16_rn(static_cast<float>(0.3 * rng.normal()));
+    for (auto& v : h_k) v = __float2bfloat16_rn(static_cast<float>(0.3 * rng.normal()));
+
+    DeviceArray<__nv_bfloat16> d_q(h_q);
+    DeviceArray<__nv_bfloat16> d_k(h_k);
+
+    auto launch_rope = [&] {
+        kernels::rope::Args args{};
+        args.q = d_q.get();
+        args.k = d_k.get();
+        args.tokens = k_tokens;
+        args.q_heads = k_q_heads;
+        args.kv_heads = k_kv_heads;
+        args.q_row_stride = k_q_heads * k_head_dim;
+        args.k_row_stride = k_kv_heads * k_head_dim;
+        args.pos_offset = 128;
+        args.params.theta = 1000000.0f;
+        args.params.head_dim = k_head_dim;
+        args.params.rotary_dim = k_head_dim;
+        kernels::rope::apply_neox(args, ctx.stream.get());
+    };
+
+    launch_rope();
+    ctx.sync();
+    const auto expected_q = d_q.download();
+    d_q.upload(h_q);
+    d_k.upload(h_k);
+
+    std::size_t free_before = 0;
+    std::size_t total_vram = 0;
+    CUDA_CHECK(cudaMemGetInfo(&free_before, &total_vram));
+    const std::size_t pinned_before = cuda::PinnedHost::total_pinned_bytes();
+
+    {
+        auto pinned_guard = cuda::try_pin(std::size_t{1} << 20);
+        cuda::Graph failing_graph;
+        bool threw = false;
+        try {
+            failing_graph.capture(ctx.stream.get(), [&] {
+                launch_rope();
+                if (!skip_oom_inject) {
+                    const std::size_t impossible = std::max<std::size_t>(total_vram * 4u, std::size_t{256} << 30);
+                    cuda::DeviceBuffer doomed(impossible);
+                    (void)doomed;
+                } else {
+                    throw std::runtime_error("simulated capture unwind");
+                }
+            });
+        } catch (const std::exception&) {
+            (void)cudaGetLastError();
+            threw = true;
+        }
+        SEPPIA_TEST_CHECK(threw);
+        SEPPIA_TEST_CHECK(!failing_graph.is_ready());
+        (void)pinned_guard;
+    }
+
+    SEPPIA_TEST_EQ(cuda::PinnedHost::total_pinned_bytes(), pinned_before);
+
+    cudaStreamCaptureStatus cap_status = cudaStreamCaptureStatusActive;
+    CUDA_CHECK(cudaStreamIsCapturing(ctx.stream.get(), &cap_status));
+    SEPPIA_TEST_CHECK(cap_status == cudaStreamCaptureStatusNone);
+    SEPPIA_TEST_EQ(static_cast<int>(cudaGetLastError()), static_cast<int>(cudaSuccess));
+
+    std::size_t free_after = 0;
+    CUDA_CHECK(cudaMemGetInfo(&free_after, &total_vram));
+    const std::size_t leak_delta = free_before > free_after ? (free_before - free_after) : 0;
+    SEPPIA_TEST_CHECK(leak_delta <= 4 * k_mib);
+
+    d_q.upload(h_q);
+    d_k.upload(h_k);
+    cuda::Graph recovery_graph;
+    recovery_graph.capture(ctx.stream.get(), launch_rope);
+    recovery_graph.instantiate(ctx.stream.get());
+    recovery_graph.launch(ctx.stream.get());
+    ctx.sync();
+    const auto recovered_q = d_q.download();
+    SEPPIA_TEST_EQ(
+        std::memcmp(recovered_q.data(), expected_q.data(), expected_q.size() * sizeof(__nv_bfloat16)),
+        0);
+    std::printf("PASS graph_capture_oom_unwind_raii (0 leaked handles, clean recovery)\n");
+}
+
+void test_long_ctx_512k_1m_rope_and_kv_offset_overflow(const GpuContext& ctx) {
+    namespace attn = seppia::kernels::attn;
+
+    {
+        const std::size_t bf16_1m_k = attn::gqa_k_bytes(kv::Format::bf16, 1048576, 8, 256);
+        const std::size_t expected_bf16_1m_k =
+            std::size_t{1048576} * std::size_t{8} * std::size_t{256} * sizeof(uint16_t);
+        SEPPIA_TEST_EQ(bf16_1m_k, expected_bf16_1m_k);
+        SEPPIA_TEST_CHECK(bf16_1m_k > static_cast<std::size_t>((std::numeric_limits<int32_t>::max)()));
+
+        const std::size_t fp8_1m_k = attn::gqa_k_bytes(kv::Format::fp8, 1048576, 8, 256);
+        const std::size_t expected_fp8_1m_k =
+            std::size_t{1048576} * std::size_t{8} * std::size_t{256};
+        SEPPIA_TEST_EQ(fp8_1m_k, expected_fp8_1m_k);
+        SEPPIA_TEST_CHECK(fp8_1m_k >= (std::size_t{2} << 30));
+    }
+
+    {
+        constexpr int k_tokens = 4;
+        constexpr int k_q_heads = 2;
+        constexpr int k_kv_heads = 2;
+        constexpr int k_head_dim = 128;
+        constexpr int k_rotary_dim = 128;
+        constexpr float k_theta = 1000000.0f;
+        constexpr std::array<int64_t, 4> k_long_positions = {262144, 524287, 524288, 1048575};
+
+        Rng rng(0x51201024ULL);
+        std::vector<__nv_bfloat16> h_q(static_cast<std::size_t>(k_tokens * k_q_heads * k_head_dim));
+        std::vector<__nv_bfloat16> h_k(static_cast<std::size_t>(k_tokens * k_kv_heads * k_head_dim));
+        for (auto& v : h_q) v = __float2bfloat16_rn(static_cast<float>(0.4 * rng.normal()));
+        for (auto& v : h_k) v = __float2bfloat16_rn(static_cast<float>(0.4 * rng.normal()));
+
+        for (int64_t pos0 : k_long_positions) {
+            DeviceArray<__nv_bfloat16> d_q(h_q);
+            DeviceArray<__nv_bfloat16> d_k(h_k);
+
+            kernels::rope::Args args{};
+            args.q = d_q.get();
+            args.k = d_k.get();
+            args.tokens = k_tokens;
+            args.q_heads = k_q_heads;
+            args.kv_heads = k_kv_heads;
+            args.q_row_stride = k_q_heads * k_head_dim;
+            args.k_row_stride = k_kv_heads * k_head_dim;
+            args.pos_offset = pos0;
+            args.params.theta = k_theta;
+            args.params.head_dim = k_head_dim;
+            args.params.rotary_dim = k_rotary_dim;
+            args.params.scale = 1.0f;
+            kernels::rope::apply_neox(args, ctx.stream.get());
+            ctx.sync();
+
+            const auto got_q = d_q.download();
+            double worst = 0.0;
+            const int half = k_rotary_dim / 2;
+            for (int t = 0; t < k_tokens; ++t) {
+                const double pos_f64 = static_cast<double>(pos0 + t);
+                for (int h = 0; h < k_q_heads; ++h) {
+                    const std::size_t base = static_cast<std::size_t>((t * k_q_heads + h) * k_head_dim);
+                    for (int i = 0; i < half; ++i) {
+                        const double inv_freq =
+                            std::pow(static_cast<double>(k_theta),
+                                     -static_cast<double>(2 * i) / static_cast<double>(k_rotary_dim));
+                        const double ang = pos_f64 * inv_freq;
+                        const double c = std::cos(ang);
+                        const double s = std::sin(ang);
+                        const double x0 = to_f64(h_q[base + static_cast<std::size_t>(i)]);
+                        const double x1 = to_f64(h_q[base + static_cast<std::size_t>(i + half)]);
+                        const double ref0 = x0 * c - x1 * s;
+                        const double ref1 = x0 * s + x1 * c;
+                        const double g0 = to_f64(got_q[base + static_cast<std::size_t>(i)]);
+                        const double g1 = to_f64(got_q[base + static_cast<std::size_t>(i + half)]);
+                        SEPPIA_TEST_CHECK(std::isfinite(g0) && std::isfinite(g1));
+                        worst = std::max(worst, std::fabs(g0 - ref0));
+                        worst = std::max(worst, std::fabs(g1 - ref1));
+                    }
+                }
+            }
+            SEPPIA_TEST_CHECK(worst < 0.05);
+        }
+
+        for (int64_t pos0 : {int64_t{524287}, int64_t{1048575}}) {
+            DeviceArray<__nv_bfloat16> d_q(h_q);
+            DeviceArray<__nv_bfloat16> d_k(h_k);
+            kernels::rope::Args args{};
+            args.q = d_q.get();
+            args.k = d_k.get();
+            args.tokens = k_tokens;
+            args.q_heads = k_q_heads;
+            args.kv_heads = k_kv_heads;
+            args.q_row_stride = k_q_heads * k_head_dim;
+            args.k_row_stride = k_kv_heads * k_head_dim;
+            args.pos_offset = pos0;
+            args.params.theta = k_theta;
+            args.params.head_dim = k_head_dim;
+            args.params.rotary_dim = k_rotary_dim;
+            args.params.scale = 4.0f;
+            args.params.orig_max_pos = 32768;
+            args.params.yarn_beta_fast = 32.0f;
+            args.params.yarn_beta_slow = 1.0f;
+            args.params.yarn_attn_scale = 1.1f;
+            kernels::rope::apply_interleaved(args, ctx.stream.get());
+            ctx.sync();
+
+            const auto got_q = d_q.download();
+            constexpr double k_two_pi = 6.283185307179586476925286766559;
+            const double log_theta = std::log(static_cast<double>(k_theta));
+            const int half = k_rotary_dim / 2;
+            auto corr_dim = [&](double n_rot) {
+                return (static_cast<double>(k_rotary_dim) *
+                        std::log(32768.0 / (n_rot * k_two_pi))) /
+                       (2.0 * log_theta);
+            };
+            const double lo = std::max(0.0, std::floor(corr_dim(32.0)));
+            const double hi = std::min(static_cast<double>(half - 1), std::ceil(corr_dim(1.0)));
+            const double span = (hi > lo) ? (hi - lo) : 1e-3;
+            const double inv_scale = 1.0 / 4.0;
+            double worst = 0.0;
+            for (int t = 0; t < k_tokens; ++t) {
+                const double pos_f64 = static_cast<double>(pos0 + t);
+                for (int h = 0; h < k_q_heads; ++h) {
+                    const std::size_t base = static_cast<std::size_t>((t * k_q_heads + h) * k_head_dim);
+                    for (int i = 0; i < half; ++i) {
+                        const double base_inv =
+                            std::pow(static_cast<double>(k_theta),
+                                     -static_cast<double>(2 * i) / static_cast<double>(k_rotary_dim));
+                        const double ramp = 1.0 - std::clamp((static_cast<double>(i) - lo) / span, 0.0, 1.0);
+                        const double inv_freq = base_inv * (ramp * (1.0 - inv_scale) + inv_scale);
+                        const double ang = pos_f64 * inv_freq;
+                        const double ce = std::cos(ang) * 1.1;
+                        const double se = std::sin(ang) * 1.1;
+                        const double x0 = to_f64(h_q[base + static_cast<std::size_t>(2 * i)]);
+                        const double x1 = to_f64(h_q[base + static_cast<std::size_t>(2 * i + 1)]);
+                        const double g0 = to_f64(got_q[base + static_cast<std::size_t>(2 * i)]);
+                        const double g1 = to_f64(got_q[base + static_cast<std::size_t>(2 * i + 1)]);
+                        SEPPIA_TEST_CHECK(std::isfinite(g0) && std::isfinite(g1));
+                        worst = std::max(worst, std::fabs(g0 - (x0 * ce - x1 * se)));
+                        worst = std::max(worst, std::fabs(g1 - (x0 * se + x1 * ce)));
+                    }
+                }
+            }
+            SEPPIA_TEST_CHECK(worst < 0.05);
+        }
+        std::printf("PASS long_ctx_rope_512k_1m (neox + interleaved YaRN pos=262144..1048575 vs FP64 oracle)\n");
+    }
+
+    {
+        const attn::GqaShape shape{16, 2, 256};
+        constexpr kv::Format k_fmt = kv::Format::fp8;
+        constexpr int k_max_pages = 65536;
+        constexpr int k_phys_pages = 2;
+        const std::size_t k_stride =
+            attn::gqa_k_bytes(k_fmt, attn::k_kv_page_tokens, shape.kv_heads, shape.head_dim);
+        const std::size_t v_stride =
+            attn::gqa_v_bytes(k_fmt, attn::k_kv_page_tokens, shape.kv_heads, shape.head_dim);
+        const std::size_t aux_stride =
+            attn::gqa_aux_bytes(k_fmt, attn::k_kv_page_tokens, shape.kv_heads, shape.head_dim);
+
+        DeviceArray<uint8_t> d_k_cache(static_cast<std::size_t>(k_phys_pages) * k_stride);
+        DeviceArray<uint8_t> d_v_cache(static_cast<std::size_t>(k_phys_pages) * v_stride);
+        DeviceArray<uint8_t> d_aux_cache(static_cast<std::size_t>(k_phys_pages) * aux_stride);
+
+        std::vector<int32_t> bt(k_max_pages, 0);
+        bt[32768] = 1;
+        bt[65535] = 1;
+        DeviceArray<int32_t> d_bt(bt);
+
+        Rng rng(0x1048576ULL);
+        std::vector<__nv_bfloat16> h_kv(
+            static_cast<std::size_t>(attn::k_kv_page_tokens * shape.kv_heads * shape.head_dim));
+        for (auto& v : h_kv) v = __float2bfloat16_rn(static_cast<float>(0.25 * rng.normal()));
+        DeviceArray<__nv_bfloat16> d_kv(h_kv);
+
+        for (int64_t high_pos : {int64_t{0}, int64_t{524288}, int64_t{1048560}}) {
+            attn::GqaPackKvPaged pack{};
+            pack.format = k_fmt;
+            pack.k = d_kv.get();
+            pack.v = d_kv.get();
+            pack.tokens = attn::k_kv_page_tokens;
+            pack.pos0 = high_pos;
+            pack.block_table = d_bt.get();
+            pack.max_pages = k_max_pages;
+            pack.k_cache = d_k_cache.get();
+            pack.v_cache = d_v_cache.get();
+            pack.aux_cache = d_aux_cache.get();
+            pack.k_page_stride_bytes = static_cast<int64_t>(k_stride);
+            pack.v_page_stride_bytes = static_cast<int64_t>(v_stride);
+            pack.aux_page_stride_bytes = static_cast<int64_t>(aux_stride);
+            pack.shape = shape;
+            attn::gqa_pack_kv_paged(pack, ctx.stream.get());
+        }
+        ctx.sync();
+
+        const auto k_bytes_got = d_k_cache.download();
+        SEPPIA_TEST_EQ(
+            std::memcmp(k_bytes_got.data(), k_bytes_got.data() + k_stride, k_stride), 0);
+
+        std::vector<__nv_bfloat16> h_q(static_cast<std::size_t>(shape.q_heads * shape.head_dim));
+        for (auto& v : h_q) v = __float2bfloat16_rn(static_cast<float>(0.3 * rng.normal()));
+        DeviceArray<__nv_bfloat16> d_q(h_q);
+        DeviceArray<__nv_bfloat16> d_out(h_q.size());
+        const std::size_t scratch_b =
+            std::max<std::size_t>(attn::gqa_decode_paged_scratch_bytes(1, shape), 4096u);
+        DeviceArray<uint8_t> d_scratch(scratch_b);
+
+        for (int32_t seq_pos : {int32_t{524287}, int32_t{1048575}}) {
+            kernels::SlotInput slot{};
+            slot.slot_id = 0;
+            slot.seq_tokens = seq_pos;
+            slot.offset_rows = 0;
+            slot.draft_tokens = 0;
+            slot.new_logical_page = -1;
+            slot.new_page_id = -1;
+            DeviceArray<kernels::SlotInput> d_slot(std::vector<kernels::SlotInput>{slot});
+
+            d_out.poison_nan(ctx.stream.get());
+            attn::GqaDecodePaged args{};
+            args.q = d_q.get();
+            args.format = k_fmt;
+            args.k_cache = d_k_cache.get();
+            args.v_cache = d_v_cache.get();
+            args.aux_cache = d_aux_cache.get();
+            args.k_page_stride_bytes = static_cast<int64_t>(k_stride);
+            args.v_page_stride_bytes = static_cast<int64_t>(v_stride);
+            args.aux_page_stride_bytes = static_cast<int64_t>(aux_stride);
+            args.block_tables = d_bt.get();
+            args.max_pages_per_slot = k_max_pages;
+            args.slots_dev = d_slot.get();
+            args.bucket_slots = 1;
+            args.max_rows = 1;
+            args.scale = 1.0f / std::sqrt(static_cast<float>(shape.head_dim));
+            args.scratch = d_scratch.get();
+            args.scratch_bytes = scratch_b;
+            args.out = d_out.get();
+            args.shape = shape;
+            args.sms = ctx.facts.sms;
+            (void)attn::gqa_decode_paged(args, ctx.stream.get());
+            ctx.sync();
+
+            const auto got = d_out.download();
+            for (const auto& v : got) SEPPIA_TEST_CHECK(std::isfinite(to_f64(v)));
+        }
+        std::printf("PASS long_ctx_kv_paged_512k_1m (pos=524287,1048575, 0 overflow/NaN)\n");
+    }
+}
+
+}  // namespace
+
+int main(int argc, char** argv) {
+    bool fast_mode = false;
+    for (int i = 1; i < argc; ++i) {
+        if (std::strcmp(argv[i], "--fast") == 0) fast_mode = true;
+    }
+    if (skip_without_gpu()) return seppia::test::k_skip_code;
+    return seppia::test::run("vmm_elastic_roundtrip", [fast_mode] {
+        GpuContext ctx;
+        test_elastic_vmm_roundtrip_and_oom_rollback(ctx, fast_mode);
+        test_fallback_heap_grow_and_zero(ctx);
+        test_vmm_grow_elastic_partial_attach_oom_rollback(ctx, fast_mode);
+        test_inkling2_state_vmm_grow_and_shrink(ctx, fast_mode);
+        test_graphed_kv_replay_across_elastic_shrink_regrow(ctx);
+        test_graph_capture_oom_unwind_raii(ctx, fast_mode);
+        test_long_ctx_512k_1m_rope_and_kv_offset_overflow(ctx);
+        ctx.sync();
+    });
+}

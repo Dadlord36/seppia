@@ -1,0 +1,2430 @@
+#!/usr/bin/env python3
+"""Tier-3 Pairwise Real-Weights Pre-Tag GPU Gate for Seppia (v0.8.1+).
+
+Executes a strength-2 pairwise covering array over real checkpoints, verifies hard
+fast-path/memory/correctness floors, ratchets against a previous-tag JSON baseline,
+and writes a machine-readable release receipt JSON.
+
+Exit codes:
+  0 = PASS
+  1 = REGRESSION / GATE FAILURE
+  2 = ENV / CONFIG / MISSING-CHECKPOINT ERROR (fail closed)
+"""
+
+from __future__ import annotations
+
+import argparse
+import concurrent.futures
+import contextlib
+import datetime
+import fnmatch
+import glob
+import json
+import math
+import os
+import re
+import shutil
+import struct
+import subprocess
+import sys
+import tempfile
+import time
+import urllib.error
+import urllib.request
+from pathlib import Path
+from typing import Any
+
+ROOT = Path(__file__).resolve().parent.parent
+SCHEMA_VERSION = 1
+
+DEFAULT_RATCHET_POLICY: dict[str, float] = {
+    "min_prefill_ratio": 0.95,
+    "min_decode_ratio": 0.95,
+    "min_accept_delta": -0.15,
+    "min_reuse_pct": 95.0,
+    "max_dflash2_ws_mib": 64.0,
+    "max_vram_leak_mb": 0.0,
+    "max_fd_leak": 2,
+    "max_logit_kl": 0.001,
+    "max_truetok_drop": 0.0,
+}
+
+TIGHT_VRAM_ALLOWED_WARN_TAGS: frozenset[str] = frozenset(
+    {"auto_embed_host", "spill_mode_gpu_fallback"}
+)
+FORBIDDEN_BATCH_MTP_WARN_TAGS: frozenset[str] = frozenset(
+    {"mtp_q4_head_row_major", "mtp_slot_eager", "mtp_q4_head_oom", "dequant_fallback"}
+)
+CASE_ALLOWED_WARN_TAGS: dict[str, frozenset[str]] = {
+    "B1_tight_20g_qwen4": TIGHT_VRAM_ALLOWED_WARN_TAGS,
+    "B2_tight_12g_qwen4": TIGHT_VRAM_ALLOWED_WARN_TAGS,
+    "C2_batch_matrix_nemochonk": frozenset({"auto_embed_host"}),
+}
+
+CASE_SPECS: tuple[dict[str, Any], ...] = (
+    {
+        "id": "A1_kv_8bit_reuse",
+        "tiers": ("quick", "release"),
+        "required_slots": ("qwen4_iq4xs", "qwen4_dflash2"),
+        "description": "Qwen4 IQ4_XS + DFlash2 kv=int8 64K 2-turn prefix reuse",
+    },
+    {
+        "id": "A2_kv_fp8_reuse",
+        "tiers": ("release",),
+        "required_slots": ("qwen36_fp8_or_nvfp4",),
+        "optional_slots": ("qwen36_dflash2",),
+        "description": "Qwen3.6 FP8/NVFP4 kv=fp8 64K 2-turn prefix reuse",
+    },
+    {
+        "id": "A3_kv_seal2_1m",
+        "tiers": ("quick", "release"),
+        "required_slots": ("qwen4_iq4xs", "qwen4_dflash2"),
+        "description": "Qwen4 IQ4_XS + DFlash2 kv=seal2 1M kv-grow boot residency + 2-turn reuse",
+    },
+    {
+        "id": "A4_kv_seal4_seal42",
+        "tiers": ("release",),
+        "required_slots": ("qwen4_iq4xs",),
+        "description": "Qwen4 IQ4_XS kv=seal4 & kv=seal42 64K 2-turn reuse",
+    },
+    {
+        "id": "A5_kv_k8v4_tq4",
+        "tiers": ("release",),
+        "required_slots": ("inkling2_q4km",),
+        "description": "Inkling2-Mini kv=k8v4 & kv=tq4 32K 2-turn reuse",
+    },
+    {
+        "id": "B1_tight_20g_qwen4",
+        "tiers": ("quick", "release"),
+        "required_slots": ("qwen4_iq4xs", "qwen4_dflash2"),
+        "description": "Qwen4 IQ4_XS + DFlash2 --vram-budget 20gb slot floor >=200 & draft_ws <=64MiB",
+    },
+    {
+        "id": "B2_tight_12g_qwen4",
+        "tiers": ("release",),
+        "required_slots": ("qwen4_iq4xs", "qwen4_dflash2"),
+        "description": "Qwen4 IQ4_XS + DFlash2 --vram-budget 12gb slot floor >=100 & draft_ws <=64MiB",
+    },
+    {
+        "id": "B3_tight_12g_mistral5",
+        "tiers": ("release",),
+        "required_slots": ("mistral5_mxfp4", "mistral5_q4kxl"),
+        "description": "Mistral 5 95B MXFP4 (24GB hybrid, vision=off) & UD-Q4_K_XL (12GB auto, vision=off)",
+    },
+    {
+        "id": "C1_batch3_kvgrow_identity",
+        "tiers": ("quick", "release"),
+        "required_slots": ("qwen4_iq4xs", "qwen4_dflash2"),
+        "description": "seppia serve --max-batch 3 --kv-grow on slots==3 + check_serve_identity C=3",
+    },
+    {
+        "id": "C2_batch_matrix_nemochonk",
+        "tiers": ("pr", "release"),
+        "required_slots": ("mistral5_mxfp4",),
+        "optional_slots": ("mistral5_q4kxl",),
+        "description": "NemoChonk 95B seppia serve --max-batch 4 --kv-grow on C=1->C=2->C=4->C=2 batch+MTP matrix",
+    },
+    {
+        "id": "C3_batch_matrix_qwen",
+        "tiers": ("pr", "release"),
+        "required_slots": ("qwen4_iq4xs",),
+        "optional_slots": ("qwen36_fp8_or_nvfp4",),
+        "description": "Qwen4/Qwen3.6 seppia serve --max-batch 4 --kv-grow on C=1->C=2->C=4->C=2 batch+MTP matrix",
+    },
+    {
+        "id": "D1_quant_lora_ctrlvec",
+        "tiers": ("release",),
+        "required_slots": ("qwen36_fp8_or_nvfp4", "qwen4_iq4xs"),
+        "description": "Quantized dense --lora zero-delta/active + --control-vector zero-delta/active",
+    },
+    {
+        "id": "E1_mem_leak_and_quality",
+        "tiers": ("quick", "release"),
+        "required_slots": ("qwen4_iq4xs", "qwen4_dflash2"),
+        "description": "profile_mem 0 MiB VRAM leak + validate --compare-logits (+ optional truetok/nsys)",
+    },
+    {
+        "id": "Z1_zero_flag_defaults",
+        "tiers": ("quick", "release"),
+        "required_slots": ("qwen4_iq4xs",),
+        "optional_slots": ("qwen4_dflash2",),
+        "description": "Zero tuning flags: seppia plan --json == /v1/stats parity + decode/spec/l2_hints ON + 0 fallbacks",
+    },
+    {
+        "id": "L1_long_ctx_kv_grow",
+        "tiers": ("release",),
+        "required_slots": ("qwen4_iq4xs",),
+        "optional_slots": ("qwen4_dflash2",),
+        "description": "512K-700K kv-grow elastic shrink bound, spill hit floor, and full MoE regrow recovery",
+    },
+)
+
+ZERO_FLAG_FORBIDDEN_ARGS: frozenset[str] = frozenset(
+    {
+        "--quant",
+        "--ctx",
+        "--prefill-chunk",
+        "--vram-budget",
+        "--vram-reserve",
+        "--vram-reserve-mib",
+        "--moe-host-budget",
+        "--moe-host-mb",
+        "--kv-host-budget",
+        "--kv-grow",
+        "--spill-mode",
+        "--max-batch",
+        "--embed-host",
+        "--vision",
+        "--lm-head-q6",
+        "--draft-tokens",
+        "--draft-profile",
+        "--profile",
+    }
+)
+
+PERF_KV_RE = re.compile(r"([A-Za-z0-9_]+)=([^\s]+)")
+MOE_CACHE_RE = re.compile(r"moe-cache\s+(\d+)/(\d+)\s+slots")
+DFLASH2_WS_RE = re.compile(
+    r"draft_ws=([0-9.]+)\s*MiB(?:,\s*commit_ws=([0-9.]+)\s*MiB)?(?:,\s*scratch=([0-9.]+)\s*MiB)?(?:,\s*heap=([0-9.]+)\s*MiB)?"
+)
+LOGIT_KL_RE = re.compile(r"max_kl[=:\s]+([0-9.eE+-]+)")
+TRUETOK_SCORE_RE = re.compile(r"(?:score|overall|core)[=:\s]+([0-9.]+)")
+WARN_TAG_RE = re.compile(r"^([A-Za-z0-9_]+)\(")
+LAYER_IDX_RE = re.compile(r"\.layers\.(\d+)\.")
+VISION_PREFIX_SEGMENTS: frozenset[str] = frozenset(
+    {"visual", "vision_tower", "vision_model", "mm_projector", "multi_modal_projector"}
+)
+REMOTE_FS_TYPES: frozenset[str] = frozenset(
+    {"nfs", "nfs4", "cifs", "smb", "smb3", "smbfs", "ceph", "lustre", "glusterfs", "9p", "virtiofs", "fuse"}
+)
+RAM_FIT_HEADROOM = 0.85
+BACKING_TIER_RANK: dict[str, int] = {"ram": 0, "unknown": 1, "nvme_mmap": 2, "nfs_mmap": 3}
+SPLIT_GGUF_RE = re.compile(r"^(.*)-(\d{5})-of-(\d{5})\.gguf$", re.IGNORECASE)
+LEDGER_HEADER = (
+    "| Date (UTC) | Tag | SHA | GPU | Backing | Case / Model | Quant | "
+    "Prefill (tok/s) | Decode (tok/s) | TrueTok | Status |\n"
+    "| :--- | :--- | :--- | :--- | :--- | :--- | :--- | ---: | ---: | :--- | :--- |\n"
+)
+
+
+def _strip_suffix_float(raw: str, suffix: str) -> float | None:
+    s = raw[:-len(suffix)] if suffix and raw.endswith(suffix) else raw
+    try:
+        return float(s)
+    except ValueError:
+        return None
+
+
+def parse_perf_lines(stderr_text: str) -> dict[str, Any]:
+    """Parse canonical [seppia:perf] and [seppia:perf:warn] lines from stderr."""
+    records: list[dict[str, Any]] = []
+    warns: list[str] = []
+    for raw_line in stderr_text.splitlines():
+        line = raw_line.strip()
+        if "[seppia:perf:warn]" in line:
+            _, _, body = line.partition("[seppia:perf:warn]")
+            warns.append(body.strip())
+            continue
+        if "[seppia:perf]" not in line:
+            continue
+        _, _, body = line.partition("[seppia:perf]")
+        fields: dict[str, str] = {}
+        for k, v in PERF_KV_RE.findall(body):
+            fields[k] = v
+        reused = int(fields["reused"]) if fields.get("reused", "").isdigit() else 0
+        prefilled = int(fields["prefilled"]) if fields.get("prefilled", "").isdigit() else 0
+        generated = int(fields["generated"]) if fields.get("generated", "").isdigit() else 0
+        prompt_total = reused + prefilled
+        reused_pct = round(100.0 * reused / prompt_total, 2) if prompt_total > 0 else 0.0
+        prefill_s = _strip_suffix_float(fields.get("prefill", ""), "s") or 0.0
+        decode_s = _strip_suffix_float(fields.get("decode", ""), "s") or 0.0
+        ttft_s = _strip_suffix_float(fields.get("ttft", ""), "s") or 0.0
+        total_s = _strip_suffix_float(fields.get("total", ""), "s") or 0.0
+        accept = _strip_suffix_float(fields.get("accept", ""), "/rnd")
+        prefill_tok_s = round(prefilled / prefill_s, 2) if prefill_s > 0.0 and prefilled > 0 else 0.0
+        decode_tok_s = (
+            round(max(1, generated - 1) / decode_s, 2)
+            if decode_s > 0.0 and generated > 0
+            else 0.0
+        )
+        rec: dict[str, Any] = {
+            "decode_graph": fields.get("decode_graph", "N/A"),
+            "spec_graph": fields.get("spec_graph", "N/A"),
+            "mega_graph": fields.get("mega_graph", "N/A"),
+            "wide_suffix": fields.get("wide_suffix", "N/A"),
+            "batch_tree": fields.get("batch_tree", "N/A"),
+            "l2_hints": fields.get("l2_hints", "N/A"),
+            "l2_persist": fields.get("l2_persist", "N/A"),
+            "kv_format": fields.get("kv_format", ""),
+            "reuse_mode": fields.get("reuse", "none"),
+            "reused": reused,
+            "prefilled": prefilled,
+            "generated": generated,
+            "reused_pct": reused_pct,
+            "accept_rate": accept if accept is not None else 0.0,
+            "prefill_s": prefill_s,
+            "decode_s": decode_s,
+            "ttft_ms": round(ttft_s * 1000.0, 2),
+            "total_s": total_s,
+            "prefill_tok_s": prefill_tok_s,
+            "decode_tok_s": decode_tok_s,
+            "spill_mode": fields.get("spill_mode"),
+            "spill_hit_pct": _strip_suffix_float(fields.get("spill_hit", ""), "%"),
+            "cpu_misses": int(fields["cpu_misses"]) if fields.get("cpu_misses", "").isdigit() else None,
+            "promotions": int(fields["promotions"]) if fields.get("promotions", "").isdigit() else None,
+            "crossover_tokens": int(fields["m_cross"]) if fields.get("m_cross", "").isdigit() else None,
+        }
+        if "vram" in fields and "/" in fields["vram"]:
+            used_s, tot_s = fields["vram"].split("/", 1)
+            rec["vram_used_gib"] = _strip_suffix_float(used_s, "GiB")
+            rec["vram_total_gib"] = _strip_suffix_float(tot_s, "GiB")
+        records.append(rec)
+    return {"records": records, "perf_warns": warns}
+
+
+def parse_engine_telemetry(stderr_text: str) -> dict[str, Any]:
+    """Extract MoE cache resident slots and dflash2 workspace sizes from engine logs."""
+    out: dict[str, Any] = {}
+    moe_matches = MOE_CACHE_RE.findall(stderr_text)
+    if moe_matches:
+        res_s, tot_s = moe_matches[0]
+        out["moe_resident_slots"] = int(res_s)
+        out["moe_total_experts"] = int(tot_s)
+    ws_matches = DFLASH2_WS_RE.findall(stderr_text)
+    if ws_matches:
+        d_ws, c_ws, sc_ws, hp_ws = ws_matches[-1]
+        out["dflash2_draft_ws_mib"] = float(d_ws)
+        if c_ws:
+            out["dflash2_commit_ws_mib"] = float(c_ws)
+        if sc_ws:
+            out["dflash2_scratch_mib"] = float(sc_ws)
+        if hp_ws:
+            out["dflash2_heap_mib"] = float(hp_ws)
+    return out
+
+
+def parse_server_stats(stats: dict[str, Any] | None) -> dict[str, Any]:
+    """Normalize key health and capacity metrics from /v1/stats JSON."""
+    if not isinstance(stats, dict):
+        return {"available": False, "perf_warns": ["server /v1/stats unavailable"]}
+    batch = stats.get("batch") if isinstance(stats.get("batch"), dict) else {}
+    drafter = stats.get("drafter") if isinstance(stats.get("drafter"), dict) else {}
+    gates = stats.get("perf_gates") if isinstance(stats.get("perf_gates"), dict) else {}
+    spill = stats.get("spill") if isinstance(stats.get("spill"), dict) else {}
+    moe_cache = stats.get("moe_cache") if isinstance(stats.get("moe_cache"), dict) else {}
+    kv = stats.get("kv") if isinstance(stats.get("kv"), dict) else {}
+    warns: list[str] = []
+    for n in gates.get("fallback_notes") or []:
+        if isinstance(n, dict):
+            warns.append(f"{n.get('tag', 'unknown')}(x{n.get('count', 1)})")
+    ws_bytes = int(drafter.get("workspace_bytes") or 0)
+    out: dict[str, Any] = {
+        "available": True,
+        "actual_slots": int(batch.get("max") or 0),
+        "drafter_kind": str(drafter.get("kind") or "none"),
+        "drafter_format": str(drafter.get("format") or ""),
+        "drafter_max_verify_nodes": (
+            int(drafter["max_verify_nodes"])
+            if isinstance(drafter.get("max_verify_nodes"), int)
+            else None
+        ),
+        "drafter_workspace_mib": round(ws_bytes / (1024.0 * 1024.0), 2),
+        "decode_graph": str(gates.get("decode_graph") or "N/A"),
+        "spec_graph": str(gates.get("spec_graph") or "N/A"),
+        "l2_hints": str(gates.get("l2_hints") or "N/A"),
+        "kv_format": str(kv.get("format") or ""),
+        "kv_mapped_pages": int(kv.get("mapped_pages") or 0),
+        "kv_reserved_pages": int(kv.get("reserved_pages") or 0),
+        "spill_active": bool(spill.get("active", False)),
+        "spill_mode": str(spill.get("mode") or ""),
+        "spill_hit_pct": _finite_num(spill.get("hit_pct")),
+        "spill_elastic_layers": (
+            int(spill["elastic_layers"]) if isinstance(spill.get("elastic_layers"), int) else None
+        ),
+        "min_layer_live_slots": (
+            int(spill["min_layer_live_slots"])
+            if isinstance(spill.get("min_layer_live_slots"), int)
+            else (
+                int(moe_cache["live_slots"])
+                if isinstance(moe_cache.get("live_slots"), int)
+                else None
+            )
+        ),
+        "max_layer_slots": (
+            int(spill["max_layer_slots"])
+            if isinstance(spill.get("max_layer_slots"), int)
+            else (
+                int(moe_cache["max_slots"])
+                if isinstance(moe_cache.get("max_slots"), int)
+                else None
+            )
+        ),
+        "perf_warns": warns,
+    }
+    return out
+
+
+def assert_zero_tuning_flags(argv: list[str]) -> list[str]:
+    """Return any forbidden tuning flags passed to a zero-flag default gate."""
+    bad: list[str] = []
+    for tok in argv:
+        flag = tok.split("=", 1)[0].strip()
+        if flag in ZERO_FLAG_FORBIDDEN_ARGS:
+            bad.append(tok)
+    return bad
+
+
+def validate_plan_vs_stats_parity(
+    plan_doc: dict[str, Any] | None,
+    stats_doc: dict[str, Any] | None,
+) -> list[str]:
+    """Validate contract parity between `seppia plan --json` and live `/v1/stats`."""
+    if not isinstance(plan_doc, dict):
+        return ["plan_json unavailable or invalid"]
+    if not isinstance(stats_doc, dict):
+        return ["stats_json unavailable or invalid"]
+
+    mismatches: list[str] = []
+    if not plan_doc.get("is_feasible", True):
+        mismatches.append(f"plan infeasible: {plan_doc.get('reject_reason', 'unknown')}")
+
+    kv = stats_doc.get("kv") if isinstance(stats_doc.get("kv"), dict) else {}
+    plan_kv = str(plan_doc.get("resolved_kv_format") or "").strip().lower()
+    stats_kv = str(kv.get("format") or "").strip().lower()
+    if plan_kv and stats_kv and plan_kv != stats_kv:
+        mismatches.append(f"kv.format mismatch: plan={plan_kv!r} vs stats={stats_kv!r}")
+
+    batch = stats_doc.get("batch") if isinstance(stats_doc.get("batch"), dict) else {}
+    rec_slots = plan_doc.get("recommended_max_slots")
+    actual_slots = batch.get("max")
+    if isinstance(rec_slots, int) and rec_slots > 0 and isinstance(actual_slots, int) and actual_slots > 0:
+        if actual_slots > rec_slots:
+            mismatches.append(
+                f"batch.max={actual_slots} exceeds plan.recommended_max_slots={rec_slots}"
+            )
+
+    spec = plan_doc.get("spec") if isinstance(plan_doc.get("spec"), dict) else {}
+    drafter = stats_doc.get("drafter") if isinstance(stats_doc.get("drafter"), dict) else {}
+    plan_dk = str(spec.get("kind") or "").strip().lower()
+    stats_dk = str(drafter.get("kind") or "").strip().lower()
+    if plan_dk and stats_dk and plan_dk != stats_dk:
+        mismatches.append(f"drafter.kind mismatch: plan={plan_dk!r} vs stats={stats_dk!r}")
+
+    plan_dfmt = str(spec.get("drafter_format") or "").strip().lower()
+    stats_dfmt = str(drafter.get("format") or "").strip().lower()
+    if plan_dfmt and stats_dfmt and plan_dfmt != stats_dfmt:
+        mismatches.append(f"drafter.format mismatch: plan={plan_dfmt!r} vs stats={stats_dfmt!r}")
+
+    plan_nodes = spec.get("max_verify_nodes")
+    stats_nodes = drafter.get("max_verify_nodes")
+    if isinstance(plan_nodes, int) and isinstance(stats_nodes, int) and plan_nodes != stats_nodes:
+        mismatches.append(
+            f"drafter.max_verify_nodes mismatch: plan={plan_nodes} vs stats={stats_nodes}"
+        )
+
+    spill = stats_doc.get("spill") if isinstance(stats_doc.get("spill"), dict) else {}
+    if isinstance(plan_doc.get("has_spilled_experts"), bool) and isinstance(spill.get("active"), bool):
+        if plan_doc["has_spilled_experts"] != spill["active"]:
+            mismatches.append(
+                f"spill.active mismatch: plan={plan_doc['has_spilled_experts']} vs stats={spill['active']}"
+            )
+
+    plan_elastic: int | None = None
+    if isinstance(plan_doc.get("elastic_layers"), int):
+        plan_elastic = int(plan_doc["elastic_layers"])
+    elif isinstance(plan_doc.get("expert_layers"), list):
+        el_layers = [
+            layer
+            for layer in plan_doc["expert_layers"]
+            if isinstance(layer, dict) and isinstance(layer.get("is_elastic"), bool)
+        ]
+        if el_layers:
+            plan_elastic = sum(1 for layer in el_layers if layer["is_elastic"])
+    stats_elastic = spill.get("elastic_layers")
+    if plan_elastic is not None and isinstance(stats_elastic, int) and plan_elastic != stats_elastic:
+        mismatches.append(
+            f"spill.elastic_layers mismatch: plan={plan_elastic} vs stats={stats_elastic}"
+        )
+
+    return mismatches
+
+
+def check_elastic_shrink_bound(
+    released_moe_bytes: int,
+    deficit_bytes: int,
+    per_plane_stride_bytes: list[int],
+    granularity_bytes: int = 2 * 1024 * 1024,
+) -> tuple[bool, int]:
+    """Verify released MoE bytes do not exceed deficit + one granularity-aligned step per plane."""
+    slack = 0
+    for stride in per_plane_stride_bytes:
+        if stride <= 0:
+            continue
+        if granularity_bytes > 0:
+            step = ((stride + granularity_bytes - 1) // granularity_bytes) * granularity_bytes
+        else:
+            step = stride
+        slack += step
+    limit = max(0, deficit_bytes) + slack
+    return released_moe_bytes <= limit, limit
+
+
+def build_l1_args(
+    manifest: dict[str, Path],
+    *,
+    kv_format: str = "fp8",
+    ctx_tokens: int = 1048576,
+) -> list[str]:
+    """Build CLI flags for L1_long_ctx_kv_grow 512K-700K stress."""
+    args = ["--ctx", str(ctx_tokens), "--kv-grow", "on", "--quant", f"kv={kv_format}"]
+    dflash = manifest.get("qwen4_dflash2")
+    if dflash is not None and dflash.exists():
+        args += ["--drafter", "dflash2", "--drafter-path", str(dflash)]
+    return args
+
+
+def build_vram_balloon_profile_cmd(
+    seppia_cmd: list[str],
+    *,
+    leave_mib: int,
+    balloon_bin: Path,
+    ram_cap: str | None = None,
+    warm_max_write_mb: float | None = None,
+) -> list[str]:
+    """Build a profile_mem.py command using vram_balloon to simulate 12/16/22 GiB tiers."""
+    if leave_mib <= 0:
+        raise ValueError(f"leave_mib must be > 0, got {leave_mib}")
+    cmd = [
+        sys.executable,
+        str(ROOT / "scripts" / "profile_mem.py"),
+        "--repeat",
+        "2",
+        "--vram-leave-mib",
+        str(leave_mib),
+        "--balloon-bin",
+        str(balloon_bin),
+        "--forbid-nonzero",
+        "--forbid-orphans",
+        "--max-vram-leak-mb",
+        "0",
+    ]
+    if ram_cap:
+        cmd += ["--ram-cap", ram_cap]
+    if warm_max_write_mb is not None:
+        cmd += ["--warm-max-write-mb", str(warm_max_write_mb)]
+    cmd += ["--", *seppia_cmd]
+    return cmd
+
+
+def build_sm80_qwen4_gate_args(
+    manifest: dict[str, Path],
+    *,
+    cc: str = "sm_80",
+) -> list[str]:
+    """Build A100/sm_80 (#474) Qwen4+DFlash2 release gate flags (zero tuning flags by default)."""
+    if cc.strip().lower() not in ("sm_80", "sm_86", "sm_89", "sm_120", "sm_120a"):
+        raise ValueError(f"unsupported compute capability for Qwen4 gate: {cc!r}")
+    args: list[str] = []
+    dflash = manifest.get("qwen4_dflash2")
+    if dflash is not None and dflash.exists():
+        args += ["--drafter", "dflash2", "--drafter-path", str(dflash)]
+    return args
+
+
+def validate_sampled_grammar_gate(
+    perf_record: dict[str, Any],
+    stats_doc: dict[str, Any],
+) -> list[str]:
+    """Assert --sampled-grammar disables mega_graph via constraint with zero fallback notes."""
+    errors: list[str] = []
+    mg = str(perf_record.get("mega_graph") or "")
+    if mg != "OFF(constraint)":
+        errors.append(f"mega_graph={mg!r} (expected 'OFF(constraint)' under active grammar)")
+    sstats = parse_server_stats(stats_doc)
+    if sstats.get("perf_warns"):
+        errors.append(f"sampled-grammar emitted unexpected fallback_notes: {sstats['perf_warns']}")
+    return errors
+
+
+def filter_unexpected_perf_warns(
+    warns: list[str],
+    allowed_tags: frozenset[str] = frozenset(),
+) -> list[str]:
+    """Split semicolon-delimited perf warning lines and drop only explicitly allowed note tags."""
+    unexpected: list[str] = []
+    for raw in warns:
+        for part in str(raw).split(";"):
+            item = part.strip()
+            if not item:
+                continue
+            m = WARN_TAG_RE.match(item)
+            if m and m.group(1) in allowed_tags:
+                continue
+            unexpected.append(item)
+    return unexpected
+
+
+def _check_graph_gate(name: str, val: Any, failures: list[str], case_id: str, required: bool) -> None:
+    if val is None:
+        return
+    s = str(val)
+    if s == "N/A":
+        if required:
+            failures.append(f"{case_id}: {name} is N/A (expected ON)")
+        return
+    if not s.startswith("ON"):
+        failures.append(f"{case_id}: {name}={s!r} (expected ON)")
+    elif "partial=" in s:
+        failures.append(f"{case_id}: {name}={s!r} dropped partially out of fast path")
+
+
+def evaluate_case_floors(
+    case_id: str,
+    metrics: dict[str, Any],
+    policy: dict[str, float] | None = None,
+) -> list[str]:
+    """Evaluate hard non-negotiable release floors on a single case result."""
+    pol = {**DEFAULT_RATCHET_POLICY, **(policy or {})}
+    failures: list[str] = []
+
+    if metrics.get("status") == "ERROR":
+        failures.append(f"{case_id}: execution error: {metrics.get('error', 'unknown')}")
+        return failures
+
+    allowed_tags = CASE_ALLOWED_WARN_TAGS.get(case_id, frozenset()) - FORBIDDEN_BATCH_MTP_WARN_TAGS
+    raw_warns = metrics.get("perf_warns") or []
+    warns = filter_unexpected_perf_warns(raw_warns, allowed_tags)
+    if warns:
+        failures.append(f"{case_id}: non-zero perf warnings: {warns}")
+
+    if "decode_graph" in metrics:
+        _check_graph_gate("decode_graph", metrics["decode_graph"], failures, case_id, required=True)
+    if "spec_graph" in metrics:
+        _check_graph_gate(
+            "spec_graph",
+            metrics["spec_graph"],
+            failures,
+            case_id,
+            required=bool(metrics.get("require_spec_graph", False)),
+        )
+    if metrics.get("require_l2_hints"):
+        _check_graph_gate("l2_hints", metrics.get("l2_hints", "N/A"), failures, case_id, required=True)
+
+    if "zero_tuning_flags_ok" in metrics and not bool(metrics["zero_tuning_flags_ok"]):
+        failures.append(
+            f"{case_id}: forbidden tuning flags passed to zero-flag gate: "
+            f"{metrics.get('forbidden_tuning_flags', [])}"
+        )
+    parity_errs = metrics.get("plan_stats_parity_errors")
+    if isinstance(parity_errs, list) and parity_errs:
+        failures.append(f"{case_id}: plan --json != /v1/stats parity: {parity_errs}")
+
+    if "min_spill_hit_pct" in metrics:
+        floor_hit = float(metrics["min_spill_hit_pct"])
+        got_hit = metrics.get("spill_hit_pct")
+        if got_hit is None:
+            failures.append(f"{case_id}: missing spill_hit_pct telemetry (floor={floor_hit:.1f}%)")
+        elif float(got_hit) < floor_hit:
+            failures.append(f"{case_id}: spill_hit_pct={float(got_hit):.2f}% < floor {floor_hit:.1f}%")
+    if "regrow_recovered" in metrics and not bool(metrics["regrow_recovered"]):
+        failures.append(f"{case_id}: MoE cache failed to regrow to max_layer_slots after long-ctx release")
+    if "elastic_shrink_within_bound" in metrics and not bool(metrics["elastic_shrink_within_bound"]):
+        failures.append(f"{case_id}: elastic MoE shrink exceeded single-step granularity bound")
+    sg_errs = metrics.get("sampled_grammar_errors")
+    if isinstance(sg_errs, list) and sg_errs:
+        failures.append(f"{case_id}: sampled-grammar gate failed: {sg_errs}")
+
+    if "reuse_mode" in metrics and metrics.get("expect_reuse", True):
+        rm = str(metrics["reuse_mode"])
+        if rm not in ("extend", "checkpoint", "parked"):
+            failures.append(f"{case_id}: reuse_mode={rm!r} (expected extend/checkpoint)")
+    if "reused_pct" in metrics:
+        rp = float(metrics["reused_pct"])
+        if rp < pol["min_reuse_pct"]:
+            failures.append(f"{case_id}: reused_pct={rp:.2f}% < {pol['min_reuse_pct']:.1f}%")
+
+    if "moe_slot_floor" in metrics:
+        floor = int(metrics["moe_slot_floor"])
+        got = metrics.get("moe_resident_slots")
+        if got is None:
+            failures.append(f"{case_id}: missing moe_resident_slots telemetry (floor={floor})")
+        elif int(got) < floor:
+            failures.append(f"{case_id}: moe_resident_slots={int(got)} < floor {floor}")
+
+    if "dflash2_draft_ws_mib" in metrics and metrics["dflash2_draft_ws_mib"] is not None:
+        ws = float(metrics["dflash2_draft_ws_mib"])
+        if ws > pol["max_dflash2_ws_mib"]:
+            failures.append(
+                f"{case_id}: dflash2_draft_ws_mib={ws:.2f} MiB > cap {pol['max_dflash2_ws_mib']:.1f} MiB"
+            )
+
+    if "requested_slots" in metrics:
+        req_s = int(metrics["requested_slots"])
+        act_s = int(metrics.get("actual_slots") or 0)
+        if act_s != req_s:
+            failures.append(f"{case_id}: actual_slots={act_s} != requested_slots={req_s}")
+    if "serve_identity_pass" in metrics and not bool(metrics["serve_identity_pass"]):
+        failures.append(f"{case_id}: check_serve_identity.py failed")
+    if "c2_accept_rate" in metrics:
+        c2_acc = float(metrics["c2_accept_rate"] or 0.0)
+        if c2_acc <= 1.0:
+            failures.append(
+                f"{case_id}: c2_accept_rate={c2_acc:.2f} <= 1.0 (neural MTP inactive at C=2)"
+            )
+    if "post_c4_c2_accept_rate" in metrics:
+        post_acc = float(metrics["post_c4_c2_accept_rate"] or 0.0)
+        if post_acc <= 1.0:
+            failures.append(
+                f"{case_id}: post_c4_c2_accept_rate={post_acc:.2f} <= 1.0 (C=4 cooldown poisoned C=2 MTP)"
+            )
+
+    for bool_key in (
+        "lora_zero_delta_exact",
+        "lora_active_ok",
+        "ctrlvec_zero_delta_exact",
+        "ctrlvec_active_ok",
+    ):
+        if bool_key in metrics and not bool(metrics[bool_key]):
+            failures.append(f"{case_id}: {bool_key} is false")
+
+    if "vram_leak_mb" in metrics and metrics["vram_leak_mb"] is not None:
+        leak = float(metrics["vram_leak_mb"])
+        if leak > pol["max_vram_leak_mb"]:
+            failures.append(
+                f"{case_id}: vram_leak_mb={leak:.2f} MiB > max {pol['max_vram_leak_mb']:.2f} MiB"
+            )
+    if "fd_leak" in metrics and metrics["fd_leak"] is not None:
+        max_fd = int(pol["max_fd_leak"])
+        if int(metrics["fd_leak"]) > max_fd:
+            failures.append(f"{case_id}: fd_leak={int(metrics['fd_leak'])} > {max_fd}")
+    if "orphans" in metrics and metrics["orphans"] is not None and int(metrics["orphans"]) > 0:
+        failures.append(f"{case_id}: orphans={int(metrics['orphans'])} > 0")
+    if "logit_kl_max" in metrics and metrics["logit_kl_max"] is not None:
+        kl = float(metrics["logit_kl_max"])
+        if kl > pol["max_logit_kl"]:
+            failures.append(f"{case_id}: logit_kl_max={kl:.6f} > max {pol['max_logit_kl']:.6f}")
+
+    return failures
+
+
+def compare_against_baseline(
+    current_cases: dict[str, dict[str, Any]],
+    baseline_doc: dict[str, Any],
+    policy_override: dict[str, float] | None = None,
+) -> list[str]:
+    """Compare current run results against a previous-tag baseline JSON (fail closed)."""
+    if int(baseline_doc.get("schema_version") or 0) != SCHEMA_VERSION:
+        return [
+            f"baseline schema_version={baseline_doc.get('schema_version')!r} != {SCHEMA_VERSION}"
+        ]
+    if baseline_doc.get("dry_run"):
+        return ["baseline JSON was produced by --dry-run (refusing non-measured baseline)"]
+    base_cases = baseline_doc.get("cases")
+    if not isinstance(base_cases, dict) or not base_cases:
+        return ["baseline JSON missing non-empty 'cases' object"]
+
+    pol = {
+        **DEFAULT_RATCHET_POLICY,
+        **(baseline_doc.get("ratchet_policy") or {}),
+        **(policy_override or {}),
+    }
+    failures: list[str] = []
+
+    for cid, b in base_cases.items():
+        if cid not in current_cases:
+            failures.append(f"{cid}: present in baseline but missing from current run")
+            continue
+        cur = current_cases[cid]
+        if cur.get("status") == "SKIPPED":
+            failures.append(f"{cid}: present in baseline but skipped in current run")
+            continue
+
+        if "prefill_tok_s" in b and float(b["prefill_tok_s"]) > 0.0:
+            base_v = float(b["prefill_tok_s"])
+            cur_v = float(cur.get("prefill_tok_s") or 0.0)
+            min_v = base_v * pol["min_prefill_ratio"]
+            if cur_v < min_v:
+                failures.append(
+                    f"{cid}: prefill_tok_s={cur_v:.1f} < {pol['min_prefill_ratio']:.2f}x baseline ({base_v:.1f}, min={min_v:.1f})"
+                )
+
+        if "decode_tok_s" in b and float(b["decode_tok_s"]) > 0.0:
+            base_v = float(b["decode_tok_s"])
+            cur_v = float(cur.get("decode_tok_s") or 0.0)
+            min_v = base_v * pol["min_decode_ratio"]
+            if cur_v < min_v:
+                failures.append(
+                    f"{cid}: decode_tok_s={cur_v:.1f} < {pol['min_decode_ratio']:.2f}x baseline ({base_v:.1f}, min={min_v:.1f})"
+                )
+
+        if "accept_rate" in b and float(b["accept_rate"]) > 0.0:
+            base_v = float(b["accept_rate"])
+            cur_v = float(cur.get("accept_rate") or 0.0)
+            min_v = base_v + pol["min_accept_delta"]
+            if cur_v < min_v:
+                failures.append(
+                    f"{cid}: accept_rate={cur_v:.2f} < baseline {base_v:.2f} + delta {pol['min_accept_delta']:.2f} (min={min_v:.2f})"
+                )
+
+        if "truetok_core_score" in b and b["truetok_core_score"] is not None:
+            base_v = float(b["truetok_core_score"])
+            cur_v = cur.get("truetok_core_score")
+            if cur_v is None:
+                failures.append(f"{cid}: missing truetok_core_score required by baseline")
+            elif float(cur_v) < base_v - pol["max_truetok_drop"]:
+                failures.append(
+                    f"{cid}: truetok_core_score={float(cur_v):.4f} < baseline {base_v:.4f} - {pol['max_truetok_drop']:.4f}"
+                )
+
+        if "moe_slot_floor" in b:
+            b_floor = int(b["moe_slot_floor"])
+            cur_slots = cur.get("moe_resident_slots")
+            if cur_slots is None or int(cur_slots) < b_floor:
+                failures.append(
+                    f"{cid}: moe_resident_slots={cur_slots!r} < baseline floor {b_floor}"
+                )
+
+    return failures
+
+
+def load_and_resolve_manifest(manifest_path: Path) -> dict[str, Path]:
+    """Load checkpoint manifest JSON and expand env vars / ~ in paths."""
+    raw = json.loads(manifest_path.read_text(encoding="utf-8"))
+    slots = raw.get("models", raw) if isinstance(raw, dict) else {}
+    if not isinstance(slots, dict):
+        raise ValueError("manifest JSON must be an object mapping model slot -> path")
+    resolved: dict[str, Path] = {}
+    for k, v in slots.items():
+        if not isinstance(v, str) or not v.strip():
+            continue
+        expanded = os.path.expanduser(os.path.expandvars(v.strip()))
+        resolved[str(k)] = Path(expanded)
+    return resolved
+
+
+def select_cases(tier: str, filter_ids: list[str] | None = None) -> list[dict[str, Any]]:
+    wanted = {c.strip() for c in (filter_ids or []) if c.strip()}
+    selected: list[dict[str, Any]] = []
+    for spec in CASE_SPECS:
+        if tier not in spec["tiers"] and not wanted:
+            continue
+        if wanted and spec["id"] not in wanted:
+            continue
+        selected.append(spec)
+    return selected
+
+
+def validate_manifest_for_cases(
+    manifest: dict[str, Path],
+    cases: list[dict[str, Any]],
+    *,
+    tier: str,
+    allow_missing: bool,
+    check_exists: bool = True,
+) -> tuple[list[dict[str, Any]], dict[str, str], list[str]]:
+    """Validate required manifest slots for selected cases (fail closed in release mode)."""
+    runnable: list[dict[str, Any]] = []
+    skipped: dict[str, str] = {}
+    errors: list[str] = []
+
+    if tier == "release" and allow_missing:
+        errors.append("--allow-missing is forbidden with --tier release (must fail closed)")
+        return [], {}, errors
+
+    for spec in cases:
+        missing: list[str] = []
+        for slot in spec["required_slots"]:
+            p = manifest.get(slot)
+            if p is None:
+                missing.append(f"{slot} (not in manifest)")
+            elif check_exists and not p.exists():
+                missing.append(f"{slot} (missing path: {p})")
+        if missing:
+            reason = "missing required checkpoints: " + ", ".join(missing)
+            if allow_missing and tier in ("quick", "pr"):
+                skipped[spec["id"]] = reason
+            else:
+                errors.append(f"{spec['id']}: {reason}")
+        else:
+            runnable.append(spec)
+    return runnable, skipped, errors
+
+
+def make_reuse_prompt(target_tokens: int = 2048) -> str:
+    header = "Analyze the following deterministic system audit ledger and answer the final question.\n"
+    unit = "Row {i:04d}: cluster=c{c} rack=r{r} kv_pages={p} latency_us={l} checksum=0x{x:04x} status=ok.\n"
+    n_rows = max(16, target_tokens // 20)
+    body = "".join(
+        unit.format(i=i, c=i % 4, r=i % 8, p=128 + (i % 64), l=400 + (i % 90), x=(i * 73) & 0xFFFF)
+        for i in range(1, n_rows + 1)
+    )
+    return header + body + f"\nQuestion: State the final row number ({n_rows:04d}) and its status in one short sentence."
+
+
+def write_synthetic_control_vector_gguf(path: Path, hidden: int = 2048, layers: int = 40, scale: float = 0.01) -> None:
+    """Write a minimal valid GGUF v3 control vector file (F32 direction vectors)."""
+    buf = bytearray()
+
+    def put_str(s: str) -> None:
+        b = s.encode("utf-8")
+        buf.extend(struct.pack("<Q", len(b)))
+        buf.extend(b)
+
+    n_tensors = layers
+    n_kv = 2
+    buf.extend(b"GGUF")
+    buf.extend(struct.pack("<IQQ", 3, n_tensors, n_kv))
+
+    put_str("general.architecture")
+    buf.extend(struct.pack("<I", 8))
+    put_str("controlvector")
+
+    put_str("controlvector.model_hint")
+    buf.extend(struct.pack("<I", 8))
+    put_str("seppia_release_gate")
+
+    row_bytes = hidden * 4
+    aligned_row = ((row_bytes + 31) // 32) * 32
+    offset = 0
+    for layer in range(layers):
+        put_str(f"direction.{layer}")
+        buf.extend(struct.pack("<I", 1))
+        buf.extend(struct.pack("<Q", hidden))
+        buf.extend(struct.pack("<I", 0))
+        buf.extend(struct.pack("<Q", offset))
+        offset += aligned_row
+
+    pad = (-len(buf)) % 32
+    buf.extend(b"\x00" * pad)
+    vec = struct.pack("<" + "f" * hidden, *[scale if (i % 2 == 0) else -scale for i in range(hidden)])
+    row_pad = b"\x00" * (aligned_row - row_bytes)
+    for _ in range(layers):
+        buf.extend(vec)
+        buf.extend(row_pad)
+
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_bytes(bytes(buf))
+
+
+def _read_safetensors_header(st_path: Path) -> dict[str, Any]:
+    with st_path.open("rb") as f:
+        raw_len = f.read(8)
+        if len(raw_len) != 8:
+            return {}
+        header_len = struct.unpack("<Q", raw_len)[0]
+        if header_len == 0 or header_len > 128 * 1024 * 1024:
+            return {}
+        header_raw = f.read(header_len)
+        if len(header_raw) != header_len:
+            return {}
+    obj = json.loads(header_raw.decode("utf-8"))
+    return obj if isinstance(obj, dict) else {}
+
+
+def _is_language_q_proj_key(key: str) -> bool:
+    if not (
+        key.endswith(".self_attn.q_proj.weight")
+        or key.endswith(".self_attn.q_proj.weight_packed")
+        or key.endswith(".q_proj.weight")
+        or key.endswith(".q_proj.weight_packed")
+    ):
+        return False
+    segments = set(key.split("."))
+    return not bool(segments & VISION_PREFIX_SEGMENTS)
+
+
+def _q_proj_sort_key(key: str) -> tuple[int, int, str]:
+    is_self_attn = 0 if ".self_attn.q_proj." in key else 1
+    m = LAYER_IDX_RE.search(key)
+    layer_idx = int(m.group(1)) if m else 999999
+    return (is_self_attn, layer_idx, key)
+
+
+def _strip_weight_key_suffix(key: str) -> str:
+    if key.endswith(".weight_packed"):
+        return key[: -len(".weight_packed")]
+    if key.endswith(".weight"):
+        return key[: -len(".weight")]
+    return key
+
+
+def _dims_from_tensor_meta(key: str, meta: Any) -> tuple[int, int] | None:
+    if not isinstance(meta, dict):
+        return None
+    shape = meta.get("shape")
+    if not isinstance(shape, list) or len(shape) != 2:
+        return None
+    out_f = int(shape[0])
+    in_raw = int(shape[1])
+    if out_f <= 0 or in_raw <= 0:
+        return None
+    dtype = str(meta.get("dtype") or "").upper()
+    in_f = in_raw * 2 if (dtype in ("U8", "UINT8") or key.endswith(".weight_packed")) else in_raw
+    return in_f, out_f
+
+
+def _read_config_hidden_size(model_dir: Path) -> int | None:
+    cfg_path = model_dir / "config.json"
+    if not cfg_path.is_file():
+        return None
+    with contextlib.suppress(OSError, ValueError, json.JSONDecodeError):
+        cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
+        if isinstance(cfg, dict):
+            text_cfg = cfg.get("text_config") if isinstance(cfg.get("text_config"), dict) else cfg
+            hs = text_cfg.get("hidden_size")
+            if isinstance(hs, int) and hs > 0:
+                return hs
+    return None
+
+
+def detect_q_proj_target(
+    model_path: Path,
+    default_prefix: str = "model.layers.0.self_attn.q_proj",
+    default_hidden: int = 2048,
+) -> tuple[str, int, int]:
+    """Detect a real language-model q_proj stem and (in_features, out_features) from safetensors."""
+    if model_path.is_dir():
+        idx_path = model_path / "model.safetensors.index.json"
+        if idx_path.is_file():
+            with contextlib.suppress(OSError, ValueError, json.JSONDecodeError):
+                idx = json.loads(idx_path.read_text(encoding="utf-8"))
+                wmap = idx.get("weight_map") if isinstance(idx, dict) else None
+                if isinstance(wmap, dict):
+                    cands = sorted(
+                        (k for k in wmap if isinstance(k, str) and _is_language_q_proj_key(k)),
+                        key=_q_proj_sort_key,
+                    )
+                    for key in cands:
+                        stem = _strip_weight_key_suffix(key)
+                        shard_rel = wmap.get(key)
+                        if isinstance(shard_rel, str):
+                            shard_path = model_path / shard_rel
+                            if shard_path.is_file():
+                                with contextlib.suppress(OSError, ValueError, json.JSONDecodeError):
+                                    hdr = _read_safetensors_header(shard_path)
+                                    dims = _dims_from_tensor_meta(key, hdr.get(key))
+                                    if dims is not None:
+                                        return stem, dims[0], dims[1]
+                        cfg_h = _read_config_hidden_size(model_path) or default_hidden
+                        return stem, cfg_h, cfg_h
+
+        st_files = sorted(
+            p for p in model_path.glob("*.safetensors") if p.name != "adapter_model.safetensors"
+        )
+        for st_path in st_files:
+            with contextlib.suppress(OSError, ValueError, json.JSONDecodeError):
+                hdr = _read_safetensors_header(st_path)
+                cands = sorted(
+                    (k for k in hdr if isinstance(k, str) and _is_language_q_proj_key(k)),
+                    key=_q_proj_sort_key,
+                )
+                for key in cands:
+                    dims = _dims_from_tensor_meta(key, hdr.get(key))
+                    if dims is not None:
+                        return _strip_weight_key_suffix(key), dims[0], dims[1]
+
+    elif model_path.is_file() and model_path.suffix == ".safetensors":
+        with contextlib.suppress(OSError, ValueError, json.JSONDecodeError):
+            hdr = _read_safetensors_header(model_path)
+            cands = sorted(
+                (k for k in hdr if isinstance(k, str) and _is_language_q_proj_key(k)),
+                key=_q_proj_sort_key,
+            )
+            for key in cands:
+                dims = _dims_from_tensor_meta(key, hdr.get(key))
+                if dims is not None:
+                    return _strip_weight_key_suffix(key), dims[0], dims[1]
+
+    return default_prefix, default_hidden, default_hidden
+
+
+def resolve_qwen36_dflash2(manifest: dict[str, Path]) -> Path | None:
+    """Resolve explicit qwen36_dflash2 slot or discover a sibling Qwen3.6*DFlash* directory."""
+    explicit = manifest.get("qwen36_dflash2")
+    if explicit is not None and explicit.exists():
+        return explicit
+    base = manifest.get("qwen36_fp8_or_nvfp4")
+    if base is None:
+        return None
+    search_dirs: list[Path] = []
+    if base.parent.is_dir():
+        search_dirs.append(base.parent)
+    if base.is_file() and base.parent.parent.is_dir() and base.parent.parent != base.parent:
+        search_dirs.append(base.parent.parent)
+    for d in search_dirs:
+        with contextlib.suppress(OSError):
+            for entry in sorted(d.iterdir(), key=lambda p: p.name):
+                if entry == base:
+                    continue
+                if (entry.is_dir() or entry.suffix == ".gguf") and fnmatch.fnmatch(
+                    entry.name.lower(), "qwen3.6*dflash*"
+                ):
+                    return entry
+    return None
+
+
+def build_a2_args(manifest: dict[str, Path]) -> list[str]:
+    """Build A2_kv_fp8_reuse CLI args using qwen36_dflash2 when present, else --drafter none."""
+    dflash = resolve_qwen36_dflash2(manifest)
+    drafter_args = (
+        ["--drafter", "dflash2", "--drafter-path", str(dflash)]
+        if dflash is not None
+        else ["--drafter", "none"]
+    )
+    return [*drafter_args, "--quant", "kv=fp8", "--ctx", "65536", "--strict-fastpath"]
+
+
+def build_b3_subcase_args() -> dict[str, list[str]]:
+    """Build Mistral 5 tight-budget CLI args (vision=off, MXFP4 at 24GB, Q4_K_XL at 12GB)."""
+    return {
+        "mxfp4_24g": [
+            "--vision", "off",
+            "--vram-budget", "24gb",
+            "--spill-mode", "hybrid",
+            "--ctx", "65536",
+            "--kv-grow", "on",
+        ],
+        "q4kxl_12g": [
+            "--vision", "off",
+            "--vram-budget", "12gb",
+            "--spill-mode", "auto",
+            "--ctx", "65536",
+            "--kv-grow", "on",
+        ],
+    }
+
+
+def write_synthetic_lora_safetensors(
+    out_dir: Path,
+    *,
+    tensor_prefix: str = "model.layers.0.self_attn.q_proj",
+    in_features: int = 2048,
+    out_features: int = 2048,
+    rank: int = 8,
+    zero_delta: bool = True,
+) -> Path:
+    """Write a minimal PEFT safetensors adapter directory (zero-delta B=0 or active small-norm B)."""
+    out_dir.mkdir(parents=True, exist_ok=True)
+    cfg = {
+        "peft_type": "LORA",
+        "r": rank,
+        "lora_alpha": rank,
+        "target_modules": ["q_proj"],
+        "bias": "none",
+    }
+    (out_dir / "adapter_config.json").write_text(json.dumps(cfg, indent=2) + "\n", encoding="utf-8")
+
+    a_elems = rank * in_features
+    b_elems = out_features * rank
+    a_bytes = struct.pack("<" + "f" * a_elems, *([0.005] * a_elems))
+    b_val = 0.0 if zero_delta else 0.005
+    b_bytes = struct.pack("<" + "f" * b_elems, *([b_val] * b_elems))
+
+    header_obj = {
+        f"base_model.model.{tensor_prefix}.lora_A.weight": {
+            "dtype": "F32",
+            "shape": [rank, in_features],
+            "data_offsets": [0, len(a_bytes)],
+        },
+        f"base_model.model.{tensor_prefix}.lora_B.weight": {
+            "dtype": "F32",
+            "shape": [out_features, rank],
+            "data_offsets": [len(a_bytes), len(a_bytes) + len(b_bytes)],
+        },
+    }
+    header_bytes = json.dumps(header_obj, separators=(",", ":")).encode("utf-8")
+    pad = (-len(header_bytes)) % 8
+    header_bytes += b" " * pad
+    st_path = out_dir / "adapter_model.safetensors"
+    with st_path.open("wb") as f:
+        f.write(struct.pack("<Q", len(header_bytes)))
+        f.write(header_bytes)
+        f.write(a_bytes)
+        f.write(b_bytes)
+    return out_dir
+
+
+def _http_json(url: str, payload: dict[str, Any] | None = None, timeout_s: float = 180.0) -> dict[str, Any]:
+    data = None if payload is None else json.dumps(payload).encode("utf-8")
+    req = urllib.request.Request(
+        url,
+        data=data,
+        headers={"Content-Type": "application/json"},
+        method="GET" if payload is None else "POST",
+    )
+    with urllib.request.urlopen(req, timeout=timeout_s) as resp:
+        raw = resp.read().decode("utf-8", errors="replace")
+        return json.loads(raw)
+
+
+def _chat_completion(base_url: str, prompt: str, max_tokens: int = 64) -> str:
+    obj = _http_json(
+        f"{base_url}/v1/chat/completions",
+        {
+            "model": "default",
+            "messages": [{"role": "user", "content": prompt}],
+            "temperature": 0.0,
+            "seed": 42,
+            "max_tokens": max_tokens,
+            "stream": False,
+        },
+    )
+    choices = obj.get("choices") or []
+    if not choices:
+        raise RuntimeError(f"empty choices from {base_url}")
+    msg = choices[0].get("message") or {}
+    content = str(msg.get("content") or "")
+    reasoning = str(msg.get("reasoning_content") or "")
+    return f"<think>{reasoning}</think>{content}" if reasoning else content
+
+
+@contextlib.contextmanager
+def managed_server(
+    seppia_bin: Path,
+    model_path: Path,
+    extra_args: list[str],
+    port: int,
+    startup_timeout_s: float = 180.0,
+) -> Any:
+    log_file = tempfile.NamedTemporaryFile(prefix="seppia_gate_srv_", suffix=".log", delete=False)
+    log_path = Path(log_file.name)
+    log_file.close()
+    cmd = [
+        str(seppia_bin),
+        "serve",
+        str(model_path),
+        "--host",
+        "127.0.0.1",
+        "--port",
+        str(port),
+        *extra_args,
+    ]
+    base_url = f"http://127.0.0.1:{port}"
+    with log_path.open("wb") as sink:
+        proc = subprocess.Popen(cmd, stdout=sink, stderr=subprocess.STDOUT)
+        try:
+            deadline = time.monotonic() + startup_timeout_s
+            ready = False
+            while time.monotonic() < deadline:
+                if proc.poll() is not None:
+                    log_tail = log_path.read_text(encoding="utf-8", errors="replace")[-1200:]
+                    raise RuntimeError(f"seppia serve exited early (rc={proc.returncode}): {log_tail}")
+                try:
+                    _http_json(f"{base_url}/v1/models", None, timeout_s=2.0)
+                    ready = True
+                    break
+                except (urllib.error.URLError, OSError, ValueError):
+                    time.sleep(0.3)
+            if not ready:
+                raise RuntimeError(f"seppia serve timed out after {startup_timeout_s}s")
+            yield base_url, log_path
+        finally:
+            if proc.poll() is None:
+                proc.terminate()
+                try:
+                    proc.wait(timeout=15.0)
+                except subprocess.TimeoutExpired:
+                    proc.kill()
+                    proc.wait(timeout=5.0)
+            with contextlib.suppress(OSError):
+                log_path.unlink()
+
+
+def _run_two_turn_reuse(
+    seppia_bin: Path,
+    model_path: Path,
+    extra_args: list[str],
+    port: int,
+    kv_format: str,
+    model_id: str,
+    moe_slot_floor: int | None = None,
+) -> dict[str, Any]:
+    prompt = make_reuse_prompt(2048)
+    with managed_server(seppia_bin, model_path, extra_args, port) as (url, log_path):
+        _chat_completion(url, prompt, max_tokens=64)
+        _chat_completion(url, prompt + "\nConfirm again concisely.", max_tokens=64)
+        stats_raw = _http_json(f"{url}/v1/stats", None, timeout_s=10.0)
+        log_text = log_path.read_text(encoding="utf-8", errors="replace")
+
+    perf = parse_perf_lines(log_text)
+    tel = parse_engine_telemetry(log_text)
+    sstats = parse_server_stats(stats_raw)
+    recs = perf["records"]
+    if len(recs) < 2:
+        raise RuntimeError(f"expected >=2 [seppia:perf] lines, got {len(recs)}")
+    turn1, turn2 = recs[-2], recs[-1]
+    res: dict[str, Any] = {
+        "model_id": model_id,
+        "kv_format": kv_format,
+        "reuse_mode": turn2["reuse_mode"],
+        "reused_pct": turn2["reused_pct"],
+        "prefill_tok_s": turn1["prefill_tok_s"],
+        "decode_tok_s": turn2["decode_tok_s"],
+        "ttft_ms": turn2["ttft_ms"],
+        "accept_rate": turn2["accept_rate"],
+        "decode_graph": turn2["decode_graph"],
+        "spec_graph": turn2["spec_graph"],
+        "perf_warns": sorted(set(perf["perf_warns"] + sstats["perf_warns"])),
+    }
+    if "moe_resident_slots" in tel:
+        res["moe_resident_slots"] = tel["moe_resident_slots"]
+        res["moe_total_experts"] = tel["moe_total_experts"]
+    if moe_slot_floor is not None:
+        res["moe_slot_floor"] = moe_slot_floor
+    if "dflash2_draft_ws_mib" in tel:
+        res["dflash2_draft_ws_mib"] = tel["dflash2_draft_ws_mib"]
+    return res
+
+
+def _is_graph_ok(val: Any, *, required: bool) -> bool:
+    s = str(val or "N/A")
+    if s == "N/A":
+        return not required
+    return s.startswith("ON") and "partial=" not in s
+
+
+def _worst_graph(a: Any, b: Any, *, required: bool) -> str:
+    return str(a) if not _is_graph_ok(a, required=required) else str(b)
+
+
+def _worst_reuse(a: Any, b: Any) -> str:
+    return str(a) if str(a) not in ("extend", "checkpoint", "parked") else str(b)
+
+
+def _merge_two_turn_pair(
+    model_id: str,
+    kv_format: str,
+    key_a: str,
+    ra: dict[str, Any],
+    key_b: str,
+    rb: dict[str, Any],
+    *,
+    include_reuse: bool = True,
+) -> dict[str, Any]:
+    out: dict[str, Any] = {
+        "model_id": model_id,
+        "kv_format": kv_format,
+        "prefill_tok_s": min(ra["prefill_tok_s"], rb["prefill_tok_s"]),
+        "decode_tok_s": min(ra["decode_tok_s"], rb["decode_tok_s"]),
+        "decode_graph": _worst_graph(ra["decode_graph"], rb["decode_graph"], required=True),
+        "spec_graph": _worst_graph(ra.get("spec_graph", "N/A"), rb.get("spec_graph", "N/A"), required=False),
+        "perf_warns": sorted(set(ra["perf_warns"] + rb["perf_warns"])),
+        "sub_cases": {key_a: ra, key_b: rb},
+    }
+    if include_reuse:
+        out["reuse_mode"] = _worst_reuse(ra["reuse_mode"], rb["reuse_mode"])
+        out["reused_pct"] = min(ra["reused_pct"], rb["reused_pct"])
+    return out
+
+
+def _run_concurrent_c2_probe(url: str, prompts: tuple[str, str], max_tokens: int = 96) -> None:
+    with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
+        futs = [pool.submit(_chat_completion, url, p, max_tokens) for p in prompts]
+        for fut in futs:
+            out = fut.result()
+            if not out.strip():
+                raise RuntimeError("empty response during C=2 batch MTP probe")
+
+
+def _min_total_tokens_per_round(records: list[dict[str, Any]]) -> float:
+    if not records:
+        return 0.0
+    return round(min(1.0 + float(r.get("accept_rate") or 0.0) for r in records), 3)
+
+
+def _run_batch_matrix_case(
+    seppia_bin: Path,
+    model_path: Path,
+    extra_args: list[str],
+    port: int,
+    model_id: str,
+) -> dict[str, Any]:
+    c2_prompts_before = (
+        "Write a concise deterministic checklist of 8 numbered steps for verifying a CUDA graph capture.",
+        "Explain in 6 short bullet points how paged KV cache reuse works across multi-turn prompts.",
+    )
+    c2_prompts_after = (
+        "List 8 distinct prime numbers above 100 and state their sum in one final sentence.",
+        "Summarize in 6 concise sentences how speculative decoding verifies draft tokens in parallel.",
+    )
+    extra = ["--max-batch", "4", "--kv-grow", "on", *extra_args]
+    with managed_server(seppia_bin, model_path, extra, port) as (url, log_path):
+        before_offset = len(parse_perf_lines(log_path.read_text(encoding="utf-8", errors="replace"))["records"])
+        _run_concurrent_c2_probe(url, c2_prompts_before, max_tokens=96)
+        after_c2_perf = parse_perf_lines(log_path.read_text(encoding="utf-8", errors="replace"))
+        c2_recs = after_c2_perf["records"][before_offset:]
+
+        id_rc = subprocess.run(
+            [
+                sys.executable,
+                str(ROOT / "scripts" / "check_serve_identity.py"),
+                "--url", url,
+                "--concurrency", "4",
+                "--long-prompt",
+                "--strict-perf",
+            ],
+            cwd=ROOT,
+            capture_output=True,
+            text=True,
+        )
+
+        before_post_offset = len(parse_perf_lines(log_path.read_text(encoding="utf-8", errors="replace"))["records"])
+        _run_concurrent_c2_probe(url, c2_prompts_after, max_tokens=96)
+        full_perf = parse_perf_lines(log_path.read_text(encoding="utf-8", errors="replace"))
+        post_c2_recs = full_perf["records"][before_post_offset:]
+
+        stats_raw = _http_json(f"{url}/v1/stats", None, timeout_s=10.0)
+        sstats = parse_server_stats(stats_raw)
+
+    spec_graph = sstats["spec_graph"]
+    for rec in (*c2_recs, *post_c2_recs):
+        spec_graph = _worst_graph(spec_graph, rec.get("spec_graph", "N/A"), required=True)
+
+    return {
+        "model_id": model_id,
+        "requested_slots": 4,
+        "actual_slots": sstats["actual_slots"],
+        "serve_identity_pass": id_rc.returncode == 0,
+        "require_spec_graph": True,
+        "decode_graph": sstats["decode_graph"],
+        "spec_graph": spec_graph,
+        "c2_accept_rate": _min_total_tokens_per_round(c2_recs),
+        "post_c4_c2_accept_rate": _min_total_tokens_per_round(post_c2_recs),
+        "perf_warns": sorted(set(full_perf["perf_warns"] + sstats["perf_warns"])),
+    }
+
+
+def _run_case(
+    spec: dict[str, Any],
+    *,
+    seppia_bin: Path,
+    manifest: dict[str, Path],
+    port: int,
+    with_nsys: bool,
+    with_truetok: bool,
+) -> dict[str, Any]:
+    cid = spec["id"]
+
+    if cid == "A1_kv_8bit_reuse":
+        return _run_two_turn_reuse(
+            seppia_bin,
+            manifest["qwen4_iq4xs"],
+            ["--drafter", "dflash2", "--drafter-path", str(manifest["qwen4_dflash2"]), "--quant", "kv=int8", "--ctx", "65536", "--strict-fastpath"],
+            port,
+            "int8",
+            "qwen4_iq4xs",
+        )
+
+    if cid == "A2_kv_fp8_reuse":
+        return _run_two_turn_reuse(
+            seppia_bin,
+            manifest["qwen36_fp8_or_nvfp4"],
+            build_a2_args(manifest),
+            port,
+            "fp8",
+            "qwen36_fp8_or_nvfp4",
+        )
+
+    if cid == "A3_kv_seal2_1m":
+        return _run_two_turn_reuse(
+            seppia_bin,
+            manifest["qwen4_iq4xs"],
+            ["--drafter", "dflash2", "--drafter-path", str(manifest["qwen4_dflash2"]), "--quant", "kv=seal2", "--ctx", "1048576", "--kv-grow", "on", "--strict-fastpath"],
+            port,
+            "seal2",
+            "qwen4_iq4xs",
+            moe_slot_floor=200,
+        )
+
+    if cid == "A4_kv_seal4_seal42":
+        r4 = _run_two_turn_reuse(
+            seppia_bin, manifest["qwen4_iq4xs"], ["--quant", "kv=seal4", "--ctx", "65536", "--strict-fastpath"], port, "seal4", "qwen4_iq4xs"
+        )
+        r42 = _run_two_turn_reuse(
+            seppia_bin, manifest["qwen4_iq4xs"], ["--quant", "kv=seal42", "--ctx", "65536", "--strict-fastpath"], port, "seal42", "qwen4_iq4xs"
+        )
+        return _merge_two_turn_pair("qwen4_iq4xs", "seal4+seal42", "seal4", r4, "seal42", r42)
+
+    if cid == "A5_kv_k8v4_tq4":
+        rk = _run_two_turn_reuse(
+            seppia_bin, manifest["inkling2_q4km"], ["--quant", "kv=k8v4", "--ctx", "32768", "--strict-fastpath"], port, "k8v4", "inkling2_q4km"
+        )
+        rt = _run_two_turn_reuse(
+            seppia_bin, manifest["inkling2_q4km"], ["--quant", "kv=tq4", "--ctx", "32768", "--strict-fastpath"], port, "tq4", "inkling2_q4km"
+        )
+        return _merge_two_turn_pair("inkling2_q4km", "k8v4+tq4", "k8v4", rk, "tq4", rt)
+
+    if cid in ("B1_tight_20g_qwen4", "B2_tight_12g_qwen4"):
+        budget_gb = 20 if cid == "B1_tight_20g_qwen4" else 12
+        slot_floor = 200 if cid == "B1_tight_20g_qwen4" else 100
+        res = _run_two_turn_reuse(
+            seppia_bin,
+            manifest["qwen4_iq4xs"],
+            [
+                "--drafter", "dflash2",
+                "--drafter-path", str(manifest["qwen4_dflash2"]),
+                "--vram-budget", f"{budget_gb}gb",
+                "--quant", "kv=int8",
+                "--ctx", "65536",
+                "--kv-grow", "on",
+            ],
+            port,
+            "int8",
+            "qwen4_iq4xs",
+            moe_slot_floor=slot_floor,
+        )
+        res["vram_budget_gb"] = budget_gb
+        return res
+
+    if cid == "B3_tight_12g_mistral5":
+        b3_args = build_b3_subcase_args()
+        r_mx = _run_two_turn_reuse(
+            seppia_bin,
+            manifest["mistral5_mxfp4"],
+            b3_args["mxfp4_24g"],
+            port,
+            "fp8",
+            "mistral5_mxfp4",
+        )
+        r_q4 = _run_two_turn_reuse(
+            seppia_bin,
+            manifest["mistral5_q4kxl"],
+            b3_args["q4kxl_12g"],
+            port,
+            "fp8",
+            "mistral5_q4kxl",
+        )
+        return _merge_two_turn_pair(
+            "mistral5_mxfp4+q4kxl", "fp8", "mxfp4_24g", r_mx, "q4kxl_12g", r_q4
+        )
+
+    if cid == "C1_batch3_kvgrow_identity":
+        extra = [
+            "--drafter", "dflash2",
+            "--drafter-path", str(manifest["qwen4_dflash2"]),
+            "--max-batch", "3",
+            "--kv-grow", "on",
+            "--vram-budget", "20gb",
+            "--ctx", "65536",
+        ]
+        with managed_server(seppia_bin, manifest["qwen4_iq4xs"], extra, port) as (url, _log_path):
+            id_rc = subprocess.run(
+                [
+                    sys.executable,
+                    str(ROOT / "scripts" / "check_serve_identity.py"),
+                    "--url", url,
+                    "--concurrency", "3",
+                    "--long-prompt",
+                    "--strict-perf",
+                ],
+                cwd=ROOT,
+                capture_output=True,
+                text=True,
+            )
+            stats_raw = _http_json(f"{url}/v1/stats", None, timeout_s=10.0)
+            sstats = parse_server_stats(stats_raw)
+            return {
+                "requested_slots": 3,
+                "actual_slots": sstats["actual_slots"],
+                "serve_identity_pass": id_rc.returncode == 0,
+                "decode_graph": sstats["decode_graph"],
+                "spec_graph": sstats["spec_graph"],
+                "perf_warns": sstats["perf_warns"],
+            }
+
+    if cid == "C2_batch_matrix_nemochonk":
+        return _run_batch_matrix_case(
+            seppia_bin,
+            manifest["mistral5_mxfp4"],
+            ["--vision", "off", "--ctx", "32768"],
+            port,
+            "mistral5_mxfp4",
+        )
+
+    if cid == "C3_batch_matrix_qwen":
+        return _run_batch_matrix_case(
+            seppia_bin,
+            manifest["qwen4_iq4xs"],
+            ["--ctx", "32768"],
+            port,
+            "qwen4_iq4xs",
+        )
+
+    if cid == "D1_quant_lora_ctrlvec":
+        probe_prompt = "State 17 * 23 as a single integer and nothing else."
+        warns: list[str] = []
+
+        def run_probe(model_path: Path, extra_args: list[str]) -> str:
+            with managed_server(seppia_bin, model_path, ["--ctx", "8192", *extra_args], port) as (url, log_path):
+                out_text = _chat_completion(url, probe_prompt, max_tokens=32)
+                log_text = log_path.read_text(encoding="utf-8", errors="replace")
+            warns.extend(parse_perf_lines(log_text)["perf_warns"])
+            return out_text
+
+        with tempfile.TemporaryDirectory(prefix="seppia_gate_d1_") as tmp_s:
+            tmp = Path(tmp_s)
+            q36 = manifest["qwen36_fp8_or_nvfp4"]
+            q4 = manifest["qwen4_iq4xs"]
+            q_stem, q_in, q_out = detect_q_proj_target(q36)
+            lora_zero = write_synthetic_lora_safetensors(
+                tmp / "lora_zero",
+                tensor_prefix=q_stem,
+                in_features=q_in,
+                out_features=q_out,
+                zero_delta=True,
+            )
+            lora_active = write_synthetic_lora_safetensors(
+                tmp / "lora_active",
+                tensor_prefix=q_stem,
+                in_features=q_in,
+                out_features=q_out,
+                zero_delta=False,
+            )
+            cv_path = tmp / "ctrlvec.gguf"
+            write_synthetic_control_vector_gguf(cv_path)
+
+            base_q36 = run_probe(q36, [])
+            zero_q36 = run_probe(q36, ["--lora", f"{lora_zero}:1.0"])
+            act_q36 = run_probe(q36, ["--lora", f"{lora_active}:1.0"])
+            base_q4 = run_probe(q4, [])
+            zero_cv = run_probe(q4, ["--control-vector", f"{cv_path}:0.0"])
+            act_cv = run_probe(q4, ["--control-vector", f"{cv_path}:0.5"])
+
+        return {
+            "lora_target_prefix": q_stem,
+            "lora_in_features": q_in,
+            "lora_out_features": q_out,
+            "lora_zero_delta_exact": base_q36 == zero_q36 and bool(base_q36.strip()),
+            "lora_active_ok": bool(act_q36.strip()),
+            "ctrlvec_zero_delta_exact": base_q4 == zero_cv and bool(base_q4.strip()),
+            "ctrlvec_active_ok": bool(act_cv.strip()),
+            "perf_warns": sorted(set(warns)),
+        }
+
+    if cid == "E1_mem_leak_and_quality":
+        with tempfile.TemporaryDirectory(prefix="seppia_gate_e1_") as tmp_s:
+            mem_json = Path(tmp_s) / "mem.json"
+            mem_cmd = [
+                sys.executable,
+                str(ROOT / "scripts" / "profile_mem.py"),
+                "--repeat", "2",
+                "--max-vram-leak-mb", "0",
+                "--forbid-nonzero",
+                "--forbid-orphans",
+                "--json", str(mem_json),
+                "--",
+                str(seppia_bin),
+                "bench",
+                str(manifest["qwen4_iq4xs"]),
+                "--drafter", "dflash2",
+                "--drafter-path", str(manifest["qwen4_dflash2"]),
+                "--suite", "smoke",
+                "--limit", "1",
+                "--runs", "1",
+            ]
+            pm = subprocess.run(mem_cmd, cwd=ROOT, capture_output=True, text=True)
+            if pm.returncode != 0 or not mem_json.is_file():
+                raise RuntimeError(f"profile_mem failed (rc={pm.returncode}): {pm.stderr[-500:]}")
+            mdata = json.loads(mem_json.read_text(encoding="utf-8"))
+            runs = mdata.get("runs") or []
+            vram_leak = max((float(r.get("vram_leak_mb") or 0.0) for r in runs), default=0.0)
+            orphans = max((int(r.get("orphan_count") or 0) for r in runs), default=0)
+            fd_leak = (
+                max(0, int(runs[-1].get("peak_fds") or 0) - int(runs[0].get("peak_fds") or 0))
+                if len(runs) >= 2
+                else 0
+            )
+            out: dict[str, Any] = {
+                "vram_leak_mb": vram_leak,
+                "fd_leak": fd_leak,
+                "orphans": orphans,
+                "perf_warns": [],
+            }
+            if "qwen4_logits_ref" in manifest and manifest["qwen4_logits_ref"].exists():
+                val_p = subprocess.run(
+                    [
+                        str(seppia_bin),
+                        "validate",
+                        str(manifest["qwen4_iq4xs"]),
+                        "--compare-logits",
+                        str(manifest["qwen4_logits_ref"]),
+                    ],
+                    cwd=ROOT,
+                    capture_output=True,
+                    text=True,
+                )
+                if val_p.returncode != 0:
+                    raise RuntimeError(f"validate --compare-logits failed: {val_p.stderr[-400:]}")
+                m_kl = LOGIT_KL_RE.search(val_p.stdout + "\n" + val_p.stderr)
+                out["logit_kl_max"] = float(m_kl.group(1)) if m_kl else 0.0
+            if with_truetok and shutil.which("truetok"):
+                tt = subprocess.run(
+                    ["truetok", "--tier", "core", "--model", str(manifest["qwen4_iq4xs"])],
+                    cwd=ROOT,
+                    capture_output=True,
+                    text=True,
+                )
+                if tt.returncode != 0:
+                    raise RuntimeError(f"truetok failed (rc={tt.returncode})")
+                m_tt = TRUETOK_SCORE_RE.search(tt.stdout)
+                if m_tt:
+                    out["truetok_core_score"] = float(m_tt.group(1))
+            if with_nsys:
+                trace_prefix = Path(tmp_s) / "e1_nsys"
+                nsys_p = subprocess.run(
+                    [
+                        str(ROOT / "scripts" / "profile_nsys.sh"),
+                        "-o", str(trace_prefix),
+                        "--",
+                        str(seppia_bin),
+                        "bench",
+                        str(manifest["qwen4_iq4xs"]),
+                        "--drafter", "dflash2",
+                        "--drafter-path", str(manifest["qwen4_dflash2"]),
+                        "--suite", "smoke",
+                        "--limit", "1",
+                        "--runs", "1",
+                    ],
+                    cwd=ROOT,
+                    capture_output=True,
+                    text=True,
+                )
+                sqlite_path = Path(f"{trace_prefix}.sqlite")
+                if nsys_p.returncode != 0 or not sqlite_path.is_file():
+                    raise RuntimeError(f"profile_nsys.sh failed (rc={nsys_p.returncode}): {nsys_p.stderr[-400:]}")
+                bud_p = subprocess.run(
+                    [
+                        sys.executable,
+                        str(ROOT / "scripts" / "check_nsys_budget.py"),
+                        "--sqlite", str(sqlite_path),
+                        "--strict",
+                    ],
+                    cwd=ROOT,
+                    capture_output=True,
+                    text=True,
+                )
+                if bud_p.returncode != 0:
+                    raise RuntimeError(f"check_nsys_budget.py failed (rc={bud_p.returncode}): {bud_p.stderr[-400:]}")
+                out["nsys_checked"] = True
+            return out
+
+    if cid == "Z1_zero_flag_defaults":
+        model_path = manifest["qwen4_iq4xs"]
+        extra_args: list[str] = []
+        forbidden = assert_zero_tuning_flags(extra_args)
+        plan_proc = subprocess.run(
+            [str(seppia_bin), "plan", str(model_path), "--json"],
+            cwd=ROOT,
+            capture_output=True,
+            text=True,
+        )
+        if plan_proc.returncode != 0:
+            raise RuntimeError(f"seppia plan --json failed (rc={plan_proc.returncode}): {plan_proc.stderr[-400:]}")
+        plan_doc = json.loads(plan_proc.stdout)
+        prompt = make_reuse_prompt(2048)
+        with managed_server(seppia_bin, model_path, extra_args, port) as (url, log_path):
+            _chat_completion(url, prompt, max_tokens=64)
+            _chat_completion(url, prompt + "\nConfirm again concisely.", max_tokens=64)
+            stats_raw = _http_json(f"{url}/v1/stats", None, timeout_s=10.0)
+            log_text = log_path.read_text(encoding="utf-8", errors="replace")
+        perf = parse_perf_lines(log_text)
+        sstats = parse_server_stats(stats_raw)
+        recs = perf["records"]
+        if len(recs) < 2:
+            raise RuntimeError(f"Z1 expected >=2 [seppia:perf] lines, got {len(recs)}")
+        turn1, turn2 = recs[-2], recs[-1]
+        parity_errors = validate_plan_vs_stats_parity(plan_doc, stats_raw)
+        return {
+            "model_id": "qwen4_iq4xs",
+            "kv_format": sstats["kv_format"] or turn2["kv_format"],
+            "zero_tuning_flags_ok": len(forbidden) == 0,
+            "forbidden_tuning_flags": forbidden,
+            "plan_stats_parity_errors": parity_errors,
+            "require_l2_hints": True,
+            "l2_hints": sstats["l2_hints"] if sstats["l2_hints"] != "N/A" else turn2["l2_hints"],
+            "decode_graph": turn2["decode_graph"],
+            "spec_graph": turn2["spec_graph"],
+            "reuse_mode": turn2["reuse_mode"],
+            "reused_pct": turn2["reused_pct"],
+            "prefill_tok_s": turn1["prefill_tok_s"],
+            "decode_tok_s": turn2["decode_tok_s"],
+            "accept_rate": turn2["accept_rate"],
+            "perf_warns": sorted(set(perf["perf_warns"] + sstats["perf_warns"])),
+        }
+
+    if cid == "L1_long_ctx_kv_grow":
+        model_path = manifest["qwen4_iq4xs"]
+        extra_args = build_l1_args(manifest, kv_format="fp8", ctx_tokens=1048576)
+        short_prompt = "State 19 * 29 as a single integer."
+        long_prompt = make_reuse_prompt(524288)
+        with managed_server(seppia_bin, model_path, extra_args, port, startup_timeout_s=240.0) as (url, log_path):
+            _chat_completion(url, short_prompt, max_tokens=32)
+            stats_before = _http_json(f"{url}/v1/stats", None, timeout_s=10.0)
+            _chat_completion(url, long_prompt, max_tokens=32)
+            stats_peak = _http_json(f"{url}/v1/stats", None, timeout_s=10.0)
+            _chat_completion(url, short_prompt + " Again.", max_tokens=32)
+            stats_after = _http_json(f"{url}/v1/stats", None, timeout_s=10.0)
+            log_text = log_path.read_text(encoding="utf-8", errors="replace")
+        perf = parse_perf_lines(log_text)
+        s_before = parse_server_stats(stats_before)
+        s_peak = parse_server_stats(stats_peak)
+        s_after = parse_server_stats(stats_after)
+        recs = perf["records"]
+        if len(recs) < 3:
+            raise RuntimeError(f"L1 expected >=3 [seppia:perf] lines, got {len(recs)}")
+        regrow_ok = True
+        if s_after["min_layer_live_slots"] is not None and s_after["max_layer_slots"] is not None:
+            regrow_ok = s_after["min_layer_live_slots"] >= s_after["max_layer_slots"]
+        return {
+            "model_id": "qwen4_iq4xs",
+            "kv_format": s_peak["kv_format"] or "fp8",
+            "decode_graph": recs[-1]["decode_graph"],
+            "spec_graph": recs[-1]["spec_graph"],
+            "prefill_tok_s": recs[-2]["prefill_tok_s"],
+            "decode_tok_s": recs[-1]["decode_tok_s"],
+            "kv_mapped_pages_before": s_before["kv_mapped_pages"],
+            "kv_mapped_pages_peak": s_peak["kv_mapped_pages"],
+            "kv_mapped_pages_after": s_after["kv_mapped_pages"],
+            "spill_elastic_layers": s_peak["spill_elastic_layers"],
+            "spill_hit_pct": s_peak["spill_hit_pct"],
+            "min_layer_live_slots_peak": s_peak["min_layer_live_slots"],
+            "min_layer_live_slots_after": s_after["min_layer_live_slots"],
+            "max_layer_slots": s_after["max_layer_slots"],
+            "regrow_recovered": regrow_ok,
+            "perf_warns": sorted(set(perf["perf_warns"] + s_after["perf_warns"])),
+        }
+
+    raise ValueError(f"unknown case id: {cid}")
+
+
+def collect_hardware_metadata() -> dict[str, Any]:
+    hw: dict[str, Any] = {
+        "gpu_name": "unknown",
+        "cc": "unknown",
+        "vram_gib": 0.0,
+        "cuda_toolkit": "unknown",
+        "driver": "unknown",
+        "host_ram_gib": 0.0,
+    }
+    if shutil.which("nvidia-smi"):
+        with contextlib.suppress(OSError, subprocess.SubprocessError, ValueError):
+            r = subprocess.run(
+                [
+                    "nvidia-smi",
+                    "--query-gpu=name,compute_cap,memory.total,driver_version",
+                    "--format=csv,noheader,nounits",
+                ],
+                capture_output=True,
+                text=True,
+                timeout=5.0,
+            )
+            if r.returncode == 0 and r.stdout.strip():
+                parts = [p.strip() for p in r.stdout.strip().splitlines()[0].split(",")]
+                if len(parts) >= 4:
+                    hw["gpu_name"] = parts[0]
+                    hw["cc"] = "sm_" + parts[1].replace(".", "")
+                    hw["vram_gib"] = round(float(parts[2]) / 1024.0, 2)
+                    hw["driver"] = parts[3]
+    try:
+        meminfo = Path("/proc/meminfo").read_text(encoding="utf-8", errors="replace")
+        m = re.search(r"MemTotal:\s+(\d+)\s+kB", meminfo)
+        if m:
+            hw["host_ram_gib"] = round(int(m.group(1)) / (1024.0 * 1024.0), 1)
+    except OSError:
+        pass
+    return hw
+
+
+def current_git_sha() -> str:
+    try:
+        r = subprocess.run(["git", "rev-parse", "--short", "HEAD"], cwd=ROOT, capture_output=True, text=True, timeout=5.0)
+        if r.returncode == 0:
+            return r.stdout.strip()
+    except (OSError, subprocess.SubprocessError):
+        pass
+    return "unknown"
+
+
+def _unescape_mount_path(raw: str) -> str:
+    return (
+        raw.replace("\\040", " ")
+        .replace("\\011", "\t")
+        .replace("\\012", "\n")
+        .replace("\\134", "\\")
+    )
+
+
+def _detect_mount_fstype(target_path: Path, mounts_text: str | None = None) -> tuple[str, str]:
+    try:
+        resolved = str(target_path.resolve()) if target_path.exists() else os.path.abspath(str(target_path))
+    except OSError:
+        resolved = os.path.abspath(str(target_path))
+
+    if mounts_text is None:
+        try:
+            mounts_text = Path("/proc/mounts").read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            return "unknown", ""
+
+    best_mp = ""
+    best_fs = "unknown"
+    for line in mounts_text.splitlines():
+        parts = line.split()
+        if len(parts) < 3:
+            continue
+        mp = _unescape_mount_path(parts[1])
+        fs = parts[2].lower()
+        matches = (mp == "/") or (resolved == mp) or resolved.startswith(mp.rstrip("/") + "/")
+        if matches and len(mp) >= len(best_mp):
+            best_mp = mp
+            best_fs = fs
+    return best_fs, best_mp
+
+
+def _measure_model_bytes(path: Path) -> int | None:
+    if not path.exists():
+        return None
+    if path.is_file():
+        m = SPLIT_GGUF_RE.match(path.name)
+        if m:
+            prefix, _, total_s = m.groups()
+            total = 0
+            found = 0
+            for shard in path.parent.glob(f"{glob.escape(prefix)}-*-of-{glob.escape(total_s)}.gguf"):
+                try:
+                    total += shard.stat().st_size
+                    found += 1
+                except OSError:
+                    continue
+            if found > 0:
+                return total
+        try:
+            return path.stat().st_size
+        except OSError:
+            return None
+    if path.is_dir():
+        weight_total = 0
+        all_total = 0
+        with contextlib.suppress(OSError):
+            for entry in path.rglob("*"):
+                if not entry.is_file():
+                    continue
+                try:
+                    sz = entry.stat().st_size
+                except OSError:
+                    continue
+                all_total += sz
+                if entry.suffix.lower() in (".safetensors", ".gguf", ".bin"):
+                    weight_total += sz
+        return weight_total if weight_total > 0 else (all_total if all_total > 0 else 0)
+    return None
+
+
+def _read_mem_available_bytes(meminfo_text: str | None = None) -> int | None:
+    if meminfo_text is None:
+        try:
+            meminfo_text = Path("/proc/meminfo").read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            return None
+    m = re.search(r"MemAvailable:\s+(\d+)\s+kB", meminfo_text)
+    if not m:
+        m = re.search(r"MemFree:\s+(\d+)\s+kB", meminfo_text)
+    return int(m.group(1)) * 1024 if m else None
+
+
+def _parse_cgroup_bytes(raw: str | None, *, allow_zero: bool = False) -> int | None:
+    if raw is None:
+        return None
+    s = raw.strip().lower()
+    if not s or s == "max":
+        return None
+    try:
+        val = int(s)
+    except ValueError:
+        return None
+    if val < 0 or (not allow_zero and val == 0) or val >= (1 << 60):
+        return None
+    return val
+
+
+def _reclaimable_file_bytes(stat_text: str | None) -> int:
+    if not stat_text:
+        return 0
+    fields: dict[str, int] = {}
+    keys = ("inactive_file", "active_file", "file_dirty", "file_writeback", "dirty", "writeback")
+    for line in stat_text.splitlines():
+        parts = line.split()
+        if len(parts) >= 2 and parts[0] in keys:
+            with contextlib.suppress(ValueError):
+                fields[parts[0]] = int(parts[1])
+    total_file = fields.get("inactive_file", 0) + fields.get("active_file", 0)
+    dirty = fields.get("file_dirty", fields.get("dirty", 0))
+    writeback = fields.get("file_writeback", fields.get("writeback", 0))
+    return max(0, total_file - dirty - writeback)
+
+
+def _read_optional_text(path: Path) -> str | None:
+    try:
+        return path.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return None
+
+
+def _cgroup_ancestor_dirs(base: Path, rel_path: str) -> list[Path]:
+    dirs: list[Path] = [base]
+    for part in rel_path.strip("/").split("/"):
+        if not part or part == ".":
+            continue
+        if part == ".." or len(dirs) >= 64:
+            return []
+        dirs.append(dirs[-1] / part)
+    return dirs
+
+
+def _walk_cgroup_limits(
+    dirs: list[Path],
+    *,
+    max_file: str,
+    cur_file: str,
+) -> tuple[int | None, int | None]:
+    tightest_limit: int | None = None
+    tightest_avail: int | None = None
+    for d in reversed(dirs):
+        lim = _parse_cgroup_bytes(_read_optional_text(d / max_file))
+        if lim is None:
+            continue
+        cur = _parse_cgroup_bytes(_read_optional_text(d / cur_file), allow_zero=True) or 0
+        reclaim = _reclaimable_file_bytes(_read_optional_text(d / "memory.stat"))
+        used = max(0, cur - reclaim)
+        avail = max(0, lim - used)
+        tightest_limit = lim if tightest_limit is None else min(tightest_limit, lim)
+        tightest_avail = avail if tightest_avail is None else min(tightest_avail, avail)
+    return tightest_limit, tightest_avail
+
+
+def _read_cgroup_memory(
+    *,
+    cgroup_max_text: str | None = None,
+    cgroup_current_text: str | None = None,
+    cgroup_stat_text: str | None = None,
+    proc_cgroup_path: Path = Path("/proc/self/cgroup"),
+    cgroup_root: Path = Path("/sys/fs/cgroup"),
+) -> tuple[int | None, int | None]:
+    if cgroup_max_text is not None:
+        lim = _parse_cgroup_bytes(cgroup_max_text)
+        if lim is None:
+            return None, None
+        cur = _parse_cgroup_bytes(cgroup_current_text, allow_zero=True) or 0
+        reclaim = _reclaimable_file_bytes(cgroup_stat_text)
+        used = max(0, cur - reclaim)
+        return lim, max(0, lim - used)
+
+    proc_text = _read_optional_text(proc_cgroup_path)
+    v2_rel: str | None = None
+    v1_mem_rel: str | None = None
+    if proc_text:
+        for line in proc_text.splitlines():
+            parts = line.split(":", 2)
+            if len(parts) != 3:
+                continue
+            hier, controllers, rel = parts[0].strip(), parts[1].strip(), parts[2].strip()
+            if hier == "0" and not controllers and v2_rel is None:
+                v2_rel = rel
+            elif "memory" in controllers.split(",") and v1_mem_rel is None:
+                v1_mem_rel = rel
+
+    if v2_rel is not None:
+        v2_dirs = _cgroup_ancestor_dirs(cgroup_root, v2_rel)
+        lim, avail = _walk_cgroup_limits(v2_dirs, max_file="memory.max", cur_file="memory.current")
+        if lim is not None:
+            return lim, avail
+
+    v1_base = cgroup_root / "memory"
+    v1_dirs = _cgroup_ancestor_dirs(v1_base, v1_mem_rel) if v1_mem_rel is not None else [v1_base]
+    return _walk_cgroup_limits(v1_dirs, max_file="memory.limit_in_bytes", cur_file="memory.usage_in_bytes")
+
+
+def detect_backing_tier(
+    model_path: Path,
+    *,
+    mounts_text: str | None = None,
+    meminfo_text: str | None = None,
+    cgroup_max_text: str | None = None,
+    cgroup_current_text: str | None = None,
+    cgroup_stat_text: str | None = None,
+    proc_cgroup_path: Path = Path("/proc/self/cgroup"),
+    cgroup_root: Path = Path("/sys/fs/cgroup"),
+    model_size_bytes: int | None = None,
+) -> dict[str, Any]:
+    """Classify host backing tier (ram | nvme_mmap | nfs_mmap | unknown) for a model path."""
+    gib = 1024.0 ** 3
+    fs_type, mount_point = _detect_mount_fstype(model_path, mounts_text=mounts_text)
+    size_bytes = model_size_bytes if model_size_bytes is not None else _measure_model_bytes(model_path)
+    mem_avail = _read_mem_available_bytes(meminfo_text=meminfo_text)
+    cg_limit, cg_avail = _read_cgroup_memory(
+        cgroup_max_text=cgroup_max_text,
+        cgroup_current_text=cgroup_current_text,
+        cgroup_stat_text=cgroup_stat_text,
+        proc_cgroup_path=proc_cgroup_path,
+        cgroup_root=cgroup_root,
+    )
+
+    if mem_avail is not None and cg_avail is not None:
+        eff_ram = min(mem_avail, cg_avail)
+        ram_source = "cgroup memory.max" if cg_avail < mem_avail else "host MemAvailable"
+    elif cg_avail is not None:
+        eff_ram = cg_avail
+        ram_source = "cgroup memory.max"
+    elif mem_avail is not None:
+        eff_ram = mem_avail
+        ram_source = "host MemAvailable"
+    else:
+        eff_ram = None
+        ram_source = "unavailable"
+
+    is_remote_fs = fs_type in REMOTE_FS_TYPES or fs_type.startswith("fuse.")
+    if is_remote_fs:
+        tier = "nfs_mmap"
+        reason = f"remote/FUSE filesystem ({fs_type} on {mount_point or '?'})"
+    elif size_bytes is None or eff_ram is None:
+        tier = "unknown"
+        reason = "missing model size or host/cgroup memory stats"
+    elif size_bytes > int(eff_ram * RAM_FIT_HEADROOM):
+        tier = "nvme_mmap"
+        reason = (
+            f"model {size_bytes / gib:.2f} GiB > {int(RAM_FIT_HEADROOM * 100)}% of "
+            f"{ram_source} ({eff_ram / gib:.2f} GiB)"
+        )
+    else:
+        tier = "ram"
+        reason = (
+            f"model {size_bytes / gib:.2f} GiB fits within {int(RAM_FIT_HEADROOM * 100)}% of "
+            f"{ram_source} ({eff_ram / gib:.2f} GiB)"
+        )
+
+    return {
+        "tier": tier,
+        "fs_type": fs_type,
+        "mount_point": mount_point,
+        "model_size_gib": round(size_bytes / gib, 2) if size_bytes is not None else None,
+        "mem_available_gib": round(mem_avail / gib, 2) if mem_avail is not None else None,
+        "cgroup_limit_gib": round(cg_limit / gib, 2) if cg_limit is not None else None,
+        "effective_ram_gib": round(eff_ram / gib, 2) if eff_ram is not None else None,
+        "reason": reason,
+    }
+
+
+def _worst_backing_tier(tiers: list[str]) -> str:
+    if not tiers:
+        return "unknown"
+    return max(tiers, key=lambda t: BACKING_TIER_RANK.get(t, 1))
+
+
+def detect_manifest_backing(
+    manifest: dict[str, Path],
+    cases: list[dict[str, Any]],
+) -> tuple[str, dict[str, dict[str, Any]]]:
+    """Detect backing tier for every manifest slot referenced by the selected cases."""
+    slot_backing: dict[str, dict[str, Any]] = {}
+    for spec in cases:
+        for slot in (*spec.get("required_slots", ()), *spec.get("optional_slots", ())):
+            if slot in slot_backing or slot not in manifest:
+                continue
+            slot_backing[slot] = detect_backing_tier(manifest[slot])
+    overall = _worst_backing_tier([info["tier"] for info in slot_backing.values()])
+    return overall, slot_backing
+
+
+def _finite_num(val: Any) -> float | None:
+    if isinstance(val, bool) or not isinstance(val, (int, float)):
+        return None
+    f = float(val)
+    return f if math.isfinite(f) else None
+
+
+def _md_cell(val: Any, default: str = "") -> str:
+    s = str(val if val is not None else default).replace("\r", " ").replace("\n", " ").replace("|", "/")
+    return s.strip() or default
+
+
+def format_ledger_row(receipt: dict[str, Any]) -> str:
+    """Format standardized markdown ledger row(s) from a release gate receipt."""
+    hw = receipt.get("hardware") if isinstance(receipt.get("hardware"), dict) else {}
+    gpu_name = _md_cell(hw.get("gpu_name"), "unknown")
+    cc = _md_cell(hw.get("cc"), "unknown")
+    vram_gib = _finite_num(hw.get("vram_gib"))
+    gpu_desc = f"{gpu_name} ({cc}, {vram_gib:.0f} GiB)" if vram_gib is not None and vram_gib > 0 else gpu_name
+    date_utc = _md_cell(str(receipt.get("recorded_utc") or "")[:10], "unknown")
+    tag = _md_cell(receipt.get("tag"), "dev")
+    sha = _md_cell(receipt.get("git_sha"), "unknown")
+    default_backing = _md_cell(hw.get("backing_tier"), "unknown")
+    cases = receipt.get("cases") if isinstance(receipt.get("cases"), dict) else {}
+    raw_failures = receipt.get("failures")
+    failures = raw_failures if isinstance(raw_failures, list) else []
+
+    rows: list[str] = []
+    for cid, cdata in cases.items():
+        if not isinstance(cdata, dict):
+            continue
+        cid_s = _md_cell(cid, "case")
+        backing = _md_cell(cdata.get("backing_tier"), default_backing)
+        model_id = _md_cell(cdata.get("model_id"), "")
+        case_label = f"`{cid_s}` ({model_id})" if model_id else f"`{cid_s}`"
+        kv_fmt = _md_cell(cdata.get("kv_format"), "")
+        quant = f"`kv={kv_fmt}`" if kv_fmt else "-"
+        pf = _finite_num(cdata.get("prefill_tok_s"))
+        dc = _finite_num(cdata.get("decode_tok_s"))
+        pf_s = f"{pf:.1f}" if pf is not None and pf > 0 else "-"
+        dc_s = f"{dc:.1f}" if dc is not None and dc > 0 else "-"
+        tt_val = _finite_num(cdata.get("truetok_core_score"))
+        tt_s = f"core={tt_val:.4f}" if tt_val is not None else "skipped"
+        raw_status = str(cdata.get("status") or "")
+        if raw_status in ("PLANNED", "SKIPPED"):
+            status_s = raw_status
+        elif raw_status == "ERROR" or any(str(f).startswith(f"{cid}:") for f in failures):
+            status_s = "FAIL"
+        else:
+            status_s = "PASS"
+        rows.append(
+            f"| {date_utc} | `{tag}` | `{sha}` | {gpu_desc} | `backing={backing}` | "
+            f"{case_label} | {quant} | {pf_s} | {dc_s} | {tt_s} | {status_s} |"
+        )
+
+    if not rows:
+        status_s = "PASS" if receipt.get("passed") else "FAIL"
+        rows.append(
+            f"| {date_utc} | `{tag}` | `{sha}` | {gpu_desc} | `backing={default_backing}` | "
+            f"`summary` | - | - | - | skipped | {status_s} |"
+        )
+    return "\n".join(rows)
+
+
+def append_ledger(ledger_path: Path, receipt: dict[str, Any]) -> str:
+    """Append standardized markdown ledger rows to ledger_path (creating header if new)."""
+    rendered = format_ledger_row(receipt)
+    ledger_path.parent.mkdir(parents=True, exist_ok=True)
+    existing = ledger_path.read_text(encoding="utf-8") if ledger_path.exists() else ""
+    if not existing.strip():
+        ledger_path.write_text(LEDGER_HEADER + rendered + "\n", encoding="utf-8")
+    else:
+        sep = "" if existing.endswith("\n") else "\n"
+        with ledger_path.open("a", encoding="utf-8") as f:
+            f.write(sep + rendered + "\n")
+    return rendered
+
+
+def _emit_ledger(args: argparse.Namespace, receipt: dict[str, Any]) -> None:
+    if args.append_ledger:
+        append_ledger(Path(args.append_ledger), receipt)
+    if args.ledger_row:
+        print(format_ledger_row(receipt))
+
+
+def build_receipt(
+    *,
+    tag: str,
+    tier: str,
+    dry_run: bool,
+    cases: dict[str, dict[str, Any]],
+    failures: list[str],
+    policy: dict[str, float] | None = None,
+    backing_tier: str | None = None,
+    slot_backing: dict[str, dict[str, Any]] | None = None,
+) -> dict[str, Any]:
+    hw = collect_hardware_metadata()
+    hw["backing_tier"] = backing_tier or "unknown"
+    return {
+        "schema_version": SCHEMA_VERSION,
+        "tag": tag,
+        "tier": tier,
+        "dry_run": dry_run,
+        "git_sha": current_git_sha(),
+        "recorded_utc": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+        "hardware": hw,
+        "backing": slot_backing or {},
+        "ratchet_policy": {**DEFAULT_RATCHET_POLICY, **(policy or {})},
+        "cases": cases,
+        "failures": failures,
+        "passed": len(failures) == 0,
+    }
+
+
+def build_parser() -> argparse.ArgumentParser:
+    ap = argparse.ArgumentParser(description="Seppia Tier-3 pairwise real-weights pre-tag GPU gate")
+    ap.add_argument("--bin", required=True, help="Path to seppia binary")
+    ap.add_argument("--manifest", required=True, help="JSON mapping logical model slots to local paths")
+    ap.add_argument("--tier", choices=("quick", "pr", "release"), default="release")
+    ap.add_argument(
+        "--allow-missing",
+        action="store_true",
+        help="Allow missing checkpoints (permitted in --tier quick and --tier pr only)",
+    )
+    ap.add_argument("--dry-run", action="store_true", help="Validate manifest/baseline and print plan without running GPU jobs")
+    ap.add_argument("--tag", default="dev", help="Release tag label recorded in baseline/receipt JSON")
+    ap.add_argument("--record-baseline", default=None, help="Write baseline JSON to PATH")
+    ap.add_argument("--compare-baseline", default=None, help="Compare current run against baseline JSON at PATH")
+    ap.add_argument("--out", default=None, help="Write full receipt JSON to PATH")
+    ap.add_argument("--port", type=int, default=18080, help="Loopback port for seppia serve cases")
+    ap.add_argument("--cases", default=None, help="Optional comma-separated subset of case IDs")
+    ap.add_argument("--with-nsys", action="store_true", help="Enable check_nsys_budget.py in E1")
+    ap.add_argument("--with-truetok", action="store_true", help="Enable truetok --tier core in E1")
+    ap.add_argument("--require-truetok", action="store_true", help="Fail closed if truetok is unavailable")
+    ap.add_argument(
+        "--ledger-row",
+        action="store_true",
+        help="Print standardized markdown bench ledger row(s) with backing=<tier> tag",
+    )
+    ap.add_argument(
+        "--append-ledger",
+        default=None,
+        help="Append standardized markdown bench ledger row(s) to PATH (creates header if new)",
+    )
+    return ap
+
+
+def main(argv: list[str] | None = None) -> int:
+    ap = build_parser()
+    args = ap.parse_args(argv)
+
+    seppia_bin = Path(args.bin)
+    manifest_path = Path(args.manifest)
+    if not manifest_path.is_file():
+        print(f"ERROR: manifest not found: {manifest_path}", file=sys.stderr)
+        return 2
+    if not args.dry_run and not seppia_bin.is_file():
+        print(f"ERROR: seppia binary not found: {seppia_bin}", file=sys.stderr)
+        return 2
+    if args.require_truetok and not args.dry_run and not shutil.which("truetok"):
+        print("ERROR: --require-truetok set but 'truetok' is not in PATH", file=sys.stderr)
+        return 2
+    if args.with_nsys and not args.dry_run and not shutil.which("nsys") and not Path("/usr/local/cuda/bin/nsys").is_file():
+        print("ERROR: --with-nsys set but 'nsys' is not installed", file=sys.stderr)
+        return 2
+
+    baseline_doc: dict[str, Any] | None = None
+    if args.compare_baseline:
+        bp = Path(args.compare_baseline)
+        if not bp.is_file():
+            print(f"ERROR: baseline file not found: {bp}", file=sys.stderr)
+            return 2
+        try:
+            baseline_doc = json.loads(bp.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError) as exc:
+            print(f"ERROR: invalid baseline JSON ({bp}): {exc}", file=sys.stderr)
+            return 2
+
+    try:
+        manifest = load_and_resolve_manifest(manifest_path)
+    except (OSError, ValueError, json.JSONDecodeError) as exc:
+        print(f"ERROR: invalid manifest ({manifest_path}): {exc}", file=sys.stderr)
+        return 2
+
+    case_filter = args.cases.split(",") if args.cases else None
+    selected = select_cases(args.tier, case_filter)
+    if not selected:
+        print("ERROR: 0 cases selected", file=sys.stderr)
+        return 2
+
+    runnable, skipped, config_errors = validate_manifest_for_cases(
+        manifest,
+        selected,
+        tier=args.tier,
+        allow_missing=args.allow_missing,
+        check_exists=True,
+    )
+    if config_errors:
+        for err in config_errors:
+            print(f"ERROR: {err}", file=sys.stderr)
+        return 2
+
+    overall_backing, slot_backing = detect_manifest_backing(manifest, runnable)
+
+    def _case_backing(spec: dict[str, Any]) -> str:
+        tiers = [slot_backing[s]["tier"] for s in spec.get("required_slots", ()) if s in slot_backing]
+        return _worst_backing_tier(tiers) if tiers else overall_backing
+
+    cases_out: dict[str, dict[str, Any]] = {}
+    for cid, reason in skipped.items():
+        cases_out[cid] = {"status": "SKIPPED", "reason": reason}
+
+    failures: list[str] = []
+    if args.dry_run:
+        for spec in runnable:
+            cases_out[spec["id"]] = {
+                "status": "PLANNED",
+                "description": spec["description"],
+                "required_slots": list(spec["required_slots"]),
+                "backing_tier": _case_backing(spec),
+            }
+        receipt = build_receipt(
+            tag=args.tag,
+            tier=args.tier,
+            dry_run=True,
+            cases=cases_out,
+            failures=[],
+            backing_tier=overall_backing,
+            slot_backing=slot_backing,
+        )
+        if args.out:
+            p = Path(args.out)
+            p.parent.mkdir(parents=True, exist_ok=True)
+            p.write_text(json.dumps(receipt, indent=2) + "\n", encoding="utf-8")
+        _emit_ledger(args, receipt)
+        print(
+            f"RELEASE GATE DRY-RUN OK: {len(runnable)} planned, {len(skipped)} skipped "
+            f"(tier={args.tier}, backing={overall_backing})"
+        )
+        return 0
+
+    for spec in runnable:
+        cid = spec["id"]
+        print(f"==> [{cid}] {spec['description']} (backing={_case_backing(spec)})", flush=True)
+        try:
+            res = _run_case(
+                spec,
+                seppia_bin=seppia_bin,
+                manifest=manifest,
+                port=args.port,
+                with_nsys=args.with_nsys,
+                with_truetok=args.with_truetok or args.require_truetok,
+            )
+            res["status"] = "RUN"
+        except Exception as exc:  # noqa: BLE001
+            res = {"status": "ERROR", "error": str(exc)}
+        res["backing_tier"] = _case_backing(spec)
+        cases_out[cid] = res
+        case_fails = evaluate_case_floors(cid, res)
+        failures.extend(case_fails)
+        print(f"    -> {'PASS' if not case_fails else 'FAIL'} ({len(case_fails)} floor issues)", flush=True)
+
+    if baseline_doc is not None:
+        failures.extend(compare_against_baseline(cases_out, baseline_doc))
+
+    receipt = build_receipt(
+        tag=args.tag,
+        tier=args.tier,
+        dry_run=False,
+        cases=cases_out,
+        failures=failures,
+        backing_tier=overall_backing,
+        slot_backing=slot_backing,
+    )
+    for out_p in (args.out, args.record_baseline):
+        if out_p:
+            p = Path(out_p)
+            p.parent.mkdir(parents=True, exist_ok=True)
+            p.write_text(json.dumps(receipt, indent=2) + "\n", encoding="utf-8")
+    _emit_ledger(args, receipt)
+
+    if failures:
+        print("\nRELEASE GATE GPU: FAIL", file=sys.stderr)
+        for f in failures:
+            print(f"  - {f}", file=sys.stderr)
+        return 1
+
+    print("\nRELEASE GATE GPU: PASS")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

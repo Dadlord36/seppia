@@ -4,7 +4,7 @@
 #include "kernels/common/convert.cuh"
 #include "kernels/common/fp8x.cuh"
 #include "kernels/common/mma.cuh"
-#include "models/common/vision_kernels.cuh"
+#include "models/common/vision/kernels/device.cuh"
 #include "models/inkling2/kernels/vision/vision.h"
 
 #include <cuda_runtime.h>
@@ -168,10 +168,6 @@ qkv_post_kernel(const float* __restrict__ qkv, const float* __restrict__ bias,
     }
 }
 
-__device__ __forceinline__ float apply_act(float v, bool gelu) {
-    return gelu ? (0.5f * v * (1.0f + erff(v * vc::k_inv_sqrt2))) : v;
-}
-
 __global__ void __launch_bounds__(k_row_threads)
 bias_act_kernel(const float* __restrict__ x, const float* __restrict__ bias, int cols, bool gelu,
                 uint16_t* __restrict__ out_bf16) {
@@ -186,9 +182,9 @@ bias_act_kernel(const float* __restrict__ x, const float* __restrict__ bias, int
             v.z += b.z;
             v.w += b.w;
         }
+        auto act = [&](float val) { return gelu ? gelu_exact_f32(val) : val; };
         *reinterpret_cast<uint2*>(out_bf16 + base + c) =
-            make_uint2(pack_bf16x2(apply_act(v.x, gelu), apply_act(v.y, gelu)),
-                       pack_bf16x2(apply_act(v.z, gelu), apply_act(v.w, gelu)));
+            make_uint2(pack_bf16x2(act(v.x), act(v.y)), pack_bf16x2(act(v.z), act(v.w)));
     }
 }
 

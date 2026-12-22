@@ -1,0 +1,305 @@
+#pragma once
+
+#include "core/bump.h"
+#include "core/check.h"
+#include "core/checkpoint.h"
+#include "core/gguf.h"
+#include "core/math.h"
+#include "seppia/weights.h"
+#include "seppia/weights_policy.h"
+
+#include <cmath>
+#include <cstddef>
+#include <cstdint>
+#include <optional>
+#include <string>
+#include <string_view>
+#include <variant>
+#include <vector>
+
+namespace seppia::model {
+
+inline constexpr std::size_t k_align_bytes = 256;
+
+constexpr std::optional<weights::DenseFormat> storage_to_dense(weights::Storage s) noexcept {
+    switch (s) {
+        case weights::Storage::bf16: return weights::DenseFormat::bf16;
+        case weights::Storage::q4_0: return weights::DenseFormat::q4_0;
+        case weights::Storage::q4_1: return weights::DenseFormat::q4_1;
+        case weights::Storage::q5_0: return weights::DenseFormat::q5_0;
+        case weights::Storage::q5_1: return weights::DenseFormat::q5_1;
+        case weights::Storage::q8_0: return weights::DenseFormat::q8_0;
+        case weights::Storage::q2_0: return weights::DenseFormat::q2_0;
+        case weights::Storage::q2_k: return weights::DenseFormat::q2_k;
+        case weights::Storage::q3_k: return weights::DenseFormat::q3_k;
+        case weights::Storage::q4_k: return weights::DenseFormat::q4_k;
+        case weights::Storage::q5_k: return weights::DenseFormat::q5_k;
+        case weights::Storage::q6_k: return weights::DenseFormat::q6_k;
+        case weights::Storage::iq1_s: return weights::DenseFormat::iq1_s;
+        case weights::Storage::iq1_m: return weights::DenseFormat::iq1_m;
+        case weights::Storage::iq2_xxs: return weights::DenseFormat::iq2_xxs;
+        case weights::Storage::iq2_xs: return weights::DenseFormat::iq2_xs;
+        case weights::Storage::iq2_s: return weights::DenseFormat::iq2_s;
+        case weights::Storage::iq3_xxs: return weights::DenseFormat::iq3_xxs;
+        case weights::Storage::iq3_s: return weights::DenseFormat::iq3_s;
+        case weights::Storage::iq4_xs: return weights::DenseFormat::iq4_xs;
+        case weights::Storage::iq4_nl: return weights::DenseFormat::iq4_nl;
+        case weights::Storage::mxfp4: return weights::DenseFormat::mxfp4;
+        default: return std::nullopt;
+    }
+}
+
+constexpr std::optional<weights::ExpertFormat> storage_to_expert(weights::Storage s) noexcept {
+    switch (s) {
+        case weights::Storage::bf16: return weights::ExpertFormat::bf16;
+        case weights::Storage::q4_0: return weights::ExpertFormat::q4_0;
+        case weights::Storage::q4_1: return weights::ExpertFormat::q4_1;
+        case weights::Storage::q5_0: return weights::ExpertFormat::q5_0;
+        case weights::Storage::q5_1: return weights::ExpertFormat::q5_1;
+        case weights::Storage::q8_0: return weights::ExpertFormat::q8_0;
+        case weights::Storage::q2_0: return weights::ExpertFormat::q2_0;
+        case weights::Storage::q2_k: return weights::ExpertFormat::q2_k;
+        case weights::Storage::q3_k: return weights::ExpertFormat::q3_k;
+        case weights::Storage::q4_k: return weights::ExpertFormat::q4_k;
+        case weights::Storage::q5_k: return weights::ExpertFormat::q5_k;
+        case weights::Storage::q6_k: return weights::ExpertFormat::q6_k;
+        case weights::Storage::iq1_s: return weights::ExpertFormat::iq1_s;
+        case weights::Storage::iq1_m: return weights::ExpertFormat::iq1_m;
+        case weights::Storage::iq2_xxs: return weights::ExpertFormat::iq2_xxs;
+        case weights::Storage::iq2_xs: return weights::ExpertFormat::iq2_xs;
+        case weights::Storage::iq2_s: return weights::ExpertFormat::iq2_s;
+        case weights::Storage::iq3_xxs: return weights::ExpertFormat::iq3_xxs;
+        case weights::Storage::iq3_s: return weights::ExpertFormat::iq3_s;
+        case weights::Storage::iq4_xs: return weights::ExpertFormat::iq4_xs;
+        case weights::Storage::iq4_nl: return weights::ExpertFormat::iq4_nl;
+        case weights::Storage::mxfp4: return weights::ExpertFormat::mxfp4;
+        default: return std::nullopt;
+    }
+}
+
+struct CtNvfp4Names {
+    std::string weight_packed;
+    std::string weight_scale;
+    std::string weight_global_scale;
+    std::string input_global_scale;
+};
+
+inline std::optional<CtNvfp4Names> detect_ct_nvfp4(const checkpoint::Bundle& bundle,
+                                                   std::string_view module_prefix) {
+    if (module_prefix.empty()) return std::nullopt;
+    std::string base(module_prefix);
+    if (base.back() != '.') base.push_back('.');
+    CtNvfp4Names names{
+        base + "weight_packed",
+        base + "weight_scale",
+        base + "weight_global_scale",
+        {},
+    };
+    const checkpoint::TensorInfo* packed = bundle.find(names.weight_packed);
+    const checkpoint::TensorInfo* scale = bundle.find(names.weight_scale);
+    const checkpoint::TensorInfo* global_scale = bundle.find(names.weight_global_scale);
+    if (packed == nullptr || scale == nullptr || global_scale == nullptr) return std::nullopt;
+    if (packed->storage != weights::Storage::u8 ||
+        scale->storage != weights::Storage::fp8_e4m3 ||
+        !weights::is_float_storage(global_scale->storage)) {
+        return std::nullopt;
+    }
+    const std::string in_scale_name = base + "input_global_scale";
+    if (const checkpoint::TensorInfo* in_scale = bundle.find(in_scale_name);
+        in_scale != nullptr && weights::is_float_storage(in_scale->storage)) {
+        names.input_global_scale = in_scale_name;
+    }
+    return names;
+}
+
+struct ModelOptNvfp4Names {
+    std::string weight;
+    std::string weight_scale;
+    std::string weight_scale_2;
+    std::string input_scale;
+};
+
+inline std::optional<ModelOptNvfp4Names> detect_modelopt_nvfp4(const checkpoint::Bundle& bundle,
+                                                               std::string_view module_prefix) {
+    if (module_prefix.empty()) return std::nullopt;
+    std::string base(module_prefix);
+    if (base.back() != '.') base.push_back('.');
+    ModelOptNvfp4Names names{
+        base + "weight",
+        base + "weight_scale",
+        base + "weight_scale_2",
+        {},
+    };
+    const checkpoint::TensorInfo* packed = bundle.find(names.weight);
+    const checkpoint::TensorInfo* scale = bundle.find(names.weight_scale);
+    const checkpoint::TensorInfo* scale_2 = bundle.find(names.weight_scale_2);
+    if (packed == nullptr || scale == nullptr || scale_2 == nullptr) return std::nullopt;
+    if (packed->storage != weights::Storage::u8 ||
+        scale->storage != weights::Storage::fp8_e4m3 ||
+        !weights::is_float_storage(scale_2->storage)) {
+        return std::nullopt;
+    }
+    const std::string in_scale_name = base + "input_scale";
+    if (const checkpoint::TensorInfo* in_scale = bundle.find(in_scale_name);
+        in_scale != nullptr && weights::is_float_storage(in_scale->storage)) {
+        names.input_scale = in_scale_name;
+    }
+    return names;
+}
+
+struct Nvfp4DenseNames {
+    std::string weight;
+    std::string weight_scale;
+    std::string weight_global_scale;
+    std::string input_scale;
+    bool invert_global = false;
+};
+
+inline std::optional<Nvfp4DenseNames> detect_nvfp4_dense(const checkpoint::Bundle& bundle,
+                                                         std::string_view module_prefix) {
+    if (auto mo = detect_modelopt_nvfp4(bundle, module_prefix); mo.has_value()) {
+        return Nvfp4DenseNames{std::move(mo->weight), std::move(mo->weight_scale),
+                               std::move(mo->weight_scale_2), std::move(mo->input_scale), false};
+    }
+    if (auto ct = detect_ct_nvfp4(bundle, module_prefix); ct.has_value()) {
+        return Nvfp4DenseNames{std::move(ct->weight_packed), std::move(ct->weight_scale),
+                               std::move(ct->weight_global_scale),
+                               std::move(ct->input_global_scale), true};
+    }
+    return std::nullopt;
+}
+
+struct Nvfp4DenseScales {
+    float global_scale = 1.0f;
+    float act_scale = 0.0f;
+};
+
+struct Nvfp4SwizzleJob {
+    const uint8_t* src_scales = nullptr;
+    uint8_t* dst_swizzled = nullptr;
+    int rows = 0;
+    int cols = 0;
+};
+
+constexpr float decode_nvfp4_scale(float raw, bool invert_global) noexcept {
+    return invert_global ? (1.0f / raw) : raw;
+}
+
+constexpr bool should_swizzle_nvfp4_dense(int rows, int cols, float act_scale,
+                                          weights::Nvfp4ActMode act_mode,
+                                          bool allow_nvfp4_lt) noexcept {
+    return allow_nvfp4_lt && act_mode == weights::Nvfp4ActMode::auto_pick && act_scale > 0.0f &&
+           rows > 0 && (rows % 16) == 0 && cols > 0 && (cols % 32) == 0;
+}
+
+inline float read_scalar_f32(const checkpoint::Bundle& bundle, std::string_view name) {
+    const checkpoint::TensorInfo& ti = bundle.require(name);
+    SEPPIA_CHECK(weights::is_float_storage(ti.storage),
+                 "weight_layout: scalar tensor is not float storage: " + std::string(name));
+    SEPPIA_CHECK(ti.shape.empty() || (ti.shape.size() == 1 && ti.shape[0] == 1),
+                 "weight_layout: expected 0D or [1] scalar tensor: " + std::string(name));
+    const std::vector<float> vals = bundle.read_f32(name);
+    SEPPIA_CHECK(vals.size() == 1 && std::isfinite(vals[0]),
+                 "weight_layout: invalid scalar value in " + std::string(name));
+    return vals[0];
+}
+
+inline float read_nvfp4_input_scale(const checkpoint::Bundle& bundle, std::string_view name,
+                                    bool invert_global) {
+    if (name.empty()) return 0.0f;
+    const float raw_in = read_scalar_f32(bundle, name);
+    SEPPIA_CHECK(raw_in >= 0.0f,
+                 "weight_layout: nvfp4 input scale must be >= 0: " + std::string(name));
+    if (raw_in == 0.0f) return 0.0f;
+    const float decoded = decode_nvfp4_scale(raw_in, invert_global);
+    SEPPIA_CHECK(std::isfinite(decoded) && decoded > 0.0f && std::isfinite(1.0f / decoded),
+                 "weight_layout: nvfp4 decoded input scale must be finite and invertible: " +
+                     std::string(name));
+    return decoded;
+}
+
+inline Nvfp4DenseScales read_nvfp4_dense_scales(const checkpoint::Bundle& bundle,
+                                                const Nvfp4DenseNames& names) {
+    const float raw_w = read_scalar_f32(bundle, names.weight_global_scale);
+    SEPPIA_CHECK(raw_w > 0.0f,
+                 "weight_layout: nvfp4 global scale must be > 0: " + names.weight_global_scale);
+    Nvfp4DenseScales out{};
+    out.global_scale = decode_nvfp4_scale(raw_w, names.invert_global);
+    SEPPIA_CHECK(std::isfinite(out.global_scale) && out.global_scale > 0.0f,
+                 "weight_layout: nvfp4 decoded global scale must be finite and > 0: " +
+                     names.weight_global_scale);
+    out.act_scale = read_nvfp4_input_scale(bundle, names.input_scale, names.invert_global);
+    return out;
+}
+
+inline std::vector<uint64_t> gguf_u64_array(const gguf::File& file, std::string_view key) {
+    std::vector<uint64_t> out;
+    const gguf::Array* arr = file.kv_array(key);
+    if (arr == nullptr) return out;
+    if (const auto* v_u64 = std::get_if<std::vector<uint64_t>>(&arr->data)) {
+        out = *v_u64;
+    } else if (const auto* v_i64 = std::get_if<std::vector<int64_t>>(&arr->data)) {
+        out.reserve(v_i64->size());
+        for (int64_t x : *v_i64) out.push_back(static_cast<uint64_t>(x));
+    } else if (const auto* v_u32 = std::get_if<std::vector<uint32_t>>(&arr->data)) {
+        out.assign(v_u32->begin(), v_u32->end());
+    } else if (const auto* v_i32 = std::get_if<std::vector<int32_t>>(&arr->data)) {
+        out.reserve(v_i32->size());
+        for (int32_t x : *v_i32) out.push_back(static_cast<uint64_t>(x));
+    }
+    return out;
+}
+
+inline std::size_t bump_offset(Bump& b, std::size_t bytes,
+                               std::size_t align_bytes = k_align_bytes) {
+    const std::size_t off = math::align_up(b.offset, align_bytes);
+    b.offset = off;
+    (void)b.alloc<std::byte>(bytes, align_bytes);
+    return off;
+}
+
+struct ResolvedLayerFormats {
+    std::optional<weights::DenseFormat> wproj;
+    std::optional<weights::DenseFormat> wo;
+    std::optional<weights::ExpertFormat> w13;
+    std::optional<weights::ExpertFormat> w2;
+};
+
+template <typename Fn>
+inline weights::Policy resolve_loaded_policy(const weights::Policy& base, std::size_t num_layers,
+                                             weights::DenseFormat embed, weights::DenseFormat head,
+                                             bool is_embed_host, Fn&& layer_formats) {
+    weights::Policy p = base;
+    p.wproj.resize(num_layers);
+    p.wo.resize(num_layers);
+    p.w13_expert.resize(num_layers);
+    p.w2_expert.resize(num_layers);
+    std::vector<ResolvedLayerFormats> layers(num_layers);
+    std::optional<weights::DenseFormat> first_dense;
+    std::optional<weights::ExpertFormat> first_w13;
+    std::optional<weights::ExpertFormat> first_w2;
+    for (std::size_t i = 0; i < num_layers; ++i) {
+        layers[i] = layer_formats(i);
+        if (!first_dense && layers[i].wproj) first_dense = layers[i].wproj;
+        if (!first_dense && layers[i].wo) first_dense = layers[i].wo;
+        if (!first_w13 && layers[i].w13) {
+            first_w13 = layers[i].w13;
+            first_w2 = layers[i].w2;
+        }
+    }
+    const weights::DenseFormat dense_def = first_dense.value_or(weights::DenseFormat::bf16);
+    const weights::ExpertFormat w13_def = first_w13.value_or(weights::ExpertFormat::bf16);
+    const weights::ExpertFormat w2_def = first_w2.value_or(w13_def);
+    for (std::size_t i = 0; i < num_layers; ++i) {
+        p.wproj[i] = layers[i].wproj.value_or(dense_def);
+        p.wo[i] = layers[i].wo.value_or(dense_def);
+        p.w13_expert[i] = layers[i].w13.value_or(w13_def);
+        p.w2_expert[i] = layers[i].w2.value_or(w2_def);
+    }
+    p.embed = embed;
+    p.head = head;
+    p.is_embed_host = is_embed_host;
+    return p;
+}
+
+}

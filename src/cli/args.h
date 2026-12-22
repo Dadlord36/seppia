@@ -1,6 +1,8 @@
 #pragma once
 
 #include "seppia/engine.h"
+#include "seppia/types.h"
+#include "text/grammar.h"
 
 #include <functional>
 #include <optional>
@@ -13,7 +15,7 @@
 
 namespace seppia::cli {
 
-inline constexpr std::string_view k_version = "0.6.4";
+inline constexpr std::string_view k_version = seppia::k_version;
 
 struct ArgError : std::invalid_argument {
     using std::invalid_argument::invalid_argument;
@@ -43,9 +45,15 @@ class ArgParser {
     void option(std::string name, std::string metavar, std::string help, double* out,
                 bool required = false);
     void toggle(std::string name, std::string metavar, std::string help, std::string* out,
-                std::string bare, Accepts accepts);
+                std::string bare, Accepts accepts, Accepts positional_accepts = {});
 
     void advanced_flag(std::string name, std::string help, bool* out);
+    void advanced_toggle(std::string name, std::string metavar, std::string help, std::string* out,
+                         std::string bare, Accepts accepts) {
+        toggle(std::move(name), std::move(metavar), std::move(help), out, std::move(bare),
+               std::move(accepts));
+        args_.back().advanced = true;
+    }
     template <class... A>
     void advanced_option(A&&... a) {
         option(std::forward<A>(a)...);
@@ -58,6 +66,11 @@ class ArgParser {
     void parse_or_throw(int argc, char** argv);
     void parse(int argc, char** argv);
     bool given(std::string_view name) const noexcept;
+    bool has_option(std::string_view name) const noexcept;
+    std::string canonical_name(std::string_view name) const;
+    bool is_flag_option(std::string_view name) const noexcept;
+    bool is_repeatable_option(std::string_view name) const noexcept;
+    std::vector<std::string> conflicts_with(std::string_view name) const;
 
     std::string usage() const;
     std::string help(bool all = false) const;
@@ -75,6 +88,7 @@ class ArgParser {
         bool advanced = false;
         std::optional<std::string> bare;
         Accepts accepts;
+        Accepts positional_accepts;
     };
 
     struct Alias {
@@ -95,12 +109,20 @@ class ArgParser {
         std::vector<std::string> names;
     };
 
+    struct ResolvedOption {
+        Arg* arg = nullptr;
+        std::optional<std::string> forced;
+        bool aliased = false;
+    };
+
     static bool is_flag(const Arg& arg) noexcept { return std::holds_alternative<bool*>(arg.target); }
     void add_option(std::string name, std::string metavar, std::string help, Target target,
                     std::vector<std::string> choices, bool required);
     const Arg* lookup(std::string_view name) const noexcept;
     Arg* find(std::string_view name) noexcept;
+    const Arg* find(std::string_view name) const noexcept;
     const Alias* find_alias(std::string_view name) const noexcept;
+    ResolvedOption resolve_option(std::string_view token) noexcept;
     void store(Arg& arg, const std::string& value);
     void check_groups(const Arg& arg) const;
     void finish(const std::vector<std::string>& unrecognized) const;
@@ -126,15 +148,19 @@ struct EngineFlags {
     std::string draft_shortlist;
     std::string suffix_corpus;
     double min_confidence = 0.8;
-    double step_cost_ratio = -1.0;
-    bool adaptive_width = false;
-    bool width_bandit = false;
     int draft_tokens = 7;
-    int draft_ring = 0;
+    int draft_experts = 0;
+    std::string draft_profile;
+    std::string prompt_skip;
     std::string embed_host;
     std::string kv_grow;
     std::string vision;
+    std::string vision_path;
     std::string ple_path;
+    std::string ple_io;
+    std::string ple_cache;
+    std::vector<std::string> extra_weights;
+    bool verify_pack = false;
     std::vector<std::string> lora;
     std::string layer_policy;
     std::string quant_override_dir;
@@ -145,28 +171,68 @@ struct EngineFlags {
     std::string control_layer_range;
     std::string kv_host_budget;
     std::string vram_budget;
+    std::string vram_reserve;
+    std::string vram_reserve_mib;
+    std::string moe_host_budget;
     std::string moe_host_mb;
+    std::string spill_mode;
+    std::string lm_head_q6;
+    std::string peer_gpus;
+    std::vector<std::string> plan_reclaim;
+    std::vector<std::string> plan_reclaim_mib;
+    bool gpu_plan = false;
     std::string kv_disk;
     std::string kv_disk_budget;
     int min_park_tokens = 256;
+    std::string max_batch;
+    std::string checkpoint_slots;
+    std::string cache_isolation;
+    int itl_target_ms = 0;
+    std::string multi_slot_spec;
     std::string qcache_dir;
-    bool no_qcache = false;
-    bool no_cuda_graphs = false;
+    std::string qcache;
+    std::string cuda_graphs;
+    std::string strict_fastpath;
     int device = 0;
 };
 
 struct ServeFlags {
     EngineFlags engine;
     std::string host = "127.0.0.1";
+    std::string listen;
+    std::string admin_host = "127.0.0.1";
     std::string model_id;
+    std::vector<std::string> models;
+    std::string models_config;
+    std::string models_preset;
+    std::string model_cache;
     std::string log_level = "INFO";
     std::string structured_outputs_opt = "on";
+    std::string thinking_loop_guard_opt = "on";
+    std::string default_effort;
+    std::string thinking_close_note{text::k_default_thinking_close_note};
+    std::string thinking_loop_note{text::k_default_thinking_loop_note};
     std::string api_key;
     std::string api_key_file;
+    std::string admin_api_key;
+    std::string admin_api_key_file;
+    std::string lora_dir;
+    std::string log_format = "text";
+    std::string lang = "en";
     std::string cors_origin = "*";
     int port = 8003;
-    int max_queue = 4;
+    int admin_port = 0;
+    int stats_history = 240;
+    int rpm_limit = 0;
+    int tpm_limit = 0;
+    int max_queue = 64;
+    int max_connections = 1024;
+    int max_loaded_models = 1;
+    double queue_timeout_s = 60.0;
+    double drain_timeout_s = 30.0;
     int max_model_len = 0;
+    int thinking_answer_reserve_tokens = 512;
+    int thinking_max_tokens = 0;
     int image_max_tokens = 4096;
     int max_images = 16;
     int max_image_tokens = 32768;
@@ -178,8 +244,10 @@ struct ServeFlags {
     double frequency_penalty = 0.0;
     double repeat_penalty = 1.0;
     int repeat_last_n = 0;
-    bool no_banner = false;
+    std::string banner = "on";
     bool hud = false;
+    bool zdr = false;
+    bool unsafe_admin_no_auth = false;
 };
 
 struct BenchFlags {
@@ -193,6 +261,10 @@ struct BenchFlags {
     std::string suite_spec = "v3";
     std::string bench_dir;
     std::string lengths_spec;
+    std::string concurrency;
+    int requests = 0;
+    bool mixed_prefill = false;
+    bool par_test = false;
     std::string json_out;
 };
 
@@ -210,7 +282,6 @@ struct ValidateFlags {
     int gen_tokens = 0;
     double temperature = 0.0;
     bool generate_mode = false;
-    bool capture_golden = false;
     int path_tokens = 0;
     double tie_margin = 0.5;
     double max_gap_rate = -1.0;
@@ -233,12 +304,18 @@ struct DoctorFlags {
     bool json_out = false;
 };
 
+bool is_toggle_token(std::string_view value);
+bool parse_toggle_bool(std::string_view key, std::string_view value);
+std::size_t parse_model_cache_bytes(std::string_view spec);
+
 std::filesystem::path default_kv_disk_dir();
 void add_engine_flags(ArgParser& ap, EngineFlags& flags);
 Options build_engine_options(const ArgParser& ap, const EngineFlags& flags, bool default_kv_disk = false);
 
 void add_flags(ArgParser& ap, ServeFlags& flags);
 void check_flags(const ArgParser& ap, const ServeFlags& flags, int max_single_image_tokens);
+int parse_thinking_loop_guard(std::string_view value);
+std::pair<std::string, int> parse_listen_addr(std::string_view addr);
 
 void add_flags(ArgParser& ap, BenchFlags& flags);
 void check_flags(const BenchFlags& flags);

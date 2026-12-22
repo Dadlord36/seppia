@@ -80,26 +80,6 @@ __host__ __device__ __forceinline__ constexpr float fwht_sign(int d) noexcept {
     return (((d < 64 ? k_sign_lo : k_sign_hi) >> (d & 63)) & 1ULL) ? -1.0f : 1.0f;
 }
 
-__device__ __forceinline__ void fwht128(float (&x)[4], int lane) {
-    const float a = x[0] + x[1];
-    const float b = x[0] - x[1];
-    const float c = x[2] + x[3];
-    const float d = x[2] - x[3];
-    x[0] = a + c;
-    x[1] = b + d;
-    x[2] = a - c;
-    x[3] = b - d;
-#pragma unroll
-    for (int m = 1; m < 32; m <<= 1) {
-        const bool up = (lane & m) != 0;
-#pragma unroll
-        for (int e = 0; e < 4; ++e) {
-            const float o = __shfl_xor_sync(0xFFFFFFFFu, x[e], m);
-            x[e] = up ? (o - x[e]) : (x[e] + o);
-        }
-    }
-}
-
 __device__ __forceinline__ void rotate_row(float (&x)[4], int lane) {
 #pragma unroll
     for (int e = 0; e < 4; ++e) x[e] *= fwht_sign(4 * lane + e);
@@ -225,7 +205,7 @@ struct TreePack {
     uint64_t delta_bits = 0x0706050403020100ULL;
 
     template <int M, bool Tree>
-    __device__ __forceinline__ static TreePack load(const uint8_t* tree_mask,
+    __device__ __forceinline__ static TreePack load(const uint64_t* tree_mask,
                                                     const int8_t* pos_delta) {
         TreePack tp{};
         if constexpr (Tree) {
@@ -233,9 +213,10 @@ struct TreePack {
             tp.delta_bits = 0ULL;
 #pragma unroll
             for (int i = 0; i < M; ++i) {
-                tp.mask_bits |= static_cast<uint64_t>(__ldg(tree_mask + i)) << (8 * i);
-                tp.delta_bits |=
-                    static_cast<uint64_t>(static_cast<uint8_t>(__ldg(pos_delta + i))) << (8 * i);
+                tp.mask_bits |= (pdl_load_gpu_relaxed_u64(tree_mask + i) & 0xFFULL) << (8 * i);
+                tp.delta_bits |= static_cast<uint64_t>(pdl_load_gpu_relaxed_u8(
+                                     reinterpret_cast<const uint8_t*>(pos_delta + i)))
+                                 << (8 * i);
             }
         }
         return tp;
@@ -350,7 +331,7 @@ __device__ __forceinline__ bool split_barrier_last(uint32_t* counter, int splits
     return true;
 }
 
-#if __CUDA_ARCH__ >= 900
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
 template <int Rows>
 __device__ __forceinline__ void cluster_reduce_decode(const float* part, const float* s_sink,
                                                       const float* s_gate, __nv_bfloat16* out,
@@ -385,18 +366,22 @@ __device__ __forceinline__ void cluster_reduce_decode(const float* part, const f
 }
 #endif
 
-__device__ __forceinline__ void merge_split_weights_16(const float* src, int row_stride, int cs,
-                                                       int q, float sink, float* dst_row) {
+template <int MaxSplits>
+__device__ __forceinline__ void merge_split_weights(const float* src, int row_stride, int cs,
+                                                    int q, float sink, float* dst_row) {
+    static_assert(MaxSplits == 16 || MaxSplits == 32);
     const float2 ql = (q < cs)
                           ? __ldcg(reinterpret_cast<const float2*>(
                                 src + static_cast<std::size_t>(q) * row_stride + k_d))
                           : make_float2(k_neg_init, 0.0f);
     float mx = fmaxf(sink, ql.x);
-    const uint32_t mask = lane_group_mask<16>();
+    const uint32_t mask = (MaxSplits == 32) ? 0xFFFFFFFFu : lane_group_mask<16>();
 #pragma unroll
-    for (int o = 8; o > 0; o >>= 1) mx = fmaxf(mx, __shfl_xor_sync(mask, mx, o));
+    for (int o = MaxSplits / 2; o > 0; o >>= 1) mx = fmaxf(mx, __shfl_xor_sync(mask, mx, o));
     const float f = (q < cs) ? ex2_approx_ftz(ql.x - mx) : 0.0f;
-    const float l = ex2_approx_ftz(sink - mx) + group_reduce_sum<16>(ql.y * f);
+    const float sum_l =
+        (MaxSplits == 32) ? warp_reduce_sum(ql.y * f) : group_reduce_sum<16>(ql.y * f);
+    const float l = ex2_approx_ftz(sink - mx) + sum_l;
     if (q < cs) dst_row[q] = f * __fdividef(1.0f, l);
 }
 

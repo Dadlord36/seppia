@@ -5,9 +5,8 @@
 #include "core/check.h"
 #include "core/perf.h"
 #include "models/common/registry.h"
-#include "models/inkling2/runtime_internal.h"
-#include "core/convert.h"
-#include "models/common/nvfp4_reorder.h"
+#include "models/inkling2/dspark.h"
+#include "models/inkling2/internal.h"
 #include "models/inkling2/kernels/draft/draft.h"
 #include "nn/head.h"
 
@@ -54,11 +53,11 @@ Inkling2Runtime::Inkling2Runtime(const RuntimeConfig& cfg, edit::Plan edit_plan)
     capture_stream_ = cuda::OwnedStream::create();
 
     weights_ = load_weights(cfg_.model_path, cfg_.policy, stream_.get(), cfg_.loras,
-                            cfg_.vram_budget_bytes, cfg_.cap_ctx_tokens);
+                            cfg_.extra_weights, cfg_.verify_pack);
     resolved_policy_ = weights_->resolved_policy;
     model_hash_ = weights_->model_hash;
 
-    if (!cfg_.vision_disabled && (cfg_.profile.has_vision || cfg_.vision_path.has_value())) {
+    if (cfg_.vision_mode != gpu::VisionMode::off) {
         if (cfg_.vision_path.has_value()) {
             vision_ = std::make_unique<VisionEncoder>(*cfg_.vision_path, cfg_.facts,
                                                       cfg_.profile.precision.paths,
@@ -102,11 +101,19 @@ Inkling2Runtime::Inkling2Runtime(const RuntimeConfig& cfg, edit::Plan edit_plan)
     ps.decode_graph.hit(cfg_.use_cuda_graphs, "disabled by config", false);
     const bool l2_on = paths.l2_hints == gpu::L2HintMode::evict_first;
     ps.l2_hints.hit(l2_on, l2_on ? std::string{} : gpu::l2_hints_off_reason(cfg_.facts), false);
-    ps.prefill_gemm_pin.hit(paths.prefill_gemm == gpu::PrefillGemmPath::pinned_algo,
-                            "heuristic cuBLASLt", false);
-    ps.sliding_l2_split.hit(paths.sliding_prefill == gpu::SlidingPrefillPath::split_1024_l2,
-                            "whole chunk", false);
-    ps.moe_mma.hit(paths.moe_mma == gpu::MoeMmaPath::block_scaled_120a, "bf16 dequant MMA", false);
+    if (paths.prefill_gemm == gpu::PrefillGemmPath::pinned_algo) {
+        ps.prefill_gemm_pin.hit(true);
+    } else if (gpu::prefers_pinned_prefill_gemm(cfg_.facts)) {
+        ps.prefill_gemm_pin.hit(false, "heuristic cuBLASLt", false);
+    }
+    ps.sliding_l2_split.hit(false, "whole chunk", false);
+    const bool has_s8tc_moe = std::any_of(
+        weights_->layers.begin(), weights_->layers.end(), [](const Layer& lw) noexcept {
+            return lw.experts.w13_layout == weights::ExpertLayout::s8tc_16x256 ||
+                   lw.experts.w2_layout == weights::ExpertLayout::s8tc_16x256;
+        });
+    ps.moe_mma.hit(paths.moe_mma == gpu::MoeMmaPath::block_scaled_120a || has_s8tc_moe,
+                   "bf16 dequant MMA", false);
 
     cuda::sync_setup(stream_.get());
 }
@@ -115,10 +122,7 @@ Inkling2Runtime::~Inkling2Runtime() {
     cuda::drain_teardown(stream_.get());
     cuda::drain_teardown(capture_stream_.get());
     verify_switch_graph_.reset();
-    greedy_step1_graph_.reset();
-    topk_step1_graphs_.clear();
-    dflash_tree_.graphs.clear();
-    for (cuda::Graph& g : step_graphs_) g.reset();
+    step_graphs_.clear(stream_.get());
     tree_spec_.reset_graphs();
     if (scratch_ != nullptr) scratch_->greedy_accept_graph.reset();
     pruned_unembed_.reset();
@@ -137,171 +141,78 @@ draft::SharedWeights Inkling2Runtime::shared_drafter_weights() const noexcept {
     draft::SharedWeights sw{};
     if (weights_ != nullptr) {
         sw.embed = weights_->embed;
-        if (sw.embed.format != weights::DenseFormat::bf16 && sw.embed.data != nullptr &&
-            !embed_bf16_host_.has_value()) {
-            const int rows = sw.embed.rows;
-            const int cols = sw.embed.cols;
-            const bool row_quant = sw.embed.format == weights::DenseFormat::int8 ||
-                                   sw.embed.format == weights::DenseFormat::fp8;
-            std::optional<weights::Storage> storage;
-            switch (sw.embed.format) {
-                case weights::DenseFormat::q8_0: storage = weights::Storage::q8_0; break;
-                case weights::DenseFormat::q4_0: storage = weights::Storage::q4_0; break;
-                case weights::DenseFormat::q5_0: storage = weights::Storage::q5_0; break;
-                case weights::DenseFormat::q4_k: storage = weights::Storage::q4_k; break;
-                case weights::DenseFormat::q5_k: storage = weights::Storage::q5_k; break;
-                case weights::DenseFormat::q6_k: storage = weights::Storage::q6_k; break;
-                case weights::DenseFormat::iq4_xs: storage = weights::Storage::iq4_xs; break;
-                case weights::DenseFormat::iq4_nl: storage = weights::Storage::iq4_nl; break;
-                case weights::DenseFormat::mxfp4: storage = weights::Storage::mxfp4; break;
-                default: break;
-            }
-            const std::size_t row_bytes =
-                row_quant ? static_cast<std::size_t>(cols)
-                          : (storage.has_value() && weights::storage_bytes(*storage, cols, 1).has_value()
-                                 ? *weights::storage_bytes(*storage, cols, 1)
-                                 : 0);
-            if (row_bytes > 0 && rows > 0 && cols > 0) {
-                const std::size_t data_bytes = static_cast<std::size_t>(rows) * row_bytes;
-                const std::size_t scale_bytes =
-                    row_quant ? static_cast<std::size_t>(rows) * sizeof(float) : 0;
-                auto staging = cuda::try_pin(data_bytes + scale_bytes);
-                auto mapped = staging ? cuda::try_map(static_cast<std::size_t>(rows) * cols * 2) : std::nullopt;
-                if (staging && mapped &&
-                    cudaMemcpy(staging->data(), sw.embed.data, data_bytes, cudaMemcpyDeviceToHost) == cudaSuccess &&
-                    (!row_quant || sw.embed.scales == nullptr ||
-                     cudaMemcpy(staging->data() + data_bytes, sw.embed.scales, scale_bytes,
-                                cudaMemcpyDeviceToHost) == cudaSuccess)) {
-                    auto* dst = static_cast<uint16_t*>(mapped->data());
-                    std::vector<float> tmp(static_cast<std::size_t>(cols));
-                    bool ok = true;
-                    for (int r = 0; r < rows && ok; ++r) {
-                        const std::size_t ro = static_cast<std::size_t>(r);
-                        if (sw.embed.format == weights::DenseFormat::int8) {
-                            const float s = staging->data() != nullptr && scale_bytes > 0
-                                                ? reinterpret_cast<const float*>(staging->data() + data_bytes)[ro]
-                                                : 1.0f;
-                            const int8_t* codes =
-                                reinterpret_cast<const int8_t*>(staging->data()) + ro * cols;
-                            for (int c = 0; c < cols; ++c) {
-                                dst[ro * cols + c] =
-                                    f32_to_bf16(static_cast<float>(codes[c]) * s);
-                            }
-                        } else if (sw.embed.format == weights::DenseFormat::fp8) {
-                            const float s = scale_bytes > 0
-                                                ? reinterpret_cast<const float*>(staging->data() + data_bytes)[ro]
-                                                : 1.0f;
-                            const uint8_t* codes =
-                                reinterpret_cast<const uint8_t*>(staging->data()) + ro * cols;
-                            for (int c = 0; c < cols; ++c) {
-                                dst[ro * cols + c] = f32_to_bf16(fp8_e4m3_to_f32(codes[c]) * s);
-                            }
-                        } else {
-                            model::dequant_row_f32(
-                                *storage, staging->data() + ro * row_bytes, cols, tmp.data(), 1.0f);
-                            for (int c = 0; c < cols; ++c) {
-                                dst[ro * cols + c] = f32_to_bf16(tmp[static_cast<std::size_t>(c)]);
-                            }
-                        }
-                    }
-                    if (ok) {
-                        embed_bf16_dense_ = weights::Dense{mapped->device_ptr(), nullptr, nullptr,
-                                                           nullptr, rows, cols, 0,
-                                                           weights::DenseFormat::bf16};
-                        embed_bf16_host_ = std::move(*mapped);
-                    }
-                }
-            }
-        }
-        if (embed_bf16_host_.has_value()) sw.embed = embed_bf16_dense_;
         sw.embed_norm_dev = weights_->embed_norm;
         sw.unembed = weights_->unembed;
         sw.valid_vocab_size = k_vocab_unpadded;
+        sw.image_placeholder_token_id = k_image_placeholder_token_id;
     }
     return sw;
 }
 
+std::unique_ptr<draft::Drafter> Inkling2Runtime::make_native_drafter(
+    draft::Kind kind, const draft::Settings& settings, int max_ctx_tokens) {
+    const draft::SharedWeights sw = shared_drafter_weights();
+    if (sw.embed.data == nullptr) return nullptr;
+    return draft::make_inkling2_drafter(kind, settings, cfg_.facts, cfg_.use_cuda_graphs,
+                                        cfg_.model_path, sw, max_ctx_tokens, stream_.get());
+}
+
 kernels::head::pruned::Handle Inkling2Runtime::pruned_unembed() const noexcept {
-    return kernels::head::pruned::Handle{
-        pruned_unembed_.index,
-        pruned_unembed_.ws,
-        pruned_unembed_.unpadded_weights,
-        pruned_unembed_.ready,
-    };
+    return pruned_unembed_.handle();
 }
 
 void Inkling2Runtime::bind_drafter(draft::Drafter* drafter) {
     drafter_ = drafter;
     if (state_ != nullptr && state_->max_ctx_tokens > 0) {
-        finalize_ctx_and_graphs(cfg_.max_ctx_tokens);
+        finalize_single_stream_graphs(cfg_.max_ctx_tokens, state_->max_ctx_tokens);
     }
 }
 
 bool Inkling2Runtime::can_use_pruned_unembed() const noexcept {
-    return cfg_.use_pruned_unembed && weights_ != nullptr && weights_->unembed.data != nullptr &&
-           weights_->unembed.row_map == nullptr &&
-           weights_->unembed.cols == head::pruned::k_hidden &&
-           (weights_->unembed.format == weights::DenseFormat::int8 ||
-            weights_->unembed.format == weights::DenseFormat::fp8 ||
-            weights_->unembed.format == weights::DenseFormat::bf16);
+    return cfg_.use_pruned_unembed && weights_ != nullptr &&
+           model::PrunedHead::supports(weights_->unembed);
 }
 
 std::size_t Inkling2Runtime::finalize_reserve_bytes() const noexcept {
-    if (!can_use_pruned_unembed() || pruned_unembed_.ready) return 0;
-    // Match the free-VRAM headroom the finalize check requires on top of the index+workspace.
-    return head::pruned::reserve_bytes(std::min(weights_->unembed.rows, k_vocab_unpadded),
-                                       k_hidden) +
-           (std::size_t{128} << 20);
+    if (!can_use_pruned_unembed()) return 0;
+    return pruned_unembed_.reserve_bytes(weights_->unembed, k_vocab_unpadded);
 }
 
-void Inkling2Runtime::finalize_ctx_and_graphs(int fitted_ctx_tokens) {
-    SEPPIA_CHECK(fitted_ctx_tokens >= 16 && fitted_ctx_tokens <= cfg_.cap_ctx_tokens,
-                 "Inkling2Runtime::finalize_ctx_and_graphs: fitted_ctx_tokens out of range");
-    cfg_.max_ctx_tokens = fitted_ctx_tokens;
-    if (pruned_unembed_.ready && fitted_ctx_tokens > state_->max_ctx_tokens) {
+void Inkling2Runtime::invalidate_kv_graphs() {
+    verify_switch_graph_.reset();
+    has_verify_switch_ = false;
+    step_graphs_.clear(stream_.get());
+    dflash_tree_.warmed = false;
+    if (scratch_ != nullptr) {
+        scratch_->greedy_accept_graph.reset();
+        scratch_->has_greedy_accept_graph = false;
+    }
+    tree_spec_.reset_graphs();
+}
+
+void Inkling2Runtime::finalize_single_stream_graphs(int reserved_ctx_tokens,
+                                                    int initial_mapped_ctx_tokens) {
+    SEPPIA_CHECK(reserved_ctx_tokens >= 16 && reserved_ctx_tokens <= cfg_.cap_ctx_tokens,
+                 "Inkling2Runtime::finalize_single_stream_graphs: reserved_ctx_tokens out of range");
+    SEPPIA_CHECK(
+        initial_mapped_ctx_tokens >= 16 && initial_mapped_ctx_tokens <= reserved_ctx_tokens,
+        "Inkling2Runtime::finalize_single_stream_graphs: initial_mapped_ctx_tokens out of range");
+    cfg_.max_ctx_tokens = reserved_ctx_tokens;
+    if (pruned_unembed_.ready && initial_mapped_ctx_tokens > state_->max_ctx_tokens) {
         pruned_unembed_.reset();
     }
-    state_->map_ctx(fitted_ctx_tokens, stream_.get());
+    state_->map_ctx(initial_mapped_ctx_tokens, stream_.get());
     scratch_->reset_counters(stream_.get());
     state_->reset(stream_.get());
 
-    if (can_use_pruned_unembed() && !pruned_unembed_.ready) {
-        const int rows = std::min(weights_->unembed.rows, k_vocab_unpadded);
-        const std::size_t idx_bytes = head::pruned::index_bytes(rows, k_hidden).total_bytes;
-        const std::size_t ws_bytes = head::pruned::workspace_bytes(head::pruned::k_max_rows, rows);
+    if (can_use_pruned_unembed()) {
         constexpr std::size_t k_pruned_headroom_bytes = std::size_t{128} << 20;
-        std::size_t free_bytes = 0;
-        std::size_t total_bytes = 0;
-        CUDA_CHECK(cudaMemGetInfo(&free_bytes, &total_bytes));
-        if (idx_bytes > 0 && ws_bytes > 0 &&
-            free_bytes >= idx_bytes + ws_bytes + k_pruned_headroom_bytes) {
-            pruned_unembed_.index_buf = cuda::DeviceBuffer(idx_bytes);
-            pruned_unembed_.ws_buf = cuda::DeviceBuffer(ws_bytes);
-            pruned_unembed_.index = head::pruned::bind_index(
-                pruned_unembed_.index_buf.data(), idx_bytes, rows, k_hidden, cfg_.facts.sms,
-                head::pruned::default_mma_mode(cfg_.facts.cc_major));
-            pruned_unembed_.ws = head::pruned::Workspace{pruned_unembed_.ws_buf.data(), ws_bytes};
-            pruned_unembed_.unpadded_weights = weights_->unembed;
-            pruned_unembed_.unpadded_weights.rows = rows;
-            head::pruned::build(pruned_unembed_.unpadded_weights, pruned_unembed_.index,
-                                stream_.get());
-            pruned_unembed_.ready = true;
-        } else {
-            perf::state().note("pruned_unembed_oom",
-                               "inkling2: insufficient free VRAM for pruned unembed index");
-        }
+        pruned_unembed_.init(weights_->unembed, k_vocab_unpadded, cfg_.facts, stream_.get(),
+                             k_pruned_headroom_bytes,
+                             "inkling2: insufficient free VRAM for pruned unembed index");
     }
 
-    verify_switch_graph_.reset();
-    has_verify_switch_ = false;
-    greedy_step1_graph_.reset();
-    topk_step1_graphs_.clear();
-    dflash_tree_.graphs.clear();
-    dflash_tree_.warmed = false;
-    scratch_->greedy_accept_graph.reset();
-    scratch_->has_greedy_accept_graph = false;
-    tree_spec_.reset_graphs();
-    for (cuda::Graph& g : step_graphs_) g.reset();
+    invalidate_kv_graphs();
 
     const bool record_taps = (drafter_ != nullptr && drafter_->has_taps());
 
@@ -326,7 +237,7 @@ void Inkling2Runtime::finalize_ctx_and_graphs(int fitted_ctx_tokens) {
             run_decode(m, scratch_->pos_dev, hist, record_taps, stream_.get());
         }
         if (pruned_unembed_.ready) {
-            head::pruned::argmax(out.xf, m, pruned_unembed_.unpadded_weights, pruned_unembed_.index,
+            head::pruned::argmax(out.xf, m, pruned_unembed_.weights, pruned_unembed_.index,
                                  scratch_->sampled_dev, pruned_unembed_.ws, stream_.get());
         }
         if (slot == 0 && (pruned_unembed_.ready ||
@@ -339,20 +250,38 @@ void Inkling2Runtime::finalize_ctx_and_graphs(int fitted_ctx_tokens) {
         }
         cuda::sync_setup(stream_.get());
 
-        step_graphs_[su].capture(stream_.get(), [&] {
-            run_decode(m, scratch_->pos_dev, hist, record_taps, stream_.get());
+        const StepGraphKey dense_key{
+            .kind = StepKind::solo_decode,
+            .head = StepHeadKind::dense_logits,
+            .kv_format = state_->kv_format,
+            .bucket_slots = 1,
+            .rows = m,
+            .max_ctx_tokens = cfg_.max_ctx_tokens,
+            .history = hist,
+            .record_taps = record_taps,
+        };
+        (void)model::capture_only(step_graphs_, dense_key, stream_.get(), [&] {
+            nn::Ctx c = nn::Ctx::over(scratch_->decode_base, scratch_->decode_bytes, stream_.get());
+            forward_step(c, dense_key);
         });
-        step_graphs_[su].instantiate(stream_.get());
 
         if (slot == 0 && pruned_unembed_.ready) {
-            greedy_step1_graph_.capture(stream_.get(), [&] {
-                run_decode(1, scratch_->pos_dev, hist, record_taps, stream_.get(), nullptr, nullptr,
-                           false);
-                head::pruned::argmax(out.xf, 1, pruned_unembed_.unpadded_weights,
-                                     pruned_unembed_.index, scratch_->sampled_dev,
-                                     pruned_unembed_.ws, stream_.get());
+            const StepGraphKey greedy_key{
+                .kind = StepKind::solo_decode,
+                .head = StepHeadKind::pruned_argmax,
+                .kv_format = state_->kv_format,
+                .bucket_slots = 1,
+                .rows = 1,
+                .max_ctx_tokens = cfg_.max_ctx_tokens,
+                .history = false,
+                .record_taps = record_taps,
+                .pruned_ws = pruned_unembed_.ws.scratch,
+            };
+            (void)model::capture_only(step_graphs_, greedy_key, stream_.get(), [&] {
+                nn::Ctx c =
+                    nn::Ctx::over(scratch_->decode_base, scratch_->decode_bytes, stream_.get());
+                forward_step(c, greedy_key);
             });
-            greedy_step1_graph_.instantiate(stream_.get());
         }
 
         state_->reset(stream_.get());
@@ -459,46 +388,6 @@ void Inkling2Runtime::set_inputs(std::span<const int32_t> tokens, int position) 
                           stream_.get());
 }
 
-std::size_t Inkling2Runtime::checkpoint_bytes() const noexcept {
-    if (state_ == nullptr) return 0;
-    return state_->checkpoint_bytes() + static_cast<std::size_t>(k_logits_stride) * sizeof(float);
-}
-
-std::size_t Inkling2Runtime::full_rows_bytes(int tokens) const noexcept {
-    if (state_ == nullptr || tokens < 0 || tokens > state_->max_ctx_tokens) return 0;
-    return kv::total_bytes(state_->kv_format, tokens);
-}
-
-void Inkling2Runtime::save_device_checkpoint() {
-    state_->save_checkpoint(scratch_->checkpoint_ptr, stream_.get());
-}
-
-void Inkling2Runtime::restore_device_checkpoint() {
-    state_->restore_checkpoint(scratch_->checkpoint_ptr, stream_.get());
-}
-
-std::vector<ConstDeviceSpan> Inkling2Runtime::park_read_spans(int tokens) const {
-    SEPPIA_CHECK(scratch_->checkpoint_logits_dev != nullptr,
-                 "Inkling2Runtime::park_read_spans: null checkpoint_logits_dev");
-    std::vector<ConstDeviceSpan> spans = state_->park_read_spans(scratch_->checkpoint_ptr, tokens);
-    spans.emplace_back(scratch_->checkpoint_logits_dev,
-                       static_cast<std::size_t>(k_logits_stride) * sizeof(float), 0, 1);
-    return spans;
-}
-
-std::vector<DeviceSpan> Inkling2Runtime::park_write_spans(int tokens) {
-    SEPPIA_CHECK(scratch_->checkpoint_logits_dev != nullptr,
-                 "Inkling2Runtime::park_write_spans: null checkpoint_logits_dev");
-    std::vector<DeviceSpan> spans = state_->park_write_spans(scratch_->checkpoint_ptr, tokens);
-    spans.emplace_back(scratch_->checkpoint_logits_dev,
-                       static_cast<std::size_t>(k_logits_stride) * sizeof(float), 0, 1);
-    return spans;
-}
-
-const float* Inkling2Runtime::checkpoint_logits_dev() const noexcept {
-    return scratch_ != nullptr ? scratch_->checkpoint_logits_dev : nullptr;
-}
-
 void Inkling2Runtime::copy_logits_to_host(const float* logits_dev,
                                           std::span<float> out_host) const {
     SEPPIA_CHECK(logits_dev != nullptr, "inkling2::copy_logits_to_host: null logits_dev");
@@ -564,7 +453,7 @@ int32_t Inkling2Runtime::sample_host_token(const float* logits_dev, const head::
                                            Stream s) {
     sample_one_row(logits_dev, sp, rng, &dev_blk->chain_tokens[0], s);
     done.record(s);
-    done.sync();
+    cuda::sync_download(done);
     return static_cast<const volatile int32_t*>(host_blk->chain_tokens)[0];
 }
 

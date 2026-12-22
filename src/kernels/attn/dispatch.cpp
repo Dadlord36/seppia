@@ -28,6 +28,13 @@ void ring_gather_impl(const void* k_ring_bf16, const void* v_ring_bf16, const in
 void ring_update_impl(const void* k_rows_bf16, const void* v_rows_bf16, int pos0, int tokens,
                       void* k_ring_bf16, void* v_ring_bf16, int64_t* ring_pos, Stream stream);
 void key_tile_bounds_impl(const int* kpos, int kv_len, void* bounds_int4, Stream stream);
+void decode_paged_impl(const DecodePaged& args, const gpu::Facts& facts, const gpu::Paths& paths,
+                       Stream stream);
+void commit_conv_kv_slots_impl(const CommitConvKvSlots& args, Stream stream);
+void commit_sliding_slots_impl(const CommitSlidingSlots& args, Stream stream);
+void commit_full_kv_slots_impl(const CommitFullKvSlots& args, Stream stream);
+void pack_kv_paged_impl(const PackKvPaged& args, Stream stream);
+void seal_step_slots_impl(const SealStepSlots& args, Stream stream);
 }  // namespace detail
 
 namespace {
@@ -51,6 +58,16 @@ const void* byte_offset(const void* p, std::size_t off) noexcept {
 
 void* byte_offset(void* p, std::size_t off) noexcept {
     return static_cast<uint8_t*>(p) + off;
+}
+
+void validate_prefill_std(const Prefill& args) {
+    SEPPIA_CHECK(args.kv_len > 0, "attn::prefill: kv_len must be positive");
+    if (args.kpos != nullptr) {
+        SEPPIA_CHECK(args.bounds != nullptr, "attn::prefill: explicit keys require bounds");
+        SEPPIA_CHECK((args.kv_len + k_prefill_key_tile - 1) / k_prefill_key_tile <=
+                         k_prefill_max_tiles,
+                     "attn::prefill: explicit keys exceed k_prefill_max_tiles");
+    }
 }
 
 }  // namespace
@@ -93,21 +110,29 @@ void decode(const Decode& args, const gpu::Facts& facts, const gpu::Paths& paths
     SEPPIA_CHECK(args.workspace.counters != nullptr && args.workspace.counter_bytes >= k_counter_bytes,
                  "attn::decode: workspace.counters too small");
 
-    if (full && kv::is_sealed(args.format)) {
-        SEPPIA_CHECK(args.aux_cache && args.k_sink && args.v_sink && args.k_win && args.v_win,
-                     "attn::decode: sealed format requires aux_cache, sink, and win buffers");
-        detail::decode_seal(args, facts, paths, stream);
-        return;
+    const DecodePath path =
+        pick_decode_path(DispatchQuery{facts, paths, args.format, args.shape, args.m, args.window});
+    switch (path) {
+        case DecodePath::none:
+            SEPPIA_CHECK(false, "attn::decode: unsupported dispatch configuration");
+            return;
+        case DecodePath::seal:
+            SEPPIA_CHECK(args.aux_cache && args.k_sink && args.v_sink && args.k_win && args.v_win,
+                         "attn::decode: sealed format requires aux_cache, sink, and win buffers");
+            detail::decode_seal(args, facts, paths, stream);
+            return;
+        case DecodePath::low_bit:
+            detail::decode_lb(args, facts, paths, stream);
+            return;
+        case DecodePath::m1_atomic:
+        case DecodePath::m1_cluster:
+            detail::decode_m1(args, facts, paths, stream);
+            return;
+        case DecodePath::tc_atomic:
+        case DecodePath::tc_cluster:
+            detail::decode_tc(args, facts, paths, stream);
+            return;
     }
-    if (full && kv::is_low_bit(args.format)) {
-        detail::decode_lb(args, facts, paths, stream);
-        return;
-    }
-    if (args.m == 1) {
-        detail::decode_m1(args, facts, paths, stream);
-        return;
-    }
-    detail::decode_tc(args, facts, paths, stream);
 }
 
 void seal_step(const SealStep& args, Stream stream) {
@@ -175,42 +200,44 @@ void prefill(const Prefill& args, const gpu::Facts& facts, const gpu::Paths& pat
                  "attn::prefill: unsupported attention shape");
     if (kv::is_sealed(args.format)) {
         SEPPIA_CHECK(args.window == 0, "attn::prefill: sealed KV is full-attention only");
-        SEPPIA_CHECK(args.aux && args.k_sink && args.v_sink && args.k_win && args.v_win,
-                     "attn::prefill: sealed format requires aux, sink, and win buffers");
-        detail::prefill_seal(args, facts, paths, stream);
-        return;
-    }
-    if (kv::is_low_bit(args.format)) {
+    } else if (kv::is_low_bit(args.format)) {
         SEPPIA_CHECK(args.window == 0, "attn::prefill: low-bit KV is full-attention only");
-        detail::prefill_lb(args, facts, paths, stream);
-        return;
     }
 
-    SEPPIA_CHECK(args.kv_len > 0, "attn::prefill: kv_len must be positive");
-    const bool expl = (args.kpos != nullptr);
-    if (expl) {
-        SEPPIA_CHECK(args.bounds != nullptr, "attn::prefill: explicit keys require bounds");
-        SEPPIA_CHECK((args.kv_len + k_prefill_key_tile - 1) / k_prefill_key_tile <= k_prefill_max_tiles,
-                     "attn::prefill: explicit keys exceed k_prefill_max_tiles");
-    }
-
-    if (args.window > 0 && paths.sliding_prefill == gpu::SlidingPrefillPath::split_1024_l2 &&
-        args.tokens > 1024) {
-        for (int t0 = 0; t0 < args.tokens; t0 += 1024) {
-            const int sub_t = std::min(1024, args.tokens - t0);
-            Prefill sub = args;
-            sub.q = byte_offset(args.q, static_cast<std::size_t>(t0) * static_cast<std::size_t>(args.shape.q_heads) * static_cast<std::size_t>(args.shape.head_dim) * sizeof(uint16_t));
-            sub.rel = byte_offset(args.rel, static_cast<std::size_t>(t0) * static_cast<std::size_t>(args.shape.q_heads) * static_cast<std::size_t>(args.shape.rel_extent) * sizeof(uint16_t));
-            sub.proj = byte_offset(args.proj, static_cast<std::size_t>(t0) * args.proj_ld * sizeof(uint16_t));
-            sub.out = byte_offset(args.out, static_cast<std::size_t>(t0) * static_cast<std::size_t>(args.shape.q_heads) * static_cast<std::size_t>(args.shape.head_dim) * sizeof(uint16_t));
-            sub.tokens = sub_t;
-            sub.pos0 = args.pos0 + t0;
-            detail::prefill_std(sub, facts, paths, stream);
+    const PrefillPath path = pick_prefill_path(
+        DispatchQuery{facts, paths, args.format, args.shape, args.tokens, args.window});
+    switch (path) {
+        case PrefillPath::none:
+            SEPPIA_CHECK(false, "attn::prefill: unsupported dispatch configuration");
+            return;
+        case PrefillPath::seal:
+            SEPPIA_CHECK(args.aux && args.k_sink && args.v_sink && args.k_win && args.v_win,
+                         "attn::prefill: sealed format requires aux, sink, and win buffers");
+            detail::prefill_seal(args, facts, paths, stream);
+            return;
+        case PrefillPath::low_bit:
+            detail::prefill_lb(args, facts, paths, stream);
+            return;
+        case PrefillPath::std_sliding_split_1024: {
+            validate_prefill_std(args);
+            for (int t0 = 0; t0 < args.tokens; t0 += 1024) {
+                const int sub_t = std::min(1024, args.tokens - t0);
+                Prefill sub = args;
+                sub.q = byte_offset(args.q, static_cast<std::size_t>(t0) * static_cast<std::size_t>(args.shape.q_heads) * static_cast<std::size_t>(args.shape.head_dim) * sizeof(uint16_t));
+                sub.rel = byte_offset(args.rel, static_cast<std::size_t>(t0) * static_cast<std::size_t>(args.shape.q_heads) * static_cast<std::size_t>(args.shape.rel_extent) * sizeof(uint16_t));
+                sub.proj = byte_offset(args.proj, static_cast<std::size_t>(t0) * static_cast<std::size_t>(args.proj_ld) * sizeof(uint16_t));
+                sub.out = byte_offset(args.out, static_cast<std::size_t>(t0) * static_cast<std::size_t>(args.shape.q_heads) * static_cast<std::size_t>(args.shape.head_dim) * sizeof(uint16_t));
+                sub.tokens = sub_t;
+                sub.pos0 = args.pos0 + t0;
+                detail::prefill_std(sub, facts, paths, stream);
+            }
+            return;
         }
-        return;
+        case PrefillPath::std_whole:
+            validate_prefill_std(args);
+            detail::prefill_std(args, facts, paths, stream);
+            return;
     }
-
-    detail::prefill_std(args, facts, paths, stream);
 }
 
 void prep(const Prep& args, Stream stream) {
@@ -249,6 +276,31 @@ void ring_update(const void* k_rows_bf16, const void* v_rows_bf16, int pos0, int
 void key_tile_bounds(const int* kpos, int kv_len, void* bounds_int4, Stream stream) {
     SEPPIA_CHECK(kpos && bounds_int4 && kv_len >= 0, "attn::key_tile_bounds: invalid argument");
     detail::key_tile_bounds_impl(kpos, kv_len, bounds_int4, stream);
+}
+
+void decode_paged(const DecodePaged& args, const gpu::Facts& facts, const gpu::Paths& paths,
+                  Stream stream) {
+    detail::decode_paged_impl(args, facts, paths, stream);
+}
+
+void commit_conv_kv_slots(const CommitConvKvSlots& args, Stream stream) {
+    detail::commit_conv_kv_slots_impl(args, stream);
+}
+
+void commit_sliding_slots(const CommitSlidingSlots& args, Stream stream) {
+    detail::commit_sliding_slots_impl(args, stream);
+}
+
+void commit_full_kv_slots(const CommitFullKvSlots& args, Stream stream) {
+    detail::commit_full_kv_slots_impl(args, stream);
+}
+
+void pack_kv_paged(const PackKvPaged& args, Stream stream) {
+    detail::pack_kv_paged_impl(args, stream);
+}
+
+void seal_step_slots(const SealStepSlots& args, Stream stream) {
+    detail::seal_step_slots_impl(args, stream);
 }
 
 }  // namespace seppia::kernels::attn

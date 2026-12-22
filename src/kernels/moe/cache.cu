@@ -1,11 +1,12 @@
-#include "core/cuda_check.h"
 #include "core/check.h"
+#include "core/cuda_check.h"
 #include "core/math.h"
 #include "kernels/common/pdl.cuh"
 #include "kernels/moe/cache.h"
 
 #include <cuda_runtime.h>
 
+#include <algorithm>
 #include <cstddef>
 #include <cstdint>
 
@@ -65,10 +66,18 @@ __device__ __forceinline__ int block_rank(bool flag, int* warp_base, int& total)
     return rank;
 }
 
+template <bool k_pdl_dep>
 __device__ __forceinline__ void copy_plane_jobs(const Plane& pl, std::size_t jobs,
                                                 const int32_t* __restrict__ job_expert,
                                                 const int32_t* __restrict__ job_slot) {
     const std::size_t tid = threadIdx.x;
+    auto load_i32 = [](const int32_t* ptr) -> int32_t {
+        if constexpr (k_pdl_dep) {
+            return pdl_ldg_dep_i32(ptr);
+        } else {
+            return *ptr;
+        }
+    };
     if ((pl.stride_bytes & 15u) == 0) {
         const std::size_t vec = pl.stride_bytes >> 4;
         const std::size_t chunks = (vec + k_chunk_vec - 1) / k_chunk_vec;
@@ -77,9 +86,9 @@ __device__ __forceinline__ void copy_plane_jobs(const Plane& pl, std::size_t job
             const std::size_t job = it / chunks;
             const std::size_t v0 = (it - job * chunks) * k_chunk_vec + tid;
             const std::size_t dst_slot =
-                job_slot != nullptr ? static_cast<std::size_t>(job_slot[job]) : job;
-            const auto* src = reinterpret_cast<const uint4*>(
-                pl.src + static_cast<std::size_t>(job_expert[job]) * pl.stride_bytes);
+                job_slot != nullptr ? static_cast<std::size_t>(load_i32(job_slot + job)) : job;
+            const std::size_t exp_id = static_cast<std::size_t>(load_i32(job_expert + job));
+            const auto* src = reinterpret_cast<const uint4*>(pl.src + exp_id * pl.stride_bytes);
             auto* dst = reinterpret_cast<uint4*>(pl.dst + dst_slot * pl.stride_bytes);
             uint4 r[k_fill_unroll];
 #pragma unroll
@@ -96,9 +105,9 @@ __device__ __forceinline__ void copy_plane_jobs(const Plane& pl, std::size_t job
     } else {
         for (std::size_t job = blockIdx.x; job < jobs; job += gridDim.x) {
             const std::size_t dst_slot =
-                job_slot != nullptr ? static_cast<std::size_t>(job_slot[job]) : job;
-            const std::byte* src =
-                pl.src + static_cast<std::size_t>(job_expert[job]) * pl.stride_bytes;
+                job_slot != nullptr ? static_cast<std::size_t>(load_i32(job_slot + job)) : job;
+            const std::size_t exp_id = static_cast<std::size_t>(load_i32(job_expert + job));
+            const std::byte* src = pl.src + exp_id * pl.stride_bytes;
             std::byte* dst = pl.dst + dst_slot * pl.stride_bytes;
             for (std::size_t b = tid; b < pl.stride_bytes; b += k_fill_threads) dst[b] = src[b];
         }
@@ -120,154 +129,66 @@ __global__ void seed_kernel(Table t) {
     if (tid == 0) *t.stats = Stats{};
 }
 
-__global__ void __launch_bounds__(k_max_experts)
-resize_kernel(Table t, int new_live) {
+__global__ void resize_kernel(Table t, int new_live) {
     const int tid = static_cast<int>(threadIdx.x);
     const int old_live = static_cast<int>(t.ctl[3]);
     if (new_live < old_live) {
-        __shared__ int32_t sh_expert[k_max_experts];
-        __shared__ uint32_t sh_stamp[k_max_experts];
-        __shared__ int32_t sh_victim[k_max_experts];
-        __shared__ int32_t sh_pair_kept[k_max_experts];
-        __shared__ int32_t sh_pair_tail[k_max_experts];
-        __shared__ int sh_pairs;
-        for (int s = tid; s < old_live; s += static_cast<int>(blockDim.x)) {
-            sh_expert[s] = t.slot_expert[s];
-            sh_stamp[s] = t.slot_stamp[s];
-            sh_victim[s] = 0;
-        }
-        __syncthreads();
-        if (tid == 0) {
-            const int drop = old_live - new_live;
-            for (int v = 0; v < drop; ++v) {
-                int best = -1;
-                uint64_t best_key = ~uint64_t{0};
-                int best_tail = -1;
-                for (int s = 0; s < old_live; ++s) {
-                    if (sh_victim[s] != 0) continue;
-                    const uint64_t key = sh_expert[s] < 0
-                                             ? uint64_t{0}
-                                             : static_cast<uint64_t>(sh_stamp[s]) + 1;
-                    const int tail = s >= new_live ? 1 : 0;
-                    if (best < 0 || key < best_key ||
-                        (key == best_key && tail > best_tail)) {
-                        best = s;
-                        best_key = key;
-                        best_tail = tail;
-                    }
-                }
-                sh_victim[best] = 1;
-            }
-            int np = 0;
-            int kept = 0;
-            for (int s = new_live; s < old_live; ++s) {
-                if (sh_victim[s] != 0 || sh_expert[s] < 0) continue;
-                while (kept < new_live && sh_victim[kept] == 0) ++kept;
-                if (kept >= new_live) break;
-                sh_pair_kept[np] = kept;
-                sh_pair_tail[np] = s;
-                ++np;
-                ++kept;
-            }
-            sh_pairs = np;
-        }
-        __syncthreads();
-        for (int p = 0; p < sh_pairs; ++p) {
-            const int kept_slot = sh_pair_kept[p];
-            const int tail_slot = sh_pair_tail[p];
-            for (int pi = 0; pi < t.plane_count; ++pi) {
-                const Plane& pl = t.planes[pi];
-                if (pl.dst == nullptr || pl.stride_bytes == 0) continue;
-                std::byte* a = pl.dst + static_cast<std::size_t>(kept_slot) * pl.stride_bytes;
-                std::byte* b = pl.dst + static_cast<std::size_t>(tail_slot) * pl.stride_bytes;
-                for (std::size_t i = static_cast<std::size_t>(tid); i < pl.stride_bytes;
-                     i += blockDim.x) {
-                    const std::byte tmp = a[i];
-                    a[i] = b[i];
-                    b[i] = tmp;
-                }
-            }
-        }
-        __syncthreads();
-        if (tid == 0) {
-            for (int p = 0; p < sh_pairs; ++p) {
-                const int v = sh_pair_kept[p];
-                const int s = sh_pair_tail[p];
-                const int e_v = sh_expert[v];
-                const int e_s = sh_expert[s];
-                const uint32_t st_v = sh_stamp[v];
-                const uint32_t st_s = sh_stamp[s];
-                t.slot_expert[v] = e_s;
-                t.slot_stamp[v] = st_s;
-                if (e_s >= 0) t.expert_slot[e_s] = v;
-                t.slot_expert[s] = e_v;
-                t.slot_stamp[s] = st_v;
-                if (e_v >= 0) t.expert_slot[e_v] = s;
-            }
-            for (int s = 0; s < new_live; ++s) {
-                if (sh_victim[s] == 0) continue;
-                bool paired = false;
-                for (int p = 0; p < sh_pairs; ++p) {
-                    if (sh_pair_kept[p] == s) {
-                        paired = true;
-                        break;
-                    }
-                }
-                if (paired) continue;
-                const int e = t.slot_expert[s];
-                if (e >= 0) t.expert_slot[e] = -1;
-                t.slot_expert[s] = -1;
-                t.slot_stamp[s] = 0;
-            }
-            for (int s = new_live; s < old_live; ++s) {
-                const int e = t.slot_expert[s];
-                if (e >= 0) t.expert_slot[e] = -1;
-                t.slot_expert[s] = -1;
-                t.slot_stamp[s] = 0;
-            }
-            t.ctl[3] = static_cast<uint32_t>(new_live);
+        if (tid >= new_live && tid < old_live) {
+            const int e = t.slot_expert[tid];
+            if (e >= 0) t.expert_slot[e] = -1;
+            t.slot_expert[tid] = -1;
+            t.slot_stamp[tid] = 0;
         }
     } else if (new_live > old_live) {
         if (tid >= old_live && tid < new_live) {
             t.slot_expert[tid] = -1;
             t.slot_stamp[tid] = 0;
         }
-        __syncthreads();
-        if (tid == 0) t.ctl[3] = static_cast<uint32_t>(new_live);
     }
+    __syncthreads();
+    if (tid == 0) t.ctl[3] = static_cast<uint32_t>(new_live);
 }
 
 __global__ void __launch_bounds__(k_max_experts)
-remap_kernel(Table t, const int32_t* __restrict__ idx, int n, int32_t* __restrict__ out_idx) {
-    pdl_wait();
+remap_kernel(Table t, const int32_t* __restrict__ idx, int n, int32_t* __restrict__ out_idx,
+             uint32_t zero_opaque) {
     __shared__ RemapSmem sh;
     const int tid = static_cast<int>(threadIdx.x);
     const int stride = static_cast<int>(blockDim.x);
     const uint32_t clock = t.ctl[0] + 1u;
+    const int fs_base = t.fetch_scratch_slots;
+
+    // Wait for upstream router griddepcontrol before reading routed expert indices.
+    pdl_wait_fenced(zero_opaque);
 
     static_assert(1 + k_max_experts / 32 <= 33);
-    if (n <= 64 && n <= stride) {
+    if (n <= 64 && n <= stride && t.ctl[3] > 0u) {
         const int lane = tid & 31;
         const int warp = tid >> 5;
         if (tid == 0) sh.warp_base[0] = 0;
         if (n > 32 && tid < k_max_experts / 32) sh.warp_base[1 + tid] = 0;
         __syncthreads();
         const bool in = tid < n;
-        const int e = in ? idx[tid] : 0;
-        const int slot = in ? t.expert_slot[e] : 0;
+        const int e = in ? pdl_ldg_dep_i32(idx + tid) : -1;
+        const bool valid_e = in && (e >= 0) && (e < t.experts);
+        const int slot = valid_e ? t.expert_slot[e] : -1;
         if (warp < 2) {
-            const bool wmiss = __any_sync(0xffffffffu, in && slot < 0);
+            const bool wmiss = __any_sync(0xffffffffu, valid_e && slot < 0);
             if (lane == 0 && wmiss) sh.warp_base[0] = 1;
         }
         __syncthreads();
         if (sh.warp_base[0] == 0) {
             if (n <= 32) {
                 if (in) {
-                    out_idx[tid] = slot;
-                    t.slot_stamp[slot] = clock;
+                    if (valid_e) {
+                        out_idx[tid] = fs_base + slot;
+                        t.slot_stamp[slot] = clock;
+                    } else {
+                        out_idx[tid] = -1;
+                    }
                     const unsigned active = (n == 32) ? 0xffffffffu : ((1u << n) - 1u);
                     const unsigned peers = __match_any_sync(active, e);
-                    const bool first = (peers & ((1u << tid) - 1u)) == 0u;
+                    const bool first = valid_e && ((peers & ((1u << tid) - 1u)) == 0u);
                     const int unique_hits = __popc(__ballot_sync(active, first));
                     if (tid == 0) {
                         t.ctl[0] = clock;
@@ -275,12 +196,20 @@ remap_kernel(Table t, const int32_t* __restrict__ idx, int n, int32_t* __restric
                         t.stats->hits += static_cast<unsigned long long>(unique_hits);
                     }
                 }
+                // Barrier ensures ctl[2] and out_idx writes are visible before PDL launch_dependents.
+                __syncthreads();
+                pdl_launch_dependents();
                 return;
             }
             if (in) {
-                out_idx[tid] = slot;
-                t.slot_stamp[slot] = clock;
-                atomicOr(reinterpret_cast<uint32_t*>(&sh.warp_base[1 + (e >> 5)]), 1u << (e & 31));
+                if (valid_e) {
+                    out_idx[tid] = fs_base + slot;
+                    t.slot_stamp[slot] = clock;
+                    atomicOr(reinterpret_cast<uint32_t*>(&sh.warp_base[1 + (e >> 5)]),
+                             1u << (e & 31));
+                } else {
+                    out_idx[tid] = -1;
+                }
             }
             __syncthreads();
             if (warp == 0) {
@@ -295,6 +224,8 @@ remap_kernel(Table t, const int32_t* __restrict__ idx, int n, int32_t* __restric
                     t.stats->hits += static_cast<unsigned long long>(cnt);
                 }
             }
+            __syncthreads();
+            pdl_launch_dependents();
             return;
         }
     }
@@ -308,16 +239,19 @@ remap_kernel(Table t, const int32_t* __restrict__ idx, int n, int32_t* __restric
     }
     __syncthreads();
 
-    for (int i = tid; i < n; i += stride) sh.state[idx[i]] = 1;
+    for (int i = tid; i < n; i += stride) {
+        const int ei = pdl_ldg_dep_i32(idx + i);
+        if (ei >= 0 && ei < t.experts) sh.state[ei] = 1;
+    }
     __syncthreads();
 
     const int e = tid;
     bool want = false;
     int slot = -1;
     if (e < t.experts) {
-        slot = t.expert_slot[e];
+        slot = live > 0 ? t.expert_slot[e] : -1;
         want = sh.state[e] != 0;
-        sh.slot_of[e] = slot;
+        sh.slot_of[e] = slot >= 0 ? (fs_base + slot) : -1;
     }
     const bool hit = want && slot >= 0;
     const bool miss = want && slot < 0;
@@ -329,7 +263,8 @@ remap_kernel(Table t, const int32_t* __restrict__ idx, int n, int32_t* __restric
     (void)block_rank(hit, sh.warp_base, hits);
     int misses = 0;
     const int rank = block_rank(miss, sh.warp_base, misses);
-    const int accepted = min(misses, live - hits);
+    const int free_lru = live > hits ? (live - hits) : 0;
+    const int accepted = min(misses, free_lru);
     if (accepted > 0 && tid < live && sh.key[tid] != k_pinned_key) {
         const uint64_t k = sh.key[tid];
         int r = 0;
@@ -338,9 +273,11 @@ remap_kernel(Table t, const int32_t* __restrict__ idx, int n, int32_t* __restric
     }
     __syncthreads();
 
-    const bool take = miss && rank < accepted;
-    const int victim = take ? sh.victim[rank] : -1;
-    if (take) {
+    const bool take_lru = miss && rank < accepted;
+    const int overflow_rank = rank - accepted;
+    const bool take_scratch = miss && rank >= accepted && overflow_rank < fs_base;
+    const int victim = take_lru ? sh.victim[rank] : -1;
+    if (take_lru) {
         const int old = t.slot_expert[victim];
         if (old >= 0) {
             t.expert_slot[old] = -1;
@@ -348,23 +285,34 @@ remap_kernel(Table t, const int32_t* __restrict__ idx, int n, int32_t* __restric
         }
     }
     __syncthreads();
-    if (take) {
+    if (take_lru) {
+        const int phys_slot = fs_base + victim;
         t.expert_slot[e] = victim;
         t.slot_expert[victim] = e;
         t.slot_stamp[victim] = clock;
-        t.job_slot[rank] = victim;
+        t.job_slot[rank] = phys_slot;
         t.job_expert[rank] = e;
-        sh.slot_of[e] = victim;
+        sh.slot_of[e] = phys_slot;
+    } else if (take_scratch) {
+        t.job_slot[rank] = overflow_rank;
+        t.job_expert[rank] = e;
+        sh.slot_of[e] = overflow_rank;
     }
     __syncthreads();
 
-    for (int i = tid; i < n; i += stride) out_idx[i] = sh.slot_of[idx[i]];
+    for (int i = tid; i < n; i += stride) {
+        const int ei = pdl_ldg_dep_i32(idx + i);
+        out_idx[i] = (ei >= 0 && ei < t.experts) ? sh.slot_of[ei] : -1;
+    }
+    const int total_jobs = accepted + min(misses - accepted, fs_base);
     if (tid == 0) {
         t.ctl[0] = clock;
-        t.ctl[2] = static_cast<uint32_t>(accepted);
+        t.ctl[2] = static_cast<uint32_t>(total_jobs);
         t.stats->hits += static_cast<unsigned long long>(hits);
-        t.stats->misses += static_cast<unsigned long long>(accepted);
+        t.stats->misses += static_cast<unsigned long long>(total_jobs);
     }
+    __syncthreads();
+    pdl_launch_dependents();
 }
 
 __global__ void __launch_bounds__(k_max_experts)
@@ -377,8 +325,10 @@ split_tiles_kernel(Table t, const TileDesc* __restrict__ in_tiles,
     const int tid = static_cast<int>(threadIdx.x);
     const int stride = static_cast<int>(blockDim.x);
     const int tiles = *in_tiles_n;
+    const int live = static_cast<int>(t.ctl[3]);
+    const int fs_base = t.fetch_scratch_slots;
     if (tid < t.experts) {
-        sh.slot_of[tid] = t.expert_slot[tid];
+        sh.slot_of[tid] = live > 0 ? t.expert_slot[tid] : -1;
         sh.seen[tid] = 0;
     }
     __syncthreads();
@@ -402,7 +352,7 @@ split_tiles_kernel(Table t, const TileDesc* __restrict__ in_tiles,
         const int h_pos = block_rank(is_hit, sh.warp_base, h_cnt);
         if (is_hit) {
             TileDesc htd = td;
-            htd.expert = slot;
+            htd.expert = fs_base + slot;
             hit_tiles[hit_base + h_pos] = htd;
         }
         hit_base += h_cnt;
@@ -481,13 +431,19 @@ stage_select_kernel(int experts, const TileDesc* __restrict__ miss_tiles,
     }
 }
 
-__global__ void __launch_bounds__(k_fill_threads) fill_kernel(Table t, int plane_begin,
-                                                            int plane_end) {
-    const std::size_t jobs = t.ctl[2];
-    if (jobs == 0) return;
-    for (int p = plane_begin; p < plane_end; ++p) {
-        copy_plane_jobs(t.planes[p], jobs, t.job_expert, t.job_slot);
+__global__ void __launch_bounds__(k_fill_threads) fill_kernel(Table t, uint32_t zero_opaque) {
+    // Wait for remap_kernel PDL signal before reading ctl[2], job_slot, and job_expert.
+    pdl_wait_fenced(zero_opaque);
+    const int jobs_i = pdl_ldg_dep_i32(reinterpret_cast<const int32_t*>(t.ctl + 2));
+    if (jobs_i <= 0) {
+        pdl_launch_dependents();
+        return;
     }
+    const std::size_t jobs = static_cast<std::size_t>(jobs_i);
+    for (int p = 0; p < t.plane_count; ++p) {
+        copy_plane_jobs<true>(t.planes[p], jobs, t.job_expert, t.job_slot);
+    }
+    pdl_launch_dependents();
 }
 
 __global__ void __launch_bounds__(k_fill_threads)
@@ -498,7 +454,7 @@ stage_fill_kernel(StagePlanes stage, const int32_t* __restrict__ miss_experts, i
 #pragma unroll
     for (int p = 0; p < k_max_stage_planes; ++p) {
         if (p < stage.plane_count) {
-            copy_plane_jobs(stage.planes[p], jobs, miss_experts + start, nullptr);
+            copy_plane_jobs<false>(stage.planes[p], jobs, miss_experts + start, nullptr);
         }
     }
 }
@@ -509,28 +465,45 @@ unsigned block_threads(int experts) {
 
 void validate(const Table& t) {
     SEPPIA_CHECK(t.experts > 0 && t.experts <= k_max_experts, "moe::cache: experts out of range");
-    SEPPIA_CHECK(t.slots > 0 && t.slots <= t.experts, "moe::cache: slots out of range");
+    SEPPIA_CHECK(t.slots >= 0 && t.fetch_scratch_slots >= 0, "moe::cache: negative slot count");
+    SEPPIA_CHECK(t.slots > 0 || t.fetch_scratch_slots > 0, "moe::cache: zero total slots");
+    if (t.fetch_scratch_slots > 0) {
+        SEPPIA_CHECK(t.fetch_scratch_slots + t.slots < t.experts,
+                     "moe::cache: fetch_scratch_slots + slots must be < experts");
+    } else {
+        SEPPIA_CHECK(t.slots <= t.experts, "moe::cache: slots out of range");
+    }
     SEPPIA_CHECK(t.expert_slot != nullptr && t.ctl != nullptr && t.stats != nullptr,
                  "moe::cache: unbound table");
     SEPPIA_CHECK(t.plane_count >= 0 && t.plane_count <= k_max_planes,
                  "moe::cache: plane count out of range");
-    SEPPIA_CHECK(t.up_planes >= 0 && t.up_planes <= t.plane_count,
-                 "moe::cache: up plane count out of range");
 }
 
 }  // namespace
 
-std::size_t bytes(int experts, int slots) noexcept {
+std::size_t bytes(int experts, int slots, int fetch_scratch_slots) noexcept {
     const auto e = static_cast<std::size_t>(experts);
-    const auto s = static_cast<std::size_t>(slots);
+    const auto s = static_cast<std::size_t>(std::max(0, slots));
+    const auto j =
+        static_cast<std::size_t>(std::max(1, std::max(0, slots) + std::max(0, fetch_scratch_slots)));
     return math::align_up(e * sizeof(int32_t), k_align_bytes) +
-           math::align_up(s * sizeof(int32_t), k_align_bytes) * 4 +
+           math::align_up(std::max<std::size_t>(1, s) * sizeof(int32_t), k_align_bytes) * 2 +
+           math::align_up(j * sizeof(int32_t), k_align_bytes) * 2 +
            math::align_up(k_ctl_words * sizeof(uint32_t), k_align_bytes) +
            math::align_up(sizeof(Stats), k_align_bytes);
 }
 
-Table bind(void* base, int experts, int slots) {
+Table bind(void* base, int experts, int slots, int fetch_scratch_slots) {
     SEPPIA_CHECK(base != nullptr, "moe::cache::bind: null base");
+    SEPPIA_CHECK(experts > 0 && experts <= k_max_experts, "moe::cache::bind: experts out of range");
+    SEPPIA_CHECK(slots >= 0 && fetch_scratch_slots >= 0 && (slots > 0 || fetch_scratch_slots > 0),
+                 "moe::cache::bind: invalid slots");
+    if (fetch_scratch_slots > 0) {
+        SEPPIA_CHECK(fetch_scratch_slots + slots < experts,
+                     "moe::cache::bind: fetch_scratch_slots + slots must be < experts");
+    } else {
+        SEPPIA_CHECK(slots <= experts, "moe::cache::bind: slots > experts");
+    }
     auto* p = static_cast<std::byte*>(base);
     std::size_t off = 0;
     auto take = [&](std::size_t n_bytes) -> void* {
@@ -539,27 +512,28 @@ Table bind(void* base, int experts, int slots) {
         return q;
     };
     const auto e = static_cast<std::size_t>(experts);
-    const auto s = static_cast<std::size_t>(slots);
+    const auto s = static_cast<std::size_t>(std::max(1, slots));
+    const auto j =
+        static_cast<std::size_t>(std::max(1, std::max(0, slots) + std::max(0, fetch_scratch_slots)));
     Table t{};
     t.expert_slot = static_cast<int32_t*>(take(e * sizeof(int32_t)));
     t.slot_expert = static_cast<int32_t*>(take(s * sizeof(int32_t)));
     t.slot_stamp = static_cast<uint32_t*>(take(s * sizeof(uint32_t)));
-    t.job_slot = static_cast<int32_t*>(take(s * sizeof(int32_t)));
-    t.job_expert = static_cast<int32_t*>(take(s * sizeof(int32_t)));
+    t.job_slot = static_cast<int32_t*>(take(j * sizeof(int32_t)));
+    t.job_expert = static_cast<int32_t*>(take(j * sizeof(int32_t)));
     t.ctl = static_cast<uint32_t*>(take(k_ctl_words * sizeof(uint32_t)));
     t.stats = static_cast<Stats*>(take(sizeof(Stats)));
     t.experts = experts;
     t.slots = slots;
     t.live_slots = slots;
+    t.fetch_scratch_slots = fetch_scratch_slots;
     t.min_occupied_slots = slots;
-    t.has_remapped = slots < experts;
+    t.has_remapped = slots < experts || fetch_scratch_slots > 0;
     return t;
 }
 
 void seed(const Table& t, cudaStream_t stream) {
     validate(t);
-    seed_kernel<<<1, block_threads(t.experts), 0, stream>>>(t);
-    CUDA_CHECK(cudaGetLastError());
     for (int p = 0; p < t.plane_count; ++p) {
         const Plane& pl = t.planes[static_cast<std::size_t>(p)];
         SEPPIA_CHECK(pl.src != nullptr && pl.dst != nullptr && pl.stride_bytes > 0,
@@ -567,15 +541,34 @@ void seed(const Table& t, cudaStream_t stream) {
         SEPPIA_CHECK((reinterpret_cast<std::uintptr_t>(pl.src) & 15u) == 0 &&
                          (reinterpret_cast<std::uintptr_t>(pl.dst) & 15u) == 0,
                      "moe::cache::seed: plane must be 16-byte aligned");
-        CUDA_CHECK(cudaMemcpyAsync(pl.dst, pl.src,
-                                   static_cast<std::size_t>(t.slots) * pl.stride_bytes,
-                                   cudaMemcpyDefault, stream));
+        cudaPointerAttributes attr{};
+        const cudaError_t attr_err = cudaPointerGetAttributes(&attr, pl.src);
+        if (attr_err != cudaSuccess) (void)cudaGetLastError();
+        const bool gpu_readable =
+            attr_err == cudaSuccess &&
+            (attr.type == cudaMemoryTypeDevice || attr.type == cudaMemoryTypeManaged ||
+             (attr.type == cudaMemoryTypeHost && attr.devicePointer == pl.src));
+        SEPPIA_CHECK(gpu_readable,
+                     "moe::cache::seed: plane src must be a GPU-accessible device pointer");
+    }
+    seed_kernel<<<1, block_threads(t.experts), 0, stream>>>(t);
+    CUDA_CHECK(cudaGetLastError());
+    for (int p = 0; p < t.plane_count; ++p) {
+        const Plane& pl = t.planes[static_cast<std::size_t>(p)];
+        if (t.slots > 0) {
+            std::byte* lru_dst =
+                pl.dst + static_cast<std::size_t>(t.fetch_scratch_slots) * pl.stride_bytes;
+            CUDA_CHECK(cudaMemcpyAsync(lru_dst, pl.src,
+                                       static_cast<std::size_t>(t.slots) * pl.stride_bytes,
+                                       cudaMemcpyDefault, stream));
+        }
     }
 }
 
 void resize(Table& t, int live_slots, cudaStream_t stream) {
     validate(t);
-    SEPPIA_CHECK(live_slots > 0 && live_slots <= t.slots,
+    const int min_live = t.fetch_scratch_slots > 0 ? 0 : 1;
+    SEPPIA_CHECK(live_slots >= min_live && live_slots <= t.slots,
                  "moe::cache::resize: live_slots out of range");
     resize_kernel<<<1, block_threads(t.experts), 0, stream>>>(t, live_slots);
     CUDA_CHECK(cudaGetLastError());
@@ -584,12 +577,14 @@ void resize(Table& t, int live_slots, cudaStream_t stream) {
     if (live_slots < t.experts) t.has_remapped = true;
 }
 
-void remap(const Table& t, const int32_t* idx, int n, int32_t* out, cudaStream_t stream) {
+void remap(const Table& t, const int32_t* idx, int n, int32_t* out, cudaStream_t stream,
+           bool enable_pdl) {
     SEPPIA_CHECK(idx != nullptr && out != nullptr && n > 0, "moe::cache::remap: invalid input");
-    SEPPIA_CHECK(n <= t.live_slots || t.live_slots == t.experts,
+    SEPPIA_CHECK(n <= t.live_slots + t.fetch_scratch_slots || t.live_slots == t.experts,
                  "moe::cache::remap: active set may exceed slot pool");
-    remap_kernel<<<1, block_threads(t.experts), 0, stream>>>(t, idx, n, out);
-    CUDA_CHECK(cudaGetLastError());
+    const uint32_t zero_opaque = 0u;
+    CUDA_CHECK(pdl_launch(remap_kernel, dim3(1), dim3(block_threads(t.experts)), 0, stream,
+                          enable_pdl, t, idx, n, out, zero_opaque));
 }
 
 void split_tiles(const Table& t, const RouteWork& work, TileDesc* hit_tiles, int32_t* hit_n,
@@ -619,40 +614,33 @@ void stage_batch(int experts, const TileDesc* miss_tiles, const int32_t* miss_n,
         experts, miss_tiles, miss_n, miss_experts, miss_exp_n, start, cap, out_tiles, out_n,
         batch_count);
     CUDA_CHECK(cudaGetLastError());
-    const unsigned grid = static_cast<unsigned>((sms > 0 && sms < k_fill_max_blocks) ? sms : k_fill_max_blocks);
+    const unsigned grid =
+        static_cast<unsigned>((sms > 0 && sms < k_fill_max_blocks) ? sms : k_fill_max_blocks);
     stage_fill_kernel<<<grid, k_fill_threads, 0, stream>>>(stage, miss_experts, start, batch_count);
     CUDA_CHECK(cudaGetLastError());
 }
 
-__global__ void route_hit_mask_kernel(const int32_t* __restrict__ expert_slot,
-                                      const int32_t* __restrict__ idx, int n, uint8_t* __restrict__ out) {
-    pdl_wait();
-    const int i = static_cast<int>(blockIdx.x) * static_cast<int>(blockDim.x) +
-                  static_cast<int>(threadIdx.x);
-    if (i < n) out[i] = expert_slot[idx[i]] >= 0 ? uint8_t{1} : uint8_t{0};
+void fill(const Table& t, int sms, cudaStream_t stream, bool enable_pdl) {
+    const unsigned grid =
+        static_cast<unsigned>((sms > 0 && sms < k_fill_max_blocks) ? sms : k_fill_max_blocks);
+    const uint32_t zero_opaque = 0u;
+    CUDA_CHECK(pdl_launch(fill_kernel, dim3(grid), dim3(k_fill_threads), 0, stream, enable_pdl, t,
+                          zero_opaque));
 }
 
-void route_hit_mask(const Table& t, const int32_t* idx, int n, uint8_t* out_mask,
-                    cudaStream_t stream) {
-    SEPPIA_CHECK(idx != nullptr && out_mask != nullptr && t.expert_slot != nullptr && n >= 0,
-                 "moe::cache::route_hit_mask: invalid input");
-    if (n == 0) return;
-    route_hit_mask_kernel<<<(n + 255) / 256, 256, 0, stream>>>(t.expert_slot, idx, n, out_mask);
-    CUDA_CHECK(cudaGetLastError());
-}
-
-void fill_planes(const Table& t, int sms, int plane_begin, int plane_end, cudaStream_t stream) {
-    validate(t);
-    SEPPIA_CHECK(plane_begin >= 0 && plane_begin <= plane_end && plane_end <= t.plane_count,
-                 "moe::cache::fill_planes: plane range out of range");
-    const unsigned grid = static_cast<unsigned>(
-        (sms > 0 && sms < k_fill_max_blocks) ? sms : k_fill_max_blocks);
-    fill_kernel<<<grid, k_fill_threads, 0, stream>>>(t, plane_begin, plane_end);
-    CUDA_CHECK(cudaGetLastError());
-}
-
-void fill(const Table& t, int sms, cudaStream_t stream) {
-    fill_planes(t, sms, 0, t.plane_count, stream);
+void fill_split(const Table& t, int sms, cudaStream_t stream, cudaStream_t aux,
+                cudaEvent_t up_ready, cudaEvent_t down_ready) {
+    SEPPIA_CHECK(t.plane_count == 2 && aux != nullptr && aux != stream && up_ready != nullptr &&
+                     down_ready != nullptr && up_ready != down_ready,
+                 "moe::cache::fill_split: expected two planes and distinct streams and events");
+    Table plane = t;
+    plane.plane_count = 1;
+    fill(plane, sms, stream);
+    CUDA_CHECK(cudaEventRecord(up_ready, stream));
+    CUDA_CHECK(cudaStreamWaitEvent(aux, up_ready, 0));
+    plane.planes[0] = t.planes[1];
+    fill(plane, sms, aux);
+    CUDA_CHECK(cudaEventRecord(down_ready, aux));
 }
 
 }  // namespace seppia::kernels::moe::cache

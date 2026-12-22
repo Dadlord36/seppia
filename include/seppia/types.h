@@ -1,7 +1,9 @@
 #pragma once
 
+#include <algorithm>
 #include <array>
 #include <cstddef>
+#include <cstdint>
 #include <optional>
 #include <string_view>
 #include <type_traits>
@@ -11,7 +13,35 @@ struct CUstream_st;
 
 namespace seppia {
 
+inline constexpr std::string_view k_version = "0.8.2";
+
 using Stream = CUstream_st*;
+
+struct HostMemInfo {
+    std::size_t total_bytes = 0;
+    std::size_t available_bytes = 0;
+    std::size_t commit_available_bytes = 0;
+    std::size_t reclaimable_ws_bytes = 0;
+
+    constexpr std::size_t effective_available_bytes() const noexcept {
+        return total_bytes > 0 ? std::min(available_bytes, commit_available_bytes) : std::size_t{0};
+    }
+};
+
+static_assert(std::is_trivially_copyable_v<HostMemInfo>);
+
+constexpr std::size_t default_host_pin_limit_bytes(std::size_t total_bytes,
+                                                   bool is_windows) noexcept {
+    if (total_bytes == 0) return 0;
+    constexpr std::size_t k_os_reserve_bytes = std::size_t{4} << 30;
+    const std::size_t frac_bytes =
+        is_windows ? (total_bytes / 2)
+                   : (total_bytes > k_os_reserve_bytes
+                          ? ((total_bytes / 4) * 3 + ((total_bytes % 4) * 3) / 4)
+                          : (total_bytes / 2));
+    return total_bytes > k_os_reserve_bytes ? std::min(frac_bytes, total_bytes - k_os_reserve_bytes)
+                                            : frac_bytes;
+}
 
 template <class Ptr>
 struct BasicDeviceSpan {
@@ -61,6 +91,46 @@ constexpr std::optional<Enum> lookup_value(
         if (name == key) return entry;
     }
     return std::nullopt;
+}
+
+enum class PleIoPreference : uint8_t {
+    auto_pick,
+    direct,
+    mmap,
+    ram,
+};
+
+inline constexpr auto k_ple_io_names =
+    std::to_array<std::pair<std::string_view, PleIoPreference>>({
+        {"auto", PleIoPreference::auto_pick},
+        {"direct", PleIoPreference::direct},
+        {"mmap", PleIoPreference::mmap},
+        {"ram", PleIoPreference::ram},
+    });
+
+constexpr std::string_view name_of(PleIoPreference p) noexcept {
+    return lookup_name(k_ple_io_names, p);
+}
+
+enum class SpillMode : uint8_t {
+    auto_pick = 0,
+    hybrid = 1,
+    gpu = 2,
+};
+
+inline constexpr auto k_spill_mode_names =
+    std::to_array<std::pair<std::string_view, SpillMode>>({
+        {"auto", SpillMode::auto_pick},
+        {"hybrid", SpillMode::hybrid},
+        {"gpu", SpillMode::gpu},
+    });
+
+constexpr std::string_view name_of(SpillMode m) noexcept {
+    return lookup_name(k_spill_mode_names, m);
+}
+
+constexpr std::optional<SpillMode> parse_spill_mode(std::string_view s) noexcept {
+    return lookup_value(k_spill_mode_names, s);
 }
 
 }  // namespace seppia

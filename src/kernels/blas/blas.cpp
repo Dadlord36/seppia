@@ -2,15 +2,20 @@
 
 #include "core/cuda_check.h"
 #include "core/check.h"
+#include "core/memory.h"
 #include "core/perf.h"
+#include "core/stream.h"
 
 #include <cublasLt.h>
 #include <cuda_runtime.h>
 
+#include <cmath>
 #include <cstdint>
+#include <mutex>
 #include <stdexcept>
 #include <string>
 #include <unordered_map>
+#include <unordered_set>
 #include <utility>
 
 namespace seppia::kernels::blas {
@@ -19,7 +24,13 @@ namespace {
 inline constexpr std::size_t k_max_cached_algos = 1024;
 inline constexpr int k_pinned_algo_id = 21;
 inline constexpr int k_pinned_min_k = 1024;
-inline constexpr int k_fp8_heuristic_candidates = 16;
+inline constexpr int k_heuristic_candidates = 16;
+
+enum class BlockScaleMode : uint8_t {
+    none = 0,
+    mxfp8_vec32 = 1,
+    nvfp4_vec16 = 2,
+};
 
 void check(cublasStatus_t status, const char* what) {
     if (status != CUBLAS_STATUS_SUCCESS) {
@@ -28,22 +39,35 @@ void check(cublasStatus_t status, const char* what) {
     }
 }
 
-cublasLtHandle_t handle() {
-    struct SharedHandle {
-        cublasLtHandle_t value = nullptr;
-        SharedHandle() { check(cublasLtCreate(&value), "cublasLtCreate"); }
-        ~SharedHandle() {
-            if (value != nullptr) cublasLtDestroy(value);
+cublasLtHandle_t handle(int device_id) {
+    struct PerDeviceHandles {
+        std::mutex mu;
+        std::unordered_map<int, cublasLtHandle_t> map;
+        ~PerDeviceHandles() noexcept {
+            for (const auto& [dev, h] : map) {
+                if (h != nullptr) {
+                    cuda::NothrowDeviceGuard guard(dev);
+                    (void)cublasLtDestroy(h);
+                }
+            }
         }
     };
-    static const SharedHandle shared;
-    return shared.value;
+    static PerDeviceHandles handles;
+    std::lock_guard lock(handles.mu);
+    if (auto it = handles.map.find(device_id); it != handles.map.end()) return it->second;
+    cuda::DeviceGuard guard(device_id);
+    cublasLtHandle_t created = nullptr;
+    check(cublasLtCreate(&created), "cublasLtCreate");
+    handles.map.emplace(device_id, created);
+    return created;
 }
 
 struct Gemm {
     const void* w = nullptr;
     const void* x = nullptr;
     void* y = nullptr;
+    const void* w_scales = nullptr;
+    const void* x_scales = nullptr;
     int m = 0;
     int n = 0;
     int k = 0;
@@ -55,8 +79,10 @@ struct Gemm {
     int64_t ldy = 0;
     void* workspace = nullptr;
     std::size_t workspace_bytes = 0;
+    float alpha = 1.0f;
     bool fast_accum = false;
     bool trans_w = true;
+    BlockScaleMode block_scale = BlockScaleMode::none;
     gpu::PrefillGemmPath gemm_path = gpu::PrefillGemmPath::heuristic;
     int sms = 0;
 };
@@ -159,6 +185,7 @@ struct AlgoKey {
     bool fast_accum = false;
     bool want_pinned = false;
     bool trans_w = true;
+    BlockScaleMode block_scale = BlockScaleMode::none;
 
     bool operator==(const AlgoKey&) const = default;
 };
@@ -176,7 +203,7 @@ struct AlgoKeyHash {
         mix(static_cast<uint64_t>(a.ldy));
         mix((static_cast<uint64_t>(a.ab_type) << 16) | (static_cast<uint64_t>(a.cd_type) << 8) |
             static_cast<uint64_t>(a.compute));
-        mix((static_cast<uint64_t>(a.fast_accum) << 2) |
+        mix((static_cast<uint64_t>(a.block_scale) << 3) | (static_cast<uint64_t>(a.fast_accum) << 2) |
             (static_cast<uint64_t>(a.want_pinned) << 1) | static_cast<uint64_t>(a.trans_w));
         mix(static_cast<uint64_t>(a.workspace_bytes));
         return h;
@@ -189,6 +216,84 @@ struct CachedAlgo {
     cublasLtMatmulAlgo_t algo{};
     Descs descs{};
 };
+
+struct BatchedF32Key {
+    int device = 0;
+    int m = 0;
+    int n = 0;
+    int k = 0;
+    int batch_count = 0;
+    int64_t lda = 0;
+    int64_t ldb = 0;
+    int64_t ldc = 0;
+    int64_t stride_a = 0;
+    int64_t stride_b = 0;
+    int64_t stride_c = 0;
+    std::size_t workspace_bytes = 0;
+    bool trans_a = false;
+    bool trans_b = false;
+    bool beta_nonzero = false;
+    bool allow_tf32 = false;
+
+    bool operator==(const BatchedF32Key&) const = default;
+};
+
+struct BatchedF32KeyHash {
+    std::size_t operator()(const BatchedF32Key& k) const noexcept {
+        std::size_t h = 14695981039346656037ull;
+        auto mix = [&](uint64_t v) { h = (h ^ v) * 1099511628211ull; };
+        mix(static_cast<uint64_t>(k.device));
+        mix(static_cast<uint64_t>(static_cast<uint32_t>(k.m)) |
+            (static_cast<uint64_t>(static_cast<uint32_t>(k.n)) << 32));
+        mix(static_cast<uint64_t>(static_cast<uint32_t>(k.k)) |
+            (static_cast<uint64_t>(static_cast<uint32_t>(k.batch_count)) << 32));
+        mix(static_cast<uint64_t>(k.lda));
+        mix(static_cast<uint64_t>(k.ldb));
+        mix(static_cast<uint64_t>(k.ldc));
+        mix(static_cast<uint64_t>(k.stride_a));
+        mix(static_cast<uint64_t>(k.stride_b));
+        mix(static_cast<uint64_t>(k.stride_c));
+        mix(static_cast<uint64_t>(k.workspace_bytes));
+        mix((static_cast<uint64_t>(k.trans_a) << 3) | (static_cast<uint64_t>(k.trans_b) << 2) |
+            (static_cast<uint64_t>(k.beta_nonzero) << 1) | static_cast<uint64_t>(k.allow_tf32));
+        return h;
+    }
+};
+
+void build_batched_f32_descs(const BatchedF32Key& k, cublasComputeType_t compute, Descs& d) {
+    check(cublasLtMatmulDescCreate(&d.op, compute, CUDA_R_32F), "BatchedDescCreate");
+    const cublasOperation_t op_b = k.trans_b ? CUBLAS_OP_T : CUBLAS_OP_N;
+    const cublasOperation_t op_a = k.trans_a ? CUBLAS_OP_T : CUBLAS_OP_N;
+    check(cublasLtMatmulDescSetAttribute(d.op, CUBLASLT_MATMUL_DESC_TRANSA, &op_b, sizeof(op_b)),
+          "BatchedTRANSA");
+    check(cublasLtMatmulDescSetAttribute(d.op, CUBLASLT_MATMUL_DESC_TRANSB, &op_a, sizeof(op_a)),
+          "BatchedTRANSB");
+
+    const int b_rows = k.trans_b ? k.k : k.n;
+    const int b_cols = k.trans_b ? k.n : k.k;
+    const int a_rows = k.trans_a ? k.m : k.k;
+    const int a_cols = k.trans_a ? k.k : k.m;
+    check(cublasLtMatrixLayoutCreate(&d.w, CUDA_R_32F, b_rows, b_cols, k.ldb), "BatchedLayoutB");
+    check(cublasLtMatrixLayoutCreate(&d.x, CUDA_R_32F, a_rows, a_cols, k.lda), "BatchedLayoutA");
+    check(cublasLtMatrixLayoutCreate(&d.y, CUDA_R_32F, k.n, k.m, k.ldc), "BatchedLayoutC");
+
+    const int32_t bc = k.batch_count;
+    check(cublasLtMatrixLayoutSetAttribute(d.w, CUBLASLT_MATRIX_LAYOUT_BATCH_COUNT, &bc, sizeof(bc)),
+          "BatchedCountB");
+    check(cublasLtMatrixLayoutSetAttribute(d.x, CUBLASLT_MATRIX_LAYOUT_BATCH_COUNT, &bc, sizeof(bc)),
+          "BatchedCountA");
+    check(cublasLtMatrixLayoutSetAttribute(d.y, CUBLASLT_MATRIX_LAYOUT_BATCH_COUNT, &bc, sizeof(bc)),
+          "BatchedCountC");
+    check(cublasLtMatrixLayoutSetAttribute(d.w, CUBLASLT_MATRIX_LAYOUT_STRIDED_BATCH_OFFSET,
+                                           &k.stride_b, sizeof(k.stride_b)),
+          "BatchedStrideB");
+    check(cublasLtMatrixLayoutSetAttribute(d.x, CUBLASLT_MATRIX_LAYOUT_STRIDED_BATCH_OFFSET,
+                                           &k.stride_a, sizeof(k.stride_a)),
+          "BatchedStrideA");
+    check(cublasLtMatrixLayoutSetAttribute(d.y, CUBLASLT_MATRIX_LAYOUT_STRIDED_BATCH_OFFSET,
+                                           &k.stride_c, sizeof(k.stride_c)),
+          "BatchedStrideC");
+}
 
 bool try_pinned_algo(cublasLtHandle_t h, const Descs& d, cublasComputeType_t compute,
                      cudaDataType scale_type, cudaDataType ab_type, cudaDataType cd_type,
@@ -232,7 +337,27 @@ void build_descs(const Gemm& g, Descs& d, int64_t ldw, int64_t ldx, int64_t ldy)
     const cublasOperation_t op_x = CUBLAS_OP_N;
     check(cublasLtMatmulDescSetAttribute(d.op, CUBLASLT_MATMUL_DESC_TRANSA, &op_w, sizeof(op_w)), "TRANSA");
     check(cublasLtMatmulDescSetAttribute(d.op, CUBLASLT_MATMUL_DESC_TRANSB, &op_x, sizeof(op_x)), "TRANSB");
-    if (g.ab_type == CUDA_R_8F_E4M3) {
+    if (g.block_scale != BlockScaleMode::none) {
+#if defined(CUDART_VERSION) && CUDART_VERSION >= 12080
+        const int32_t sm = (g.block_scale == BlockScaleMode::nvfp4_vec16)
+                               ? CUBLASLT_MATMUL_MATRIX_SCALE_VEC16_UE4M3
+                               : CUBLASLT_MATMUL_MATRIX_SCALE_VEC32_UE8M0;
+        check(cublasLtMatmulDescSetAttribute(d.op, CUBLASLT_MATMUL_DESC_A_SCALE_MODE, &sm,
+                                             sizeof(sm)),
+              "A_SCALE_MODE");
+        check(cublasLtMatmulDescSetAttribute(d.op, CUBLASLT_MATMUL_DESC_B_SCALE_MODE, &sm,
+                                             sizeof(sm)),
+              "B_SCALE_MODE");
+        const void* ptr_a = g.w_scales;
+        const void* ptr_b = g.x_scales;
+        check(cublasLtMatmulDescSetAttribute(d.op, CUBLASLT_MATMUL_DESC_A_SCALE_POINTER, &ptr_a,
+                                             sizeof(ptr_a)),
+              "A_SCALE_POINTER");
+        check(cublasLtMatmulDescSetAttribute(d.op, CUBLASLT_MATMUL_DESC_B_SCALE_POINTER, &ptr_b,
+                                             sizeof(ptr_b)),
+              "B_SCALE_POINTER");
+#endif
+    } else if (g.ab_type == CUDA_R_8F_E4M3) {
         const int8_t fa = g.fast_accum ? 1 : 0;
         check(cublasLtMatmulDescSetAttribute(d.op, CUBLASLT_MATMUL_DESC_FAST_ACCUM, &fa, sizeof(fa)),
               "FAST_ACCUM");
@@ -263,11 +388,12 @@ bool pick_fp8_tile_candidate(const cublasLtMatmulHeuristicResult_t* picks, int f
     return false;
 }
 
-CachedAlgo select_algo(const Gemm& g, Descs& d, std::size_t ws_bytes, bool want_pinned,
-                       const Int8Pin& sm86_pin) {
+CachedAlgo select_algo(int device, int cc, const Gemm& g, Descs& d, std::size_t ws_bytes,
+                       bool want_pinned, const Int8Pin& sm86_pin) {
     CachedAlgo entry{};
+    cublasLtHandle_t lt_handle = handle(device);
     if (want_pinned && g.ab_type == CUDA_R_16BF) {
-        if (try_pinned_algo(handle(), d, CUBLAS_COMPUTE_32F, CUDA_R_32F, CUDA_R_16BF, CUDA_R_16BF,
+        if (try_pinned_algo(lt_handle, d, CUBLAS_COMPUTE_32F, CUDA_R_32F, CUDA_R_16BF, CUDA_R_16BF,
                             CUBLASLT_MATMUL_TILE_128x128, CUBLASLT_MATMUL_STAGES_32x5, ws_bytes,
                             entry.algo)) {
             entry.found = true;
@@ -280,36 +406,84 @@ CachedAlgo select_algo(const Gemm& g, Descs& d, std::size_t ws_bytes, bool want_
             sm86_pin.valid ? sm86_pin.tile : static_cast<uint32_t>(CUBLASLT_MATMUL_TILE_128x128);
         const uint32_t stages =
             sm86_pin.valid ? sm86_pin.stages : static_cast<uint32_t>(CUBLASLT_MATMUL_STAGES_64x5);
-        if (try_pinned_algo(handle(), d, CUBLAS_COMPUTE_32I, CUDA_R_32I, CUDA_R_8I, CUDA_R_32I,
+        if (try_pinned_algo(lt_handle, d, CUBLAS_COMPUTE_32I, CUDA_R_32I, CUDA_R_8I, CUDA_R_32I,
                             tile, stages, ws_bytes, entry.algo)) {
             entry.found = true;
             entry.used_pinned = true;
             return entry;
         }
+        perf::state().prefill_gemm_pin.hit(false, "algo_check_rejected");
     }
 
     check(cublasLtMatmulPreferenceCreate(&d.pref), "cublasLtMatmulPreferenceCreate");
-    if (ws_bytes > 0) {
+    auto set_workspace = [&](std::size_t bytes) {
         check(cublasLtMatmulPreferenceSetAttribute(d.pref, CUBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES,
-                                                   &ws_bytes, sizeof(ws_bytes)),
+                                                   &bytes, sizeof(bytes)),
               "PREF_WORKSPACE");
-    }
-    if (g.ab_type == CUDA_R_16BF) {
-        const uint32_t reduction = CUBLASLT_REDUCTION_SCHEME_COMPUTE_TYPE;
+    };
+    auto set_reduction = [&](uint32_t mask) {
         check(cublasLtMatmulPreferenceSetAttribute(d.pref, CUBLASLT_MATMUL_PREF_REDUCTION_SCHEME_MASK,
-                                                   &reduction, sizeof(reduction)),
+                                                   &mask, sizeof(mask)),
               "PREF_REDUCTION");
+    };
+    // Ada sm_89 FP8 TC accumulates in ~FP22; variable split-K shifts K-truncation across M.
+    const bool ada_fp8_no_splitk =
+        (cc == 89) && g.ab_type == CUDA_R_8F_E4M3 && g.block_scale == BlockScaleMode::none;
+    if (ada_fp8_no_splitk) {
+        set_workspace(0);
+        set_reduction(CUBLASLT_REDUCTION_SCHEME_NONE);
+    } else if (ws_bytes > 0) {
+        set_workspace(ws_bytes);
     }
     const bool scan_fp8 = want_pinned && g.ab_type == CUDA_R_8F_E4M3;
-    const int req_count = scan_fp8 ? k_fp8_heuristic_candidates : 1;
-    cublasLtMatmulHeuristicResult_t picks[k_fp8_heuristic_candidates]{};
+    const bool scan_nvfp4 = (g.block_scale == BlockScaleMode::nvfp4_vec16);
+    const int req_count = (scan_fp8 || scan_nvfp4) ? k_heuristic_candidates : 1;
+    cublasLtMatmulHeuristicResult_t picks[k_heuristic_candidates]{};
     int found = 0;
-    const cublasStatus_t st = cublasLtMatmulAlgoGetHeuristic(handle(), d.op, d.w, d.x, d.y, d.y,
-                                                             d.pref, req_count, picks, &found);
-    entry.found = (st == CUBLAS_STATUS_SUCCESS && found > 0);
+    auto query_heuristic = [&]() {
+        found = 0;
+        const cublasStatus_t st = cublasLtMatmulAlgoGetHeuristic(lt_handle, d.op, d.w, d.x, d.y, d.y,
+                                                                 d.pref, req_count, picks, &found);
+        return st == CUBLAS_STATUS_SUCCESS && found > 0;
+    };
+    if (g.ab_type == CUDA_R_16BF) {
+        set_reduction(CUBLASLT_REDUCTION_SCHEME_COMPUTE_TYPE);
+    }
+    entry.found = query_heuristic();
+    if (!entry.found && ada_fp8_no_splitk) {
+        set_workspace(ws_bytes);
+        set_reduction(CUBLASLT_REDUCTION_SCHEME_MASK);
+        entry.found = query_heuristic();
+        if (entry.found) {
+            perf::state().note("cublaslt_fp8_splitk_fallback",
+                               "Ada FP8 GEMM fell back to split-K cuBLASLt heuristic");
+        }
+    } else if (!entry.found && g.ab_type == CUDA_R_16BF) {
+        set_workspace(0);
+        set_reduction(CUBLASLT_REDUCTION_SCHEME_NONE);
+        entry.found = query_heuristic();
+        if (!entry.found) {
+            set_workspace(ws_bytes);
+            set_reduction(CUBLASLT_REDUCTION_SCHEME_MASK);
+            entry.found = query_heuristic();
+            if (entry.found) {
+                perf::state().note("cublaslt_reduction_fallback",
+                                   "BF16 GEMM fell back to unrestricted cuBLASLt reduction scheme");
+            }
+        }
+    }
     if (entry.found) {
         if (scan_fp8 && pick_fp8_tile_candidate(picks, found, ws_bytes, entry.algo)) {
             entry.used_pinned = true;
+        } else if (scan_nvfp4) {
+            entry.found = false;
+            for (int i = 0; i < found; ++i) {
+                if (picks[i].state == CUBLAS_STATUS_SUCCESS && picks[i].workspaceSize <= ws_bytes) {
+                    entry.algo = picks[i].algo;
+                    entry.found = true;
+                    break;
+                }
+            }
         } else {
             entry.algo = picks[0].algo;
         }
@@ -329,9 +503,12 @@ bool run_gemm(const Gemm& g, Stream stream) {
 
     int device = 0;
     CUDA_CHECK(cudaGetDevice(&device));
-    const Int8Pin sm86_pin = (device_cc(device) == 86) ? pick_sm86_int8_pin(g) : Int8Pin{};
+    const int cc = device_cc(device);
+    if (g.block_scale != BlockScaleMode::none && cc < 120) return false;
+    const Int8Pin sm86_pin = (cc == 86) ? pick_sm86_int8_pin(g) : Int8Pin{};
     const std::size_t ws_bytes = g.workspace != nullptr ? g.workspace_bytes : 0;
-    const bool want_pinned = qualifies_for_pinned(g) || sm86_pin.valid;
+    const bool want_pinned = (g.block_scale == BlockScaleMode::none) && (cc < 120) &&
+                             (qualifies_for_pinned(g) || sm86_pin.valid);
     const AlgoKey key{device,
                       g.m,
                       g.n,
@@ -345,14 +522,15 @@ bool run_gemm(const Gemm& g, Stream stream) {
                       ws_bytes,
                       g.fast_accum,
                       want_pinned,
-                      g.trans_w};
+                      g.trans_w,
+                      g.block_scale};
 
     thread_local std::unordered_map<AlgoKey, CachedAlgo, AlgoKeyHash> algo_cache;
     auto it = algo_cache.find(key);
     if (it == algo_cache.end()) {
         Descs built;
         build_descs(g, built, ldw, ldx, ldy);
-        CachedAlgo entry = select_algo(g, built, ws_bytes, want_pinned, sm86_pin);
+        CachedAlgo entry = select_algo(device, cc, g, built, ws_bytes, want_pinned, sm86_pin);
         if (entry.found) {
             if (built.pref != nullptr) {
                 cublasLtMatmulPreferenceDestroy(built.pref);
@@ -364,11 +542,23 @@ bool run_gemm(const Gemm& g, Stream stream) {
         it = algo_cache.emplace(key, std::move(entry)).first;
     }
 
-    const CachedAlgo& entry = it->second;
+    CachedAlgo& entry = it->second;
     if (!entry.found) return false;
     if (want_pinned && entry.used_pinned) perf::state().prefill_gemm_pin.hit(true);
+#if defined(CUDART_VERSION) && CUDART_VERSION >= 12080
+    if (g.block_scale != BlockScaleMode::none) {
+        const void* ptr_a = g.w_scales;
+        const void* ptr_b = g.x_scales;
+        check(cublasLtMatmulDescSetAttribute(entry.descs.op, CUBLASLT_MATMUL_DESC_A_SCALE_POINTER,
+                                             &ptr_a, sizeof(ptr_a)),
+              "A_SCALE_POINTER");
+        check(cublasLtMatmulDescSetAttribute(entry.descs.op, CUBLASLT_MATMUL_DESC_B_SCALE_POINTER,
+                                             &ptr_b, sizeof(ptr_b)),
+              "B_SCALE_POINTER");
+    }
+#endif
 
-    const float alpha_f = 1.0f;
+    const float alpha_f = g.alpha;
     const float beta_f = 0.0f;
     const int32_t alpha_i = 1;
     const int32_t beta_i = 0;
@@ -376,14 +566,126 @@ bool run_gemm(const Gemm& g, Stream stream) {
     const void* alpha_ptr = is_i32 ? static_cast<const void*>(&alpha_i) : &alpha_f;
     const void* beta_ptr = is_i32 ? static_cast<const void*>(&beta_i) : &beta_f;
 
-    check(cublasLtMatmul(handle(), entry.descs.op, alpha_ptr, g.w, entry.descs.w, g.x,
+    check(cublasLtMatmul(handle(device), entry.descs.op, alpha_ptr, g.w, entry.descs.w, g.x,
                          entry.descs.x, beta_ptr, g.y, entry.descs.y, g.y, entry.descs.y,
                          &entry.algo, g.workspace, ws_bytes, stream),
           "cublasLtMatmul");
     return true;
 }
 
+bool probe_block_scaled_gemm(int device_id, BlockScaleMode mode) noexcept {
+#if defined(CUDART_VERSION) && CUDART_VERSION >= 12080
+    try {
+        if (mode == BlockScaleMode::none) return false;
+        int dev = device_id;
+        if (dev < 0 && cudaGetDevice(&dev) != cudaSuccess) {
+            (void)cudaGetLastError();
+            return false;
+        }
+        const uint64_t cache_key =
+            (static_cast<uint64_t>(static_cast<uint32_t>(dev)) << 8) | static_cast<uint8_t>(mode);
+        static std::mutex probe_mu;
+        static std::unordered_map<uint64_t, bool> probe_cache;
+        {
+            std::lock_guard lock(probe_mu);
+            if (auto it = probe_cache.find(cache_key); it != probe_cache.end()) return it->second;
+        }
+        bool supported = false;
+        if (device_cc(dev) >= 120) {
+            cuda::DeviceGuard guard(dev);
+            Descs d;
+            constexpr int k_dim = 128;
+            constexpr int k_mn = 16;
+            alignas(16) static const uint8_t dummy_sc[512] = {};
+            const void* ptr = dummy_sc;
+            const cublasOperation_t op_t = CUBLAS_OP_T;
+            const cublasOperation_t op_n = CUBLAS_OP_N;
+            const cudaDataType ab_type =
+                (mode == BlockScaleMode::nvfp4_vec16) ? CUDA_R_4F_E2M1 : CUDA_R_8F_E4M3;
+            const int32_t sm = (mode == BlockScaleMode::nvfp4_vec16)
+                                   ? CUBLASLT_MATMUL_MATRIX_SCALE_VEC16_UE4M3
+                                   : CUBLASLT_MATMUL_MATRIX_SCALE_VEC32_UE8M0;
+            if (cublasLtMatmulDescCreate(&d.op, CUBLAS_COMPUTE_32F, CUDA_R_32F) ==
+                    CUBLAS_STATUS_SUCCESS &&
+                cublasLtMatmulDescSetAttribute(d.op, CUBLASLT_MATMUL_DESC_TRANSA, &op_t,
+                                               sizeof(op_t)) == CUBLAS_STATUS_SUCCESS &&
+                cublasLtMatmulDescSetAttribute(d.op, CUBLASLT_MATMUL_DESC_TRANSB, &op_n,
+                                               sizeof(op_n)) == CUBLAS_STATUS_SUCCESS &&
+                cublasLtMatmulDescSetAttribute(d.op, CUBLASLT_MATMUL_DESC_A_SCALE_MODE, &sm,
+                                               sizeof(sm)) == CUBLAS_STATUS_SUCCESS &&
+                cublasLtMatmulDescSetAttribute(d.op, CUBLASLT_MATMUL_DESC_B_SCALE_MODE, &sm,
+                                               sizeof(sm)) == CUBLAS_STATUS_SUCCESS &&
+                cublasLtMatmulDescSetAttribute(d.op, CUBLASLT_MATMUL_DESC_A_SCALE_POINTER, &ptr,
+                                               sizeof(ptr)) == CUBLAS_STATUS_SUCCESS &&
+                cublasLtMatmulDescSetAttribute(d.op, CUBLASLT_MATMUL_DESC_B_SCALE_POINTER, &ptr,
+                                               sizeof(ptr)) == CUBLAS_STATUS_SUCCESS &&
+                cublasLtMatrixLayoutCreate(&d.w, ab_type, k_dim, k_mn, k_dim) ==
+                    CUBLAS_STATUS_SUCCESS &&
+                cublasLtMatrixLayoutCreate(&d.x, ab_type, k_dim, k_mn, k_dim) ==
+                    CUBLAS_STATUS_SUCCESS &&
+                cublasLtMatrixLayoutCreate(&d.y, CUDA_R_16BF, k_mn, k_mn, k_mn) ==
+                    CUBLAS_STATUS_SUCCESS &&
+                cublasLtMatmulPreferenceCreate(&d.pref) == CUBLAS_STATUS_SUCCESS) {
+                const std::size_t ws = k_default_workspace_bytes;
+                (void)cublasLtMatmulPreferenceSetAttribute(
+                    d.pref, CUBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES, &ws, sizeof(ws));
+                cublasLtMatmulHeuristicResult_t res{};
+                int found = 0;
+                supported = (cublasLtMatmulAlgoGetHeuristic(handle(dev), d.op, d.w, d.x, d.y, d.y,
+                                                            d.pref, 1, &res, &found) ==
+                             CUBLAS_STATUS_SUCCESS) &&
+                            found > 0 && res.state == CUBLAS_STATUS_SUCCESS;
+            }
+        }
+        std::lock_guard lock(probe_mu);
+        probe_cache[cache_key] = supported;
+        return supported;
+    } catch (...) {
+        return false;
+    }
+#else
+    (void)device_id;
+    (void)mode;
+    return false;
+#endif
+}
+
 }  // namespace
+
+void prewarm(int device_id, Stream stream) {
+    if (!cuda::has_driver()) throw std::runtime_error("blas::prewarm: NVIDIA CUDA driver not found");
+    int count = 0;
+    CUDA_CHECK(cudaGetDeviceCount(&count));
+    if (device_id < 0 || device_id >= count) {
+        throw std::invalid_argument("blas::prewarm: device_id " + std::to_string(device_id) +
+                                    " out of range [0, " + std::to_string(count) + ")");
+    }
+    static std::mutex prewarm_mu;
+    static std::unordered_set<int> prewarmed;
+    std::lock_guard lock(prewarm_mu);
+    if (prewarmed.contains(device_id)) return;
+
+    cuda::DeviceGuard guard(device_id);
+    cuda::OwnedStream local_stream;
+    Stream exec_stream = stream;
+    if (exec_stream == nullptr) {
+        local_stream = cuda::OwnedStream::create();
+        exec_stream = local_stream.get();
+    }
+    constexpr int k_dim = 16;
+    const std::size_t mat_bytes = static_cast<std::size_t>(k_dim) * k_dim * sizeof(uint16_t);
+    cuda::DeviceBuffer x(mat_bytes);
+    cuda::DeviceBuffer w(mat_bytes);
+    cuda::DeviceBuffer y(mat_bytes);
+    cuda::DeviceBuffer ws(std::size_t{1} << 20);
+    x.zero_async(exec_stream);
+    w.zero_async(exec_stream);
+    y.zero_async(exec_stream);
+    (void)try_bf16_gemm(x.data(), k_dim, w.data(), k_dim, y.data(), k_dim, false, k_dim, k_dim,
+                        k_dim, ws.data(), ws.bytes(), exec_stream);
+    cuda::sync_setup(exec_stream);
+    prewarmed.insert(device_id);
+}
 
 bool try_bf16_gemm(const void* x, int ldx, const void* w, int ldw, void* y, int ldy, bool y_f32,
                    int m, int n, int k, void* workspace, std::size_t workspace_bytes, Stream stream,
@@ -462,6 +764,165 @@ bool int8_gemm(const void* x_i8, int ldx, const void* w_i8, int ldw, int32_t* y_
                          .gemm_path = path,
                          .sms = sms},
                     stream);
+}
+
+bool supports_mxfp8_gemm(int device_id) noexcept {
+    return probe_block_scaled_gemm(device_id, BlockScaleMode::mxfp8_vec32);
+}
+
+bool mxfp8_gemm(const void* x_fp8, const void* x_scales_swz, int ldx, const void* w_fp8,
+                const void* w_scales_swz, int ldw, void* y_bf16, int ldy, int m, int n, int k,
+                void* workspace, std::size_t workspace_bytes, Stream stream) {
+#if defined(CUDART_VERSION) && CUDART_VERSION >= 12080
+    if (x_scales_swz == nullptr || w_scales_swz == nullptr || (m % 16) != 0 || (n % 16) != 0 ||
+        (k % 32) != 0) {
+        return false;
+    }
+    return run_gemm(Gemm{.w = w_fp8,
+                         .x = x_fp8,
+                         .y = y_bf16,
+                         .w_scales = w_scales_swz,
+                         .x_scales = x_scales_swz,
+                         .m = m,
+                         .n = n,
+                         .k = k,
+                         .ab_type = CUDA_R_8F_E4M3,
+                         .cd_type = CUDA_R_16BF,
+                         .compute = CUBLAS_COMPUTE_32F,
+                         .ldw = ldw,
+                         .ldx = ldx,
+                         .ldy = ldy,
+                         .workspace = workspace,
+                         .workspace_bytes = workspace_bytes,
+                         .block_scale = BlockScaleMode::mxfp8_vec32},
+                    stream);
+#else
+    (void)x_fp8; (void)x_scales_swz; (void)ldx; (void)w_fp8; (void)w_scales_swz; (void)ldw;
+    (void)y_bf16; (void)ldy; (void)m; (void)n; (void)k; (void)workspace; (void)workspace_bytes;
+    (void)stream;
+    return false;
+#endif
+}
+
+bool supports_nvfp4_gemm(int device_id) noexcept {
+    return probe_block_scaled_gemm(device_id, BlockScaleMode::nvfp4_vec16);
+}
+
+bool nvfp4_gemm(const void* x_fp4, const void* x_scales_swz, int ldx, const void* w_fp4,
+                const void* w_scales_swz, int ldw, void* y_bf16, int ldy, int m, int n, int k,
+                float alpha_scale, void* workspace, std::size_t workspace_bytes, Stream stream) {
+#if defined(CUDART_VERSION) && CUDART_VERSION >= 12080
+    if (m < 0 || n < 0 || k < 0) return false;
+    if (m == 0 || n == 0 || k == 0) return true;
+    if (x_fp4 == nullptr || w_fp4 == nullptr || y_bf16 == nullptr || x_scales_swz == nullptr ||
+        w_scales_swz == nullptr || !std::isfinite(alpha_scale) || (m % 16) != 0 || (n % 16) != 0 ||
+        (k % 32) != 0 || ldx < k || ldw < k || ldy < n) {
+        return false;
+    }
+    return run_gemm(Gemm{.w = w_fp4,
+                         .x = x_fp4,
+                         .y = y_bf16,
+                         .w_scales = w_scales_swz,
+                         .x_scales = x_scales_swz,
+                         .m = m,
+                         .n = n,
+                         .k = k,
+                         .ab_type = CUDA_R_4F_E2M1,
+                         .cd_type = CUDA_R_16BF,
+                         .compute = CUBLAS_COMPUTE_32F,
+                         .ldw = ldw,
+                         .ldx = ldx,
+                         .ldy = ldy,
+                         .workspace = workspace,
+                         .workspace_bytes = workspace_bytes,
+                         .alpha = alpha_scale,
+                         .block_scale = BlockScaleMode::nvfp4_vec16},
+                    stream);
+#else
+    (void)x_fp4; (void)x_scales_swz; (void)ldx; (void)w_fp4; (void)w_scales_swz; (void)ldw;
+    (void)y_bf16; (void)ldy; (void)m; (void)n; (void)k; (void)alpha_scale; (void)workspace;
+    (void)workspace_bytes; (void)stream;
+    return false;
+#endif
+}
+
+void f32_gemm_strided_batched(const float* a, int lda, int64_t stride_a, bool trans_a,
+                              const float* b, int ldb, int64_t stride_b, bool trans_b, float* c,
+                              int ldc, int64_t stride_c, int m, int n, int k, int batch_count,
+                              float alpha, float beta, bool allow_tf32, void* workspace,
+                              std::size_t workspace_bytes, Stream stream) {
+    if (m == 0 || n == 0 || k == 0 || batch_count == 0) return;
+    SEPPIA_CHECK(m > 0 && n > 0 && k > 0 && batch_count > 0,
+                 "blas::f32_gemm_strided_batched: invalid dims");
+    SEPPIA_CHECK(a != nullptr && b != nullptr && c != nullptr,
+                 "blas::f32_gemm_strided_batched: null matrix pointer");
+    const int64_t eff_lda = lda > 0 ? lda : (trans_a ? m : k);
+    const int64_t eff_ldb = ldb > 0 ? ldb : (trans_b ? k : n);
+    const int64_t eff_ldc = ldc > 0 ? ldc : n;
+
+    int device = 0;
+    CUDA_CHECK(cudaGetDevice(&device));
+    const std::size_t ws_bytes = workspace != nullptr ? workspace_bytes : 0;
+    const BatchedF32Key key{device,   m,       n,        k,
+                            batch_count, eff_lda, eff_ldb, eff_ldc,
+                            stride_a, stride_b, stride_c, ws_bytes,
+                            trans_a,  trans_b, beta != 0.0f, allow_tf32};
+
+    thread_local std::unordered_map<BatchedF32Key, CachedAlgo, BatchedF32KeyHash> cache;
+    auto it = cache.find(key);
+    if (it == cache.end()) {
+        CachedAlgo entry{};
+        cublasLtHandle_t lt_handle = handle(device);
+        auto try_build = [&](cublasComputeType_t compute, std::size_t max_ws) {
+            Descs built;
+            build_batched_f32_descs(key, compute, built);
+            check(cublasLtMatmulPreferenceCreate(&built.pref), "BatchedPrefCreate");
+            if (max_ws > 0) {
+                check(cublasLtMatmulPreferenceSetAttribute(
+                          built.pref, CUBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES, &max_ws,
+                          sizeof(max_ws)),
+                      "BatchedPrefWS");
+            }
+            cublasLtMatmulHeuristicResult_t pick{};
+            int found = 0;
+            const cublasStatus_t st = cublasLtMatmulAlgoGetHeuristic(
+                lt_handle, built.op, built.w, built.x, built.y, built.y, built.pref, 1, &pick,
+                &found);
+            if (st == CUBLAS_STATUS_SUCCESS && found > 0) {
+                cublasLtMatmulPreferenceDestroy(built.pref);
+                built.pref = nullptr;
+                entry.found = true;
+                entry.algo = pick.algo;
+                entry.descs = std::move(built);
+                return true;
+            }
+            return false;
+        };
+
+        const cublasComputeType_t primary =
+            allow_tf32 ? CUBLAS_COMPUTE_32F_FAST_TF32 : CUBLAS_COMPUTE_32F;
+        if (!try_build(primary, ws_bytes) && ws_bytes > 0) {
+            (void)try_build(primary, 0);
+        }
+        if (!entry.found && allow_tf32) {
+            if (try_build(CUBLAS_COMPUTE_32F, ws_bytes) ||
+                (ws_bytes > 0 && try_build(CUBLAS_COMPUTE_32F, 0))) {
+                perf::state().note("cublaslt_tf32_fallback",
+                                   "Batched F32 GEMM fell back from TF32 to FP32");
+            }
+        }
+        if (cache.size() >= k_max_cached_algos) cache.clear();
+        it = cache.emplace(key, std::move(entry)).first;
+    }
+
+    CachedAlgo& entry = it->second;
+    SEPPIA_CHECK(entry.found, "blas::f32_gemm_strided_batched: cuBLASLt has no algorithm for " +
+                                  std::to_string(m) + "x" + std::to_string(n) + "x" +
+                                  std::to_string(k) + " batch=" + std::to_string(batch_count));
+    check(cublasLtMatmul(handle(device), entry.descs.op, &alpha, b, entry.descs.w, a,
+                         entry.descs.x, &beta, c, entry.descs.y, c, entry.descs.y, &entry.algo,
+                         workspace, ws_bytes, stream),
+          "cublasLtMatmul(f32_strided_batched)");
 }
 
 }  // namespace seppia::kernels::blas

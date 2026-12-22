@@ -420,8 +420,19 @@ private:
                 negate = true;
             }
             auto test_id = parse_primary_expression();
-            // FIXME: tests can also be expressed like this: if x is eq 3
-            if (is(token::open_paren)) test_id = parse_call_expression(std::move(test_id));
+            if (is(token::open_paren)) {
+                test_id = parse_call_expression(std::move(test_id));
+            } else if (is(token::numeric_literal) || is(token::string_literal) ||
+                       is(token::open_square_bracket) || is(token::open_curly_bracket) ||
+                       (is(token::identifier) && peek().value != "and" && peek().value != "or" &&
+                        peek().value != "else" && peek().value != "if" && peek().value != "in" &&
+                        peek().value != "is" && peek().value != "not" && peek().value != "for" &&
+                        peek().value != "as")) {
+                statements test_args;
+                test_args.push_back(parse_call_member_expression());
+                test_id = mk_stmt<call_expression>(start_pos, std::move(test_id),
+                                                   std::move(test_args));
+            }
             operand =
                 mk_stmt<test_expression>(start_pos, std::move(operand), negate, std::move(test_id));
         }
@@ -429,7 +440,7 @@ private:
     }
 
     statement_ptr parse_filter_expression() {
-        auto operand = parse_call_member_expression();
+        auto operand = parse_unary_expression();
         while (is(token::pipe)) {
             size_t start_pos = current;
             ++current; // consume pipe
@@ -438,6 +449,15 @@ private:
             operand = mk_stmt<filter_expression>(start_pos, std::move(operand), std::move(filter));
         }
         return operand;
+    }
+
+    statement_ptr parse_unary_expression() {
+        if (is(token::unary_operator)) {
+            size_t start_pos = current;
+            auto op          = next();
+            return mk_stmt<unary_expression>(start_pos, op, parse_unary_expression());
+        }
+        return parse_call_member_expression();
     }
 
     statement_ptr parse_call_member_expression() {

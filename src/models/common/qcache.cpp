@@ -1,6 +1,7 @@
 #include "core/os.h"
 #include "models/common/qcache.h"
 
+#include "core/checkpoint.h"
 #include "core/log.h"
 #include "core/math.h"
 #include "core/parse.h"
@@ -39,13 +40,14 @@ uint64_t hash_file_meta(uint64_t h, const std::filesystem::path& p) {
     return h;
 }
 
-bool write_zeros(std::ofstream& out, std::size_t count) {
+bool write_zeros(std::ofstream& out, std::size_t count, math::Checksum64* cs = nullptr) {
     if (count == 0) return true;
     static constexpr std::array<char, 64> k_zero{};
     while (count > 0) {
         const std::size_t chunk = std::min(count, k_zero.size());
         out.write(k_zero.data(), static_cast<std::streamsize>(chunk));
         if (!out.good()) return false;
+        if (cs != nullptr) cs->update(k_zero.data(), chunk);
         count -= chunk;
     }
     return true;
@@ -71,7 +73,7 @@ const EntryView* Archive::find(uint32_t role, int32_t layer) const noexcept {
 
 std::filesystem::path default_dir() {
     if (const std::string custom = env::str("SEPPIA_QCACHE_DIR"); !custom.empty()) {
-        return std::filesystem::path(custom);
+        return os::path_from_utf8(custom);
     }
     if (const std::filesystem::path home = os::home_dir(); !home.empty()) {
         return home / ".cache" / "seppia" / "qcache";
@@ -93,36 +95,36 @@ void configure(Config cfg) {
     g_cfg = std::move(cfg);
 }
 
-uint64_t fingerprint(const std::filesystem::path& model_path) {
+uint64_t fingerprint(const std::filesystem::path& model_path,
+                     std::span<const std::filesystem::path> extra_weights) {
     namespace fs = std::filesystem;
     std::error_code ec;
-    const fs::path canonical = fs::weakly_canonical(model_path, ec);
-    const fs::path& base = ec ? model_path : canonical;
+    fs::path normalized = model_path;
+    if (fs::exists(model_path, ec)) {
+        normalized = checkpoint::resolve_model_path(model_path);
+    }
+    const fs::path canonical = fs::weakly_canonical(normalized, ec);
+    const fs::path& base = ec ? normalized : canonical;
     uint64_t h = math::fnv1a64(os::path_utf8(base.filename()));
 
-    if (fs::is_regular_file(base, ec)) {
-        h = math::hash_combine(h, 1u);
-        return hash_file_meta(h, base);
+    const checkpoint::FingerprintSources src = checkpoint::collect_fingerprint_sources(normalized);
+    h = math::hash_combine(h, static_cast<uint64_t>(src.files.size()));
+    for (const fs::path& f : src.files) {
+        h = hash_file_meta(h, f);
     }
-
-    if (fs::is_directory(base, ec)) {
-        std::vector<fs::path> shards;
-        std::vector<fs::path> fallback;
-        for (const auto& entry : fs::directory_iterator(base, ec)) {
-            if (!entry.is_regular_file(ec)) continue;
-            const std::string ext = parse::ascii_lower(os::path_utf8(entry.path().extension()));
-            if (ext == ".safetensors") {
-                shards.push_back(entry.path());
-            } else if (!os::path_utf8(entry.path().filename()).starts_with('.')) {
-                fallback.push_back(entry.path());
-            }
+    for (const auto& pid : src.pack_ids) {
+        h = math::fnv1a64(pid.data(), pid.size(), h);
+    }
+    for (const fs::path& extra : extra_weights) {
+        if (extra.empty()) continue;
+        const checkpoint::FingerprintSources esrc = checkpoint::collect_fingerprint_sources(extra);
+        h = math::hash_combine(h, static_cast<uint64_t>(esrc.files.size()));
+        for (const fs::path& ef : esrc.files) {
+            h = hash_file_meta(h, ef);
         }
-        auto& files = shards.empty() ? fallback : shards;
-        std::sort(files.begin(), files.end(), [](const fs::path& a, const fs::path& b) {
-            return os::path_utf8(a.filename()) < os::path_utf8(b.filename());
-        });
-        h = math::hash_combine(h, static_cast<uint64_t>(files.size()));
-        for (const fs::path& f : files) h = hash_file_meta(h, f);
+        for (const auto& pid : esrc.pack_ids) {
+            h = math::fnv1a64(pid.data(), pid.size(), h);
+        }
     }
     return h;
 }
@@ -162,6 +164,10 @@ std::optional<Archive> load(const std::filesystem::path& file_path, uint64_t exp
         hdr.total_file_bytes != file_bytes || hdr.entry_count > k_max_entries) {
         return std::nullopt;
     }
+
+    const uint64_t got_checksum =
+        math::checksum64(mapped.data() + sizeof(Header), file_bytes - sizeof(Header));
+    if (got_checksum != hdr.payload_checksum) return std::nullopt;
 
     const uint64_t table_bytes = static_cast<uint64_t>(hdr.entry_count) * sizeof(EntryRecord);
     const uint64_t table_end = sizeof(Header) + table_bytes;
@@ -282,32 +288,39 @@ bool save(const std::filesystem::path& file_path, uint64_t cache_key,
         return false;
     }
 
+    math::Checksum64 cs{};
     out.write(reinterpret_cast<const char*>(&hdr), sizeof(Header));
     if (!records.empty()) {
         out.write(reinterpret_cast<const char*>(records.data()),
                   static_cast<std::streamsize>(records.size() * sizeof(EntryRecord)));
+        cs.update(records.data(), records.size() * sizeof(EntryRecord));
     }
     uint64_t written = sizeof(Header) + static_cast<uint64_t>(records.size()) * sizeof(EntryRecord);
 
     for (std::size_t i = 0; i < blobs.size(); ++i) {
-        if (!write_zeros(out, static_cast<std::size_t>(records[i].data_offset_bytes - written))) {
+        if (!write_zeros(out, static_cast<std::size_t>(records[i].data_offset_bytes - written), &cs)) {
             return fail_write("write failed for");
         }
         out.write(reinterpret_cast<const char*>(blobs[i].data.data()),
                   static_cast<std::streamsize>(blobs[i].data.size()));
+        cs.update(blobs[i].data.data(), blobs[i].data.size());
         written = records[i].data_offset_bytes + blobs[i].data.size();
 
-        if (!write_zeros(out, static_cast<std::size_t>(records[i].scales_offset_bytes - written))) {
+        if (!write_zeros(out, static_cast<std::size_t>(records[i].scales_offset_bytes - written), &cs)) {
             return fail_write("write failed for");
         }
         out.write(reinterpret_cast<const char*>(blobs[i].scales.data()),
                   static_cast<std::streamsize>(blobs[i].scales.size()));
+        cs.update(blobs[i].scales.data(), blobs[i].scales.size());
         written = records[i].scales_offset_bytes + blobs[i].scales.size();
     }
 
-    if (!write_zeros(out, static_cast<std::size_t>(hdr.total_file_bytes - written)) || !out.good()) {
+    if (!write_zeros(out, static_cast<std::size_t>(hdr.total_file_bytes - written), &cs) || !out.good()) {
         return fail_write("write failed for");
     }
+    hdr.payload_checksum = cs.finish();
+    out.seekp(0, std::ios::beg);
+    out.write(reinterpret_cast<const char*>(&hdr), sizeof(Header));
 
     out.flush();
     out.close();

@@ -10,9 +10,11 @@
 #include <cstdio>
 #include <cstring>
 #include <limits>
+#include <string_view>
 #include <vector>
 
 namespace seppia::test {
+void launch_seal_lut_table(uint16_t* out_dev, cudaStream_t stream);
 void launch_seal_viterbi_b2_80(const float* z_dev, uint32_t* out_dev, int num_vecs,
                                cudaStream_t stream);
 void launch_seal_viterbi_b2_128(const float* z_dev, uint32_t* out_dev, int num_vecs,
@@ -405,10 +407,10 @@ bool run_decode_case(const GpuContext& ctx, Rng& rng, kv::Format fmt, int p0, in
     const std::vector<float> conv_k = randn(rng, 3 * k_hkv * k_d, 0.3);
     const std::vector<float> conv_v = randn(rng, 3 * k_hkv * k_d, 0.3);
 
-    std::vector<uint8_t> tmask(m, 0u);
+    std::vector<uint64_t> tmask(m, 0ULL);
     std::vector<int8_t> pdelta(m, 0);
     if (tree) {
-        const uint8_t pat[8] = {0x01, 0x03, 0x05, 0x0B, 0x13, 0x25, 0x4B, 0x85};
+        const uint64_t pat[8] = {0x01, 0x03, 0x05, 0x0B, 0x13, 0x25, 0x4B, 0x85};
         const int8_t del[8] = {0, 1, 1, 2, 2, 2, 3, 2};
         for (int i = 0; i < m; ++i) {
             tmask[i] = pat[i];
@@ -419,7 +421,7 @@ bool run_decode_case(const GpuContext& ctx, Rng& rng, kv::Format fmt, int p0, in
     DeviceArray<float> d_proj(proj), d_qs(q_scale), d_rs(r_scale), d_rp(rel_proj);
     DeviceArray<float> d_kc(k_conv), d_vc(v_conv), d_ck(conv_k), d_cv(conv_v);
     DeviceArray<int64_t> d_pos(std::vector<int64_t>{p0});
-    DeviceArray<uint8_t> d_tmask(tmask);
+    DeviceArray<uint64_t> d_tmask(tmask);
     DeviceArray<int8_t> d_pdelta(pdelta);
     DeviceArray<uint16_t> d_out(static_cast<std::size_t>(m) * k_hq * k_d);
 
@@ -892,30 +894,59 @@ bool test_seal_viterbi_b2_parity(GpuContext& ctx) {
     return ok;
 }
 
+bool test_seal_lut_exact(GpuContext& ctx) {
+    DeviceArray<uint16_t> d_out(1024);
+    seppia::test::launch_seal_lut_table(d_out.get(), ctx.stream.get());
+    ctx.sync();
+    const auto got = d_out.download();
+    int bad = 0;
+    for (uint32_t w = 0; w < 1024u; ++w) {
+        const uint32_t x0 = ((0x39C0u * w) & 0xFFFFu) >> 10;
+        const uint32_t x1 = ((0x4E00u * w) & 0xFFFFu) >> 10;
+        const uint32_t h = x0 + x1;
+        const uint16_t exp = (h < 64u) ? k_cptc10_tab64[h]
+                                       : static_cast<uint16_t>(k_cptc10_tab64[126u - h] | 0x8000u);
+        if (got[w] != exp) ++bad;
+    }
+    if (bad == 0) {
+        std::printf("PASS  %-48s entries=1024 diffs=0\n", "read_seal_lut exact vs cptc10_f16");
+        return true;
+    }
+    std::printf("FAIL  %-48s bad=%d/1024\n", "read_seal_lut exact vs cptc10_f16", bad);
+    return false;
+}
+
 }  // namespace
 
-int main() {
-    if (skip_without_gpu()) return 77;
-    return seppia::test::run("kernels_attn_seal", [] {
+int main(int argc, char** argv) {
+    if (skip_without_gpu()) return seppia::test::k_skip_code;
+    bool fast = false;
+    for (int i = 1; i < argc; ++i) {
+        if (std::string_view(argv[i]) == "--fast") fast = true;
+    }
+    return seppia::test::run("kernels_attn_seal", [fast] {
         GpuContext ctx;
         Rng rng(261202036ULL);
         bool ok = true;
+        ok &= test_seal_lut_exact(ctx);
         ok &= test_seal_viterbi_b2_parity(ctx);
         ok &= test_pack_and_seal_step(ctx, rng);
         ok &= test_compact_seal(ctx);
 
         for (kv::Format fmt : {kv::Format::seal4, kv::Format::seal42, kv::Format::seal3, kv::Format::seal2}) {
             ok &= run_decode_case(ctx, rng, fmt, 50, 1, false);
-            ok &= run_decode_case(ctx, rng, fmt, 300, 1, false);
-            ok &= run_decode_case(ctx, rng, fmt, 500, 1, false);
-            ok &= run_decode_case(ctx, rng, fmt, 1500, 1, false);
-            ok &= run_decode_case(ctx, rng, fmt, 500, 2, false);
             ok &= run_decode_case(ctx, rng, fmt, 500, 4, true);
-            ok &= run_decode_case(ctx, rng, fmt, 1500, 8, true);
             ok &= run_prefill_case(ctx, rng, fmt, 0, 500, true);
-            ok &= run_prefill_case(ctx, rng, fmt, 517, 153, true);
             ok &= run_prefill_case(ctx, rng, fmt, 517, 153, false);
-            ok &= run_prefill_case(ctx, rng, fmt, 1200, 160, true);
+            if (!fast) {
+                ok &= run_decode_case(ctx, rng, fmt, 300, 1, false);
+                ok &= run_decode_case(ctx, rng, fmt, 500, 1, false);
+                ok &= run_decode_case(ctx, rng, fmt, 1500, 1, false);
+                ok &= run_decode_case(ctx, rng, fmt, 500, 2, false);
+                ok &= run_decode_case(ctx, rng, fmt, 1500, 8, true);
+                ok &= run_prefill_case(ctx, rng, fmt, 517, 153, true);
+                ok &= run_prefill_case(ctx, rng, fmt, 1200, 160, true);
+            }
         }
         SEPPIA_TEST_CHECK(ok);
     });

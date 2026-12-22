@@ -1,132 +1,29 @@
 #pragma once
 
-#include "kernels/common/tree_spec.h"
-#include "seppia/draft.h"
-#include "seppia/gpu_facts.h"
-#include "seppia/types.h"
-#include "seppia/weights.h"
+#include "core/graph.h"
+#include "core/heap.h"
+#include "core/memory.h"
+#include "core/stream.h"
+#include "models/common/dflash2/kernels.h"
+#include "models/common/dflash2_config.h"
+#include "models/common/graph.h"
+#include "nn/linear.h"
+#include "nn/mlp.h"
+#include "nn/norm.h"
+
+#include <cuda_bf16.h>
 
 #include <array>
 #include <cstddef>
 #include <cstdint>
 #include <filesystem>
 #include <memory>
-#include <optional>
 #include <span>
-#include <string_view>
+#include <type_traits>
+#include <variant>
 #include <vector>
 
-#ifdef SEPPIA_HAS_CUDA
-#include "core/graph.h"
-#include "core/heap.h"
-#include "core/memory.h"
-#include "nn/linear.h"
-#include "nn/mlp.h"
-#include "nn/norm.h"
-#include <cuda_bf16.h>
-#endif
-
 namespace seppia::dflash2 {
-
-inline constexpr int k_max_block_size = 16;
-inline constexpr int k_max_top_k = 32;
-inline constexpr int k_max_selector_rank = 1024;
-inline constexpr int k_max_conv_taps = 4;
-inline constexpr int k_ctx_chunk_rows = 256;
-inline constexpr int k_topk_chunks = 32;
-inline constexpr int k_q6k_topk_max_blocks = 512;
-inline constexpr std::size_t k_q4_tile_bytes = 288;
-inline constexpr int k_q4_topk_max_blocks = 256;
-inline constexpr int k_shortlist_tier0 = 65536;
-inline constexpr int k_shortlist_tier1 = 98304;
-inline constexpr int k_shortlist_tier2 = 151552;
-inline constexpr int k_shortlist_hot_slots = 512;
-inline constexpr int k_max_shortlist_tiers = 4;
-inline constexpr int k_exl3_shortlist_hot_strips = 64;
-inline constexpr int k_exl3_shortlist_tail_strips = 4;
-inline constexpr int k_exl3_shortlist_tier0_strips = 324;
-inline constexpr int k_exl3_shortlist_tier1_strips = 640;
-inline constexpr int k_exl3_shortlist_tier2_strips = 1152;
-static_assert((k_exl3_shortlist_hot_strips & (k_exl3_shortlist_hot_strips - 1)) == 0,
-              "k_exl3_shortlist_hot_strips must be a power of two");
-static_assert(k_exl3_shortlist_hot_strips <= k_shortlist_hot_slots,
-              "k_exl3_shortlist_hot_strips must fit inside hot_ring_");
-
-constexpr int q6k_topk_blocks(int valid_vocab) noexcept {
-    if (valid_vocab <= 0) return 0;
-    const int tiles = (valid_vocab + 7) / 8;
-    return tiles < k_q6k_topk_max_blocks ? tiles : k_q6k_topk_max_blocks;
-}
-
-constexpr std::size_t q4_lm_head_bytes(int rows, int cols) noexcept {
-    if (rows <= 0 || cols <= 0 || (cols % 32) != 0) return 0;
-    return static_cast<std::size_t>((rows + 15) / 16) * static_cast<std::size_t>(cols / 32) *
-           k_q4_tile_bytes;
-}
-
-constexpr int q4_topk_blocks(int prefix_vocab) noexcept {
-    if (prefix_vocab <= 0) return 0;
-    const int tiles = (prefix_vocab + 15) / 16;
-    return tiles < k_q4_topk_max_blocks ? tiles : k_q4_topk_max_blocks;
-}
-
-constexpr int q4_hot_tail_blocks(int hot_count) noexcept {
-    if (hot_count <= 0) return 0;
-    const int blocks = (hot_count + 3) / 4;
-    return blocks < 128 ? blocks : 128;
-}
-
-enum class SoftcapMode : uint8_t {
-    before_correction = 0,
-    after_correction = 1,
-};
-
-struct Config {
-    int hidden_size = 0;
-    int intermediate_size = 0;
-    int num_layers = 0;
-    int num_attention_heads = 0;
-    int num_kv_heads = 0;
-    int head_dim = 0;
-    int vocab_size = 0;
-    int valid_vocab_size = 0;
-    int num_target_layers = 0;
-    int sliding_window = 0;
-    bool use_sliding_window = false;
-    bool is_causal = false;
-    float rms_norm_eps = 1e-6f;
-    float rope_theta = 10000.0f;
-
-    int block_size = 8;
-    int32_t mask_token_id = 0;
-    int conv_kernel_size = 0;
-    int conv_group_size = 0;
-    int selector_rank = 0;
-    int selector_top_k = 16;
-    float final_logit_softcapping = 0.0f;
-    float output_multiplier = 1.0f;
-    SoftcapMode softcap_mode = SoftcapMode::before_correction;
-    bool shift_label = false;
-    std::vector<int> target_layer_ids;
-
-    int num_taps() const noexcept { return static_cast<int>(target_layer_ids.size()); }
-    int num_draft_tokens() const noexcept { return block_size > 1 ? block_size - 1 : 0; }
-    int q_dim() const noexcept { return num_attention_heads * head_dim; }
-    int kv_dim() const noexcept { return num_kv_heads * head_dim; }
-    int conv_num_groups() const noexcept {
-        return conv_group_size > 0 ? hidden_size / conv_group_size : 0;
-    }
-    int conv_proj_out() const noexcept { return 2 * conv_kernel_size * conv_num_groups(); }
-    int effective_ring_slots(int max_ctx_tokens) const noexcept;
-    void validate() const;
-};
-
-Config parse_config_json(std::string_view json_text);
-Config load_config(const std::filesystem::path& checkpoint_dir);
-std::optional<std::filesystem::path> resolve_checkpoint_dir(const std::filesystem::path& path);
-bool is_dflash2_checkpoint(const std::filesystem::path& path);
-
-#ifdef SEPPIA_HAS_CUDA
 
 struct LayerWeights {
     nn::RmsNorm<__nv_bfloat16> input_norm{};
@@ -135,6 +32,9 @@ struct LayerWeights {
     nn::RmsNorm<__nv_bfloat16> k_norm{};
     nn::Linear qkv_proj{};
     nn::Linear kv_proj{};
+    nn::Linear q_proj{};
+    nn::Linear k_proj{};
+    nn::Linear v_proj{};
     nn::Linear o_proj{};
     nn::Mlp mlp{};
     nn::Linear attn_conv_proj{};
@@ -143,23 +43,17 @@ struct LayerWeights {
     const __nv_bfloat16* mlp_conv_base = nullptr;
     __nv_bfloat16* k_ring = nullptr;
     __nv_bfloat16* v_ring = nullptr;
+
+    bool has_split_qkv() const noexcept { return q_proj.w.data != nullptr; }
 };
 
 static_assert(std::is_trivially_copyable_v<LayerWeights>);
 static_assert(!std::is_polymorphic_v<LayerWeights>);
 
-struct SuffixHint {
-    int32_t match_len;
-    int32_t count;
-    int32_t tokens[seppia::kernels::k_max_tree_nodes - 1];
-};
-
-static_assert(std::is_trivially_copyable_v<SuffixHint>);
-static_assert(!std::is_polymorphic_v<SuffixHint>);
-
 struct DeviceParams {
     int32_t block_ids[k_max_block_size];
     int64_t prefix_len;
+    int64_t rope_pos_offset;
     int64_t commit_start_pos;
     float temperature;
     int32_t top_k;
@@ -171,128 +65,104 @@ struct DeviceParams {
     float sparse_probs[k_max_block_size * k_max_top_k];
     int32_t draft_count;
     seppia::kernels::TreeSpec tree_spec;
+    seppia::kernels::TreeSpec tree_spec_evict;
+    draft::TreeDraftMeta tree_meta;
     SuffixHint suffix_hint;
     float tree_temp;
     float tree_depth_decay;
     int32_t tree_max_width;
-    float step_cost_ratio;
+    int32_t tree_target_nodes;
+    int32_t tree_evict_nodes;
+    int32_t tree_exhausted;
 };
 
 static_assert(std::is_trivially_copyable_v<DeviceParams>);
 static_assert(!std::is_polymorphic_v<DeviceParams>);
 
-namespace kernels {
+struct BatchCommitSegment {
+    int32_t slot_id = -1;
+    int32_t row_offset = 0;
+    int32_t row_count = 0;
+    int64_t start_pos = 0;
+    uint8_t has_tree_path = 0;
+    int8_t tree_path[seppia::kernels::k_max_tree_nodes]{};
+};
 
-void set_params(DeviceParams* params_dev, int32_t anchor_token, const int32_t* anchor_dev,
-                int32_t mask_token_id, int block_size, int64_t prefix_len, float temperature,
-                Stream stream, int32_t top_k = 0, float top_p = 1.0f, uint64_t seed = 0ULL,
-                float step_cost_ratio = 0.0f, float tree_temp = 0.0f,
-                float tree_depth_decay = 0.95f, int32_t tree_max_width = 4,
-                SuffixHint suffix_hint = {});
+static_assert(std::is_trivially_copyable_v<BatchCommitSegment>);
+static_assert(!std::is_polymorphic_v<BatchCommitSegment>);
 
-void set_commit_pos(DeviceParams* params_dev, int64_t commit_start_pos, Stream stream);
+struct BatchCommitRings {
+    __nv_bfloat16* k_rings[k_max_batch_draft_slots];
+    __nv_bfloat16* v_rings[k_max_batch_draft_slots];
+    BatchCommitSegment segments[k_max_batch_draft_slots];
+    int32_t segment_count;
+};
 
-void set_advance_params(DeviceParams* params_dev, int32_t anchor_token,
-                        const int32_t* anchor_dev, int32_t mask_token_id, int block_size,
-                        int64_t commit_start_pos, int64_t prefix_len, float temperature,
-                        Stream stream, int32_t top_k = 0, float top_p = 1.0f,
-                        uint64_t seed = 0ULL, float step_cost_ratio = 0.0f,
-                        float tree_temp = 0.0f, float tree_depth_decay = 0.95f,
-                        int32_t tree_max_width = 4, SuffixHint suffix_hint = {});
+static_assert(std::is_trivially_copyable_v<BatchCommitRings>);
+static_assert(!std::is_polymorphic_v<BatchCommitRings>);
 
-bool supports_int4_gemv(const weights::Dense& w, int m) noexcept;
+struct BatchDeviceInputs {
+    int32_t block_ids[k_max_batch_draft_rows];
+    int64_t prefix_lens[k_max_batch_draft_slots];
+    int32_t anchor_tokens[k_max_batch_draft_slots];
+    float temperatures[k_max_batch_draft_slots];
+    uint64_t rng_seeds[k_max_batch_draft_slots];
+    uint64_t rng_counters[k_max_batch_draft_slots];
+    uint8_t has_gumbel[k_max_batch_draft_slots];
+    const __nv_bfloat16* k_rings[k_max_batch_layers][k_max_batch_draft_slots];
+    const __nv_bfloat16* v_rings[k_max_batch_layers][k_max_batch_draft_slots];
+    int32_t num_slots;
+    int32_t block_size;
+    int32_t tree_target_nodes;
+};
 
-void quantize_int4_g128(const __nv_bfloat16* w_bf16, int rows, int cols, uint32_t* out_qwords,
-                        uint16_t* out_scales_f16, Stream stream);
+static_assert(std::is_trivially_copyable_v<BatchDeviceInputs>);
+static_assert(!std::is_polymorphic_v<BatchDeviceInputs>);
 
-void quantize_int4_g32(const __nv_bfloat16* w_bf16, int rows, int cols, uint32_t* out_qwords,
-                       uint16_t* out_scales_f16, Stream stream);
+struct BatchDeviceOutputs {
+    int32_t draft_tokens[k_max_batch_draft_slots * k_max_block_size];
+    float draft_confidences[k_max_batch_draft_slots * k_max_block_size];
+    int32_t draft_counts[k_max_batch_draft_slots];
+    seppia::kernels::TreeSpec slot_trees[seppia::kernels::k_max_batch_tree_slots];
+};
 
-void int4_gemv_bf16(const __nv_bfloat16* x, int m, const weights::Dense& w, __nv_bfloat16* out,
-                    bool add_to_out, Stream stream);
+static_assert(std::is_trivially_copyable_v<BatchDeviceOutputs>);
+static_assert(!std::is_polymorphic_v<BatchDeviceOutputs>);
 
-bool supports_q6k_lm_head_topk(const weights::Dense& w, int m, int top_k) noexcept;
+struct BatchDeviceParams {
+    BatchDeviceInputs in;
+    BatchDeviceOutputs out;
+    BatchCommitRings commit_rings[k_max_batch_layers];
+};
 
-void q6k_lm_head_topk(const __nv_bfloat16* x, int m, int k, const weights::Dense& w,
-                      int valid_vocab, int top_k, int32_t* q8_qs_ws, float* q8_d_ws,
-                      float* stage_vals, int32_t* stage_ids, Stream stream);
+static_assert(std::is_trivially_copyable_v<BatchDeviceParams>);
+static_assert(!std::is_polymorphic_v<BatchDeviceParams>);
 
-void repack_q6k_to_q4_tiles(const weights::Dense& w, int max_rows, void* dst_q4_tiles,
-                            Stream stream);
+struct BatchGraphKey {
+    int num_slots = 0;
+    int block_size = 0;
+    int tier_idx = 0;
+    bool tree_mode = false;
+    int target_nodes = 0;
+    bool operator==(const BatchGraphKey&) const noexcept = default;
+};
 
-void q4_lm_head_topk(const __nv_bfloat16* x, int m, int k, const void* q4_tiles, int prefix_vocab,
-                     const weights::Dense& hot_q6k_w, int total_vocab, int top_k, int32_t* q8_qs_ws,
-                     float* q8_d_ws, float* stage_vals, int32_t* stage_ids, Stream stream);
-
-void grouped_conv_add_norm(const __nv_bfloat16* x, const __nv_bfloat16* delta,
-                           const __nv_bfloat16* base, const __nv_bfloat16* norm_w,
-                           __nv_bfloat16* residual, __nv_bfloat16* h_out, int tokens, int hidden,
-                           int block_size, int taps, int group_size, int delta_row_stride,
-                           int delta_side_offset, float rms_norm_eps, Stream stream);
-
-void fused_qkv_norm_rope(const __nv_bfloat16* qkv, const __nv_bfloat16* q_norm_w,
-                         const __nv_bfloat16* k_norm_w, __nv_bfloat16* q, __nv_bfloat16* k,
-                         __nv_bfloat16* v, int tokens, int q_heads, int kv_heads, int head_dim,
-                         float rms_norm_eps, float rope_theta, const int64_t* prefix_len_dev,
-                         int64_t prefix_len, Stream stream);
-
-void fused_kv_norm_rope_store(const __nv_bfloat16* kv, const __nv_bfloat16* k_norm_w,
-                              __nv_bfloat16* k_ring, __nv_bfloat16* v_ring, int tokens,
-                              int kv_heads, int head_dim, float rms_norm_eps, float rope_theta,
-                              const int64_t* start_pos_dev, int64_t start_pos, int ring_slots,
-                              Stream stream);
-
-void override_draft_tokens(DeviceParams* params_dev, const int32_t* host_tokens, int count,
-                           Stream stream);
-
-void grouped_conv(const __nv_bfloat16* x, const __nv_bfloat16* delta, const __nv_bfloat16* base,
-                  __nv_bfloat16* out, int tokens, int hidden, int block_size, int taps,
-                  int group_size, int delta_row_stride, int delta_side_offset, bool add_to_out,
-                  Stream stream);
-
-std::size_t block_attention_scratch_bytes(int block_size, int q_heads, int kv_heads,
-                                        int head_dim) noexcept;
-
-void block_attention(const __nv_bfloat16* q, const __nv_bfloat16* k_blk,
-                     const __nv_bfloat16* v_blk, const __nv_bfloat16* k_ring,
-                     const __nv_bfloat16* v_ring, __nv_bfloat16* out, int block_size, int q_heads,
-                     int kv_heads, int head_dim, const int64_t* prefix_len_dev, int64_t prefix_len,
-                     int ring_slots, int sliding_window, bool is_causal, Stream stream,
-                     float* split_scratch = nullptr, std::size_t split_scratch_bytes = 0);
-
-void topk_merge(const float* stage_vals, const int32_t* stage_ids, int rows, int num_chunks,
-                int top_k, float output_multiplier, float pre_softcap, int32_t* cand_ids_out,
-                float* unary_logits_out, Stream stream, const int32_t* row_map = nullptr);
-
-void topk_candidates(const float* logits, int rows, int valid_vocab, int row_stride, int top_k,
-                     float output_multiplier, float pre_softcap, float* stage_vals,
-                     int32_t* stage_ids, int32_t* cand_ids_out, float* unary_logits_out,
-                     Stream stream, const int32_t* row_map = nullptr);
-
-void selector_walk(const int32_t* cand_ids, const float* unary_logits, const __nv_bfloat16* h_sel,
-                   const weights::Dense& pred_codebook, const weights::Dense& succ_codebook,
-                   const int32_t* anchor_dev, int32_t anchor_token, const float* temperature_dev,
-                   float temperature, int slots, int top_k, int rank, float post_softcap,
-                   int32_t* draft_tokens_out, int32_t* draft_count_out,
-                   float* draft_confidences_out, float conf_threshold, Stream stream,
-                   const int32_t* top_k_dev = nullptr, const float* top_p_dev = nullptr,
-                   const uint64_t* seed_dev = nullptr, int32_t* sparse_ids_out = nullptr,
-                   float* sparse_probs_out = nullptr,
-                   const float* step_cost_ratio_dev = nullptr, float c0_ratio = 0.0f);
-
-void selector_tree(const int32_t* cand_ids, const float* unary_logits, const __nv_bfloat16* h_sel,
-                   const weights::Dense& pred_codebook, const weights::Dense& succ_codebook,
-                   DeviceParams* params_dev, int slots, int top_k, int rank, float post_softcap,
-                   Stream stream);
-
-}
+struct BatchCommitGraphKey {
+    int rows = 0;
+    bool include_proj = false;
+    bool operator==(const BatchCommitGraphKey&) const noexcept = default;
+};
 
 std::size_t measure_draft_scratch_bytes(const Config& cfg, weights::DenseFormat weight_format,
                                         const weights::Dense& unembed, int valid_vocab = 0,
-                                        bool with_strip_map = false, int map_strips = 0);
+                                        bool with_strip_map = false, int map_strips = 0,
+                                        int batch_num_slots = 0, int batch_block_size = 0,
+                                        bool with_compact_q4 = false,
+                                        const WeightFormatSpec* format_spec = nullptr);
 
 std::size_t measure_commit_scratch_bytes(const Config& cfg, weights::DenseFormat weight_format,
-                                         int max_chunk_rows = k_ctx_chunk_rows);
+                                         int max_chunk_rows = k_ctx_chunk_rows,
+                                         const WeightFormatSpec* format_spec = nullptr);
 
 class DFlash2 final : public draft::Drafter {
   public:
@@ -309,7 +179,16 @@ class DFlash2 final : public draft::Drafter {
     std::span<const int> requested_tap_layers() const noexcept override {
         return cfg_.target_layer_ids;
     }
+    int last_tap_layer() const noexcept override;
+    bool supports_bg_context_proj(int rows) const noexcept override;
+    void emit_graph_context_proj(const uint16_t* taps_dev, int rows, Stream bg_stream) override;
+    void note_context_preprojected(const uint16_t* taps_dev, int rows,
+                                   std::span<const int16_t> row_indices = {}) noexcept override;
+    bool emit_graph_draft_step(const draft::GraphStepIo& io, Stream stream) override;
     int max_tokens() const noexcept override { return max_tokens_; }
+    int max_verify_nodes() const noexcept override {
+        return max_verify_nodes_ > 0 ? max_verify_nodes_ : (max_tokens_ + 1);
+    }
     uint64_t fingerprint_hash() const noexcept override { return fingerprint_hash_; }
     draft::Proposal proposal_buffers() const noexcept override;
 
@@ -337,22 +216,48 @@ class DFlash2 final : public draft::Drafter {
     const Config& config() const noexcept { return cfg_; }
     std::size_t kv_ring_bytes() const noexcept { return kv_ring_bytes_; }
     std::size_t scratch_bytes() const noexcept { return scratch_bytes_; }
+    bool codebooks_on_host() const noexcept { return codebooks_on_host_; }
+    std::size_t codebook_bytes() const noexcept { return codebook_bytes_; }
+    std::size_t heap_bytes() const noexcept { return heap_.used_bytes(); }
+    std::size_t workspace_bytes() const noexcept override { return heap_.used_bytes(); }
     int length() const noexcept { return length_; }
+    int compact_q4_vocab() const noexcept { return compact_q4_vocab_; }
+    int num_shortlist_tiers() const noexcept { return num_tiers_; }
 
     void commit_taps_only(const uint16_t* taps_bf16_dev, int rows, int start_pos, Stream stream);
     draft::Proposal override_proposal(std::span<const int32_t> tokens, Stream stream);
     void set_sampling(int32_t top_k, float top_p) noexcept override;
     bool supports_tree_mode() const noexcept override {
-        return cfg_.block_size == seppia::kernels::k_max_tree_nodes && max_tokens_ == 7 &&
-               cfg_.selector_top_k <= 16;
+        return cfg_.block_size >= 4 && cfg_.selector_rank > 0 &&
+               cfg_.selector_top_k <= k_max_top_k;
     }
-    void set_tree_mode(bool enabled, float tree_temp, float depth_decay,
-                       int max_width) noexcept override;
+    void set_tree_config(const draft::TreeConfig& cfg) noexcept override;
+    void set_max_verify_nodes(int max_nodes) noexcept override;
     void set_suffix_hint(int match_len, std::span<const int32_t> tokens) noexcept override;
-    void set_step_cost_ratio(float multiplier) noexcept override;
-    bool adaptive_width_enabled() const noexcept override { return adaptive_width_; }
-    bool width_bandit_enabled() const noexcept override { return width_bandit_; }
-    float configured_step_cost_ratio() const noexcept override { return step_cost_ratio_; }
+    int cascade_draft_tokens(int32_t anchor_token, int base_pos, int rope_offset, float temperature,
+                             uint64_t seed, std::span<int32_t> out_tokens,
+                             std::span<float> out_confs, Stream stream) override;
+
+    draft::SlotCaps slot_caps() const noexcept override;
+    void init_slots(int neural_slots, int suffix_slots, Stream stream) override;
+    void warm_slots(std::span<const int> slot_counts, int verify_row_cap, Stream stream,
+                    std::size_t vram_floor_bytes = 0) override;
+    void reset_slot(int32_t slot_id, Stream stream) override;
+    void retain_slot_prefix(int32_t slot_id, int prefix_tokens, Stream stream) override;
+    void observe_slot(int32_t slot_id, int start_token_pos, std::span<const int32_t> tokens,
+                      const uint16_t* taps_bf16_dev, Stream stream) override;
+    void observe_slots(std::span<const draft::ObserveSlot> slots,
+                       std::span<const int32_t> accepted_token_ids,
+                       const uint16_t* taps_bf16_dev, int tap_row_stride_elems,
+                       Stream stream) override;
+    draft::BatchProposeHandle propose_slots_begin(draft::Source source,
+                                                  std::span<const draft::ProposeSlot> slots,
+                                                  int verify_row_cap, Stream stream) override;
+    void propose_slots_end(const draft::BatchProposeHandle& handle, std::span<int32_t> out_tokens,
+                           std::span<float> out_confs, std::span<int32_t> out_counts,
+                           int slot_stride_tokens, Stream stream) override;
+    void consume_pending_device_draft(const draft::BatchProposeHandle& handle,
+                                      Stream stream) override;
 
   private:
     struct ShortlistTier {
@@ -368,15 +273,25 @@ class DFlash2 final : public draft::Drafter {
     void init_shortlist(Stream stream);
     void observe_tokens(std::span<const int32_t> tokens) noexcept;
     void sync_active_shortlist(Stream stream);
-    float effective_step_cost_ratio() const noexcept;
-    void run_draft_pass(nn::Ctx& c, int tier_idx, bool tree_mode = false) const;
-    void run_commit_chunk(nn::Ctx& c, const __nv_bfloat16* taps_bf16_dev, int rows,
-                          const int64_t* start_pos_dev, int64_t start_pos) const;
+    void run_draft_pass(nn::Ctx& c, int tier_idx, bool tree_mode = false, int num_slots = 0,
+                        int block_size = 0, int tree_target_nodes = 0) const;
+    void run_commit_proj(nn::Ctx& c, const __nv_bfloat16* taps_bf16_dev, int rows) const;
+    void run_commit(nn::Ctx& c, const __nv_bfloat16* taps_bf16_dev, int rows,
+                    const int64_t* start_pos_dev, int64_t start_pos) const;
+    void run_commit(nn::Ctx& c, const __nv_bfloat16* taps_bf16_dev, int total_rows,
+                    const BatchCommitSegment* segments, int segment_count) const;
+    void reset_staged_embed_anchors(Stream stream);
+    std::byte* slot_ring_base(int32_t slot_id) const noexcept;
+    __nv_bfloat16* slot_layer_k_ring(int32_t slot_id, int layer) const noexcept;
+    __nv_bfloat16* slot_layer_v_ring(int32_t slot_id, int layer) const noexcept;
     draft::Proposal make_proposal(bool stochastic) const noexcept;
+    int resolved_tree_target_nodes() const noexcept;
+    int resolved_tree_evict_nodes(int target_nodes) const noexcept;
     void launch_draft(int32_t anchor_token, const int32_t* anchor_dev, int token_pos,
                       float temperature, uint64_t seed, Stream stream);
     void ensure_graph(Stream stream);
-    void ensure_tree_graph(Stream stream);
+    void ensure_tree_graph(Stream stream, int max_nodes_tier);
+    void launch_draft_graph(Stream stream);
 
     Config cfg_{};
     gpu::Facts facts_{};
@@ -386,12 +301,14 @@ class DFlash2 final : public draft::Drafter {
     float min_confidence_ = 0.0f;
     float step_cost_ratio_ = 0.0f;
     float c0_ratio_ = 0.0f;
-    bool adaptive_width_ = false;
-    float adaptive_mult_ = 1.0f;
-    bool width_bandit_ = false;
-    float bandit_ratio_ = 0.0f;
     int ring_slots_ = 0;
+    int full_ring_cap_ = 0;
+    std::vector<int> layer_ring_slots_;
+    std::vector<std::size_t> layer_kv_bytes_;
+    std::vector<std::size_t> layer_kv_offset_;
     int max_tokens_ = 0;
+    int base_max_tokens_ = 0;
+    int max_verify_nodes_ = 0;
     int valid_vocab_ = 0;
     int vocab_override_ = 0;
     int length_ = 0;
@@ -403,6 +320,9 @@ class DFlash2 final : public draft::Drafter {
     Stream last_stream_ = nullptr;
 
     cuda::Heap heap_;
+    cuda::PinnedHost codebooks_host_{};
+    bool codebooks_on_host_ = false;
+    std::size_t codebook_bytes_ = 0;
     draft::SharedWeights shared_{};
     nn::Linear fc_{};
     nn::RmsNorm<__nv_bfloat16> hidden_norm_{};
@@ -420,6 +340,11 @@ class DFlash2 final : public draft::Drafter {
     DeviceParams* params_dev_ = nullptr;
     __nv_bfloat16* embed_stage_dev_ = nullptr;
     __nv_bfloat16* commit_taps_stage_dev_ = nullptr;
+    __nv_bfloat16* ctx_kv_proj_dev_ = nullptr;
+    int ctx_kv_proj_layer_stride_elems_ = 0;
+    int ctx_kv_proj_max_rows_ = 0;
+    const uint16_t* preprojected_taps_dev_ = nullptr;
+    int preprojected_rows_ = 0;
     bool embed_on_host_ = false;
 
     std::array<ShortlistTier, k_max_shortlist_tiers> tiers_{};
@@ -457,19 +382,44 @@ class DFlash2 final : public draft::Drafter {
     std::vector<int32_t> ckpt_ctx_meta_;
 
     std::array<cuda::Graph, k_max_shortlist_tiers> draft_graphs_{};
-    std::array<cuda::Graph, k_max_shortlist_tiers> draft_tree_graphs_{};
+    std::array<std::array<cuda::Graph, 2>, k_max_shortlist_tiers> draft_tree_graphs_{};
     std::array<cuda::Graph, k_max_block_size> commit_graphs_{};
     bool graph_ready_ = false;
-    bool tree_graph_ready_ = false;
+    std::array<bool, 2> tree_graph_ready_{};
 
     bool tree_mode_ = false;
     float tree_temp_ = 0.0f;
     float tree_depth_decay_ = 0.95f;
     int32_t tree_max_width_ = 4;
+    int32_t tree_target_nodes_ = 0;
+    int32_t tree_evict_nodes_ = 0;
     SuffixHint suffix_hint_{};
 
     cuda::DeviceBuffer compact_q4_buf_;
     int compact_q4_vocab_ = 0;
+    std::size_t vram_reserve_bytes_ = 0;
+
+    int slot_count_ = 1;
+    bool slots_initialized_ = false;
+    std::vector<cuda::DeviceBuffer> extra_kv_rings_;
+    BatchDeviceParams* batch_params_dev_ = nullptr;
+    cuda::PinnedHost batch_io_pinned_{};
+    cuda::PinnedHost cascade_io_pinned_{};
+    cuda::PinnedHost batch_embed_host_stage_{};
+    cuda::Event batch_draft_done_{};
+    cuda::Event batch_commit_h2d_done_{};
+    cuda::Event batch_draft_h2d_done_{};
+    bool batch_commit_h2d_inflight_ = false;
+    bool batch_draft_h2d_inflight_ = false;
+    model::GraphCache<BatchGraphKey, std::monostate, k_max_batch_draft_graphs> batch_draft_graphs_;
+    model::GraphCache<BatchCommitGraphKey, std::monostate, 24> batch_commit_graphs_;
+    std::array<int, k_max_batch_draft_slots> batch_request_indices_{};
+    std::array<int, k_max_batch_draft_slots> batch_max_draft_tokens_{};
+    int batch_pending_slots_ = 0;
+    int staged_embed_block_tokens_ = 0;
+    int staged_embed_slot_count_ = 0;
+    std::array<int16_t, k_max_block_size> preprojected_row_indices_{};
+    int preprojected_row_index_count_ = 0;
 };
 
 std::unique_ptr<draft::Drafter> make_dflash2(const draft::Settings& settings,
@@ -484,6 +434,4 @@ std::unique_ptr<draft::Drafter> make_hybrid_dflash2(const draft::Settings& setti
                                                     const draft::SharedWeights& shared_weights,
                                                     int max_ctx_tokens, Stream stream);
 
-#endif
-
-}
+}  // namespace seppia::dflash2

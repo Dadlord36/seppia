@@ -2,7 +2,7 @@
 #include "core/cuda_check.h"
 #include "core/math.h"
 #include "kernels/common/convert.cuh"
-#include "kernels/moe/moe_common_device.cuh"
+#include "kernels/moe/common.cuh"
 
 #include <cuda_bf16.h>
 #include <cuda_runtime.h>
@@ -54,6 +54,7 @@ __device__ __forceinline__ float dot_b_row_chunk(const uint16_t* __restrict__ b_
     if (vec8) {
         const int n8 = r_end >> 3;
         const auto* b4 = reinterpret_cast<const uint4*>(b_ptr);
+#pragma unroll 1
         for (int v = lane8; v < n8; v += k_b_group) {
             const uint4 bv = __ldg(b4 + v);
             const int k0 = v << 3;
@@ -67,6 +68,7 @@ __device__ __forceinline__ float dot_b_row_chunk(const uint16_t* __restrict__ b_
             acc = fmaf(bf16_hi_to_f32(bv.w), sh_z[k0 + 7], acc);
         }
     } else {
+#pragma unroll 1
         for (int k = lane8; k < r_end; k += k_b_group) {
             acc = fmaf(bf16_bits_to_f32(__ldg(b_ptr + k)), sh_z[k], acc);
         }
@@ -141,6 +143,10 @@ proj_a_expert_kernel(const uint16_t* __restrict__ x, const int32_t* __restrict__
         k_per_slot_x ? pos : (k_routed ? __ldg(pair_token + pos) : (pos / top_k));
     const int e =
         (a_experts == 1) ? 0 : __ldg(idx + (k_routed ? __ldg(pair_dst + pos) : pos));
+    if (e < 0) {
+        if (threadIdx.x == 0) z[static_cast<std::size_t>(pos) * rank + r] = 0.0f;
+        return;
+    }
     const uint16_t* x_row = x + static_cast<std::size_t>(x_idx) * cols;
     const uint16_t* a_row = a + (static_cast<std::size_t>(e) * rank + r) * cols;
     const float sum =
@@ -163,18 +169,21 @@ proj_b_gu_dual_kernel(const float* __restrict__ z1, const float* __restrict__ z3
     const int lane8 = tid & (k_b_group - 1);
     const int col = static_cast<int>(blockIdx.x) * k_b_rows_per_block + row_local;
     const int pos = static_cast<int>(blockIdx.y);
-    const int tok = k_routed ? __ldg(pair_token + pos) : (pos / top_k);
     const int slot = k_routed ? __ldg(pair_dst + pos) : pos;
     const int e = __ldg(idx + slot);
+    if (e < 0) {
+        if (lane8 == 0 && col < inter) {
+            delta_gu[static_cast<std::size_t>(pos) * inter + col] = make_float2(0.0f, 0.0f);
+        }
+        return;
+    }
+    const int tok = k_routed ? __ldg(pair_token + pos) : (pos / top_k);
     const std::size_t z_off = static_cast<std::size_t>(tok) * rank;
-    const std::size_t b1_off =
-        (static_cast<std::size_t>((b1_experts == 1) ? 0 : e) * inter + col) * rank;
-    const std::size_t b3_off =
-        (static_cast<std::size_t>((b3_experts == 1) ? 0 : e) * inter + col) * rank;
     const bool vec8 = ((rank & 7) == 0);
 
     float acc1 = 0.0f;
     float acc3 = 0.0f;
+#pragma unroll 1
     for (int r0 = 0; r0 < rank; r0 += k_z_tile) {
         const int r_end = min(rank - r0, k_z_tile);
         if (tid < r_end) {
@@ -183,8 +192,12 @@ proj_b_gu_dual_kernel(const float* __restrict__ z1, const float* __restrict__ z3
         }
         __syncthreads();
         if (col < inter) {
-            acc1 += dot_b_row_chunk(b1 + b1_off + r0, sh_z1, r_end, lane8, vec8);
-            acc3 += dot_b_row_chunk(b3 + b3_off + r0, sh_z3, r_end, lane8, vec8);
+            const std::size_t b1_off =
+                (static_cast<std::size_t>((b1_experts == 1) ? 0 : e) * inter + col) * rank + r0;
+            acc1 += dot_b_row_chunk(b1 + b1_off, sh_z1, r_end, lane8, vec8);
+            const std::size_t b3_off =
+                (static_cast<std::size_t>((b3_experts == 1) ? 0 : e) * inter + col) * rank + r0;
+            acc3 += dot_b_row_chunk(b3 + b3_off, sh_z3, r_end, lane8, vec8);
         }
         __syncthreads();
     }
@@ -213,6 +226,12 @@ proj_b_gu_kernel(const float* __restrict__ z, const int32_t* __restrict__ idx,
     const int tok = k_routed ? __ldg(pair_token + pos) : (pos / top_k);
     const int slot = k_routed ? __ldg(pair_dst + pos) : pos;
     const int e = (b_experts == 1) ? 0 : __ldg(idx + slot);
+    if (e < 0) {
+        if (lane8 == 0 && col < inter && !accum) {
+            delta_gu[static_cast<std::size_t>(pos) * inter + col] = make_float2(0.0f, 0.0f);
+        }
+        return;
+    }
     const int z_row_idx = (a_experts == 1) ? tok : pos;
     const float* z_row = z + static_cast<std::size_t>(z_row_idx) * rank;
     const uint16_t* b_row =
@@ -331,21 +350,22 @@ down_b_expert_add_kernel(const float* __restrict__ z, const int32_t* __restrict_
         const int slot = base_slot + k;
         const int src_pos = k_routed ? __ldg(slot_to_pos + slot) : slot;
         const int e = __ldg(idx + slot);
-        const float w = __ldg(wts + slot);
-        const float* z_row = z + static_cast<std::size_t>(src_pos) * rank;
+        if (e < 0) continue;
         const uint16_t* b_row =
             (ch < hidden) ? (b + (static_cast<std::size_t>(e) * hidden + ch) * rank) : nullptr;
         float acc = 0.0f;
         for (int r0 = 0; r0 < rank; r0 += k_z_tile) {
             const int r_end = min(rank - r0, k_z_tile);
-            if (tid < r_end) sh_z[tid] = __ldg(z_row + r0 + tid);
+            if (tid < r_end) {
+                sh_z[tid] = __ldg(z + static_cast<std::size_t>(src_pos) * rank + r0 + tid);
+            }
             __syncthreads();
             if (b_row != nullptr) {
                 acc += dot_b_row_chunk(b_row + r0, sh_z, r_end, lane8, vec8);
             }
             __syncthreads();
         }
-        total = fmaf(w, acc, total);
+        total = fmaf(__ldg(wts + slot), acc, total);
     }
 
     total = reduce_group8(total);
@@ -360,7 +380,7 @@ __device__ __forceinline__ void apply_conv_ch(int ch, int m, int hidden, const f
                                               float* __restrict__ conv_state,
                                               float* __restrict__ out,
                                               float* __restrict__ conv_hist,
-                                              const uint8_t* __restrict__ tree_mask) {
+                                              const uint64_t* __restrict__ tree_mask) {
     const float4 cw = *reinterpret_cast<const float4*>(conv_w + 4 * ch);
     const float cs0 = conv_state[ch];
     const float cs1 = conv_state[hidden + ch];
@@ -422,7 +442,7 @@ down_b_broadcast_conv_decode_kernel(const float* __restrict__ z_sum, const uint1
                                     const float* __restrict__ conv_w,
                                     float* __restrict__ conv_state, float* __restrict__ out,
                                     float* __restrict__ conv_hist,
-                                    const uint8_t* __restrict__ tree_mask) {
+                                    const uint64_t* __restrict__ tree_mask) {
     __shared__ float sh_z[k_max_m][k_z_tile];
     const int tid = static_cast<int>(threadIdx.x);
     const int row_local = tid / k_b_group;
@@ -513,7 +533,7 @@ template <bool k_tree>
 __global__ void __launch_bounds__(k_threads)
 down_conv_epilogue_kernel(int m, int hidden, const float* __restrict__ conv_w,
                           float* __restrict__ conv_state, float* __restrict__ out,
-                          float* __restrict__ conv_hist, const uint8_t* __restrict__ tree_mask) {
+                          float* __restrict__ conv_hist, const uint64_t* __restrict__ tree_mask) {
     const int ch = static_cast<int>(blockIdx.x) * k_threads + static_cast<int>(threadIdx.x);
     if (ch >= hidden) return;
     float s[k_max_m];
@@ -649,7 +669,7 @@ void lora_gate_up_prefill(const uint16_t* x_bf16, int tokens, const int32_t* idx
 
 void lora_down_decode(const uint16_t* act_bf16, int m, const int32_t* idx, const float* wts,
                       const ExpertLora& lora, const float* conv_w, float* conv_state,
-                      float* out_f32, float* conv_hist_f32, const uint8_t* tree_mask,
+                      float* out_f32, float* conv_hist_f32, const uint64_t* tree_mask,
                       float* z_buf, float* z_sum, const Shape& shape, cudaStream_t stream) {
     if (m <= 0) return;
     SEPPIA_CHECK(act_bf16 != nullptr && idx != nullptr && wts != nullptr && out_f32 != nullptr &&

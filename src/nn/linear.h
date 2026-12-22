@@ -1,6 +1,7 @@
 #pragma once
 
 #include "kernels/blas/blas.h"
+#include "kernels/dense/dense.h"
 #include "nn/ctx.h"
 #include "nn/norm.h"
 #include "nn/tensor.h"
@@ -10,9 +11,74 @@
 #include <cuda_bf16.h>
 
 #include <cstddef>
+#include <cstdint>
+#include <initializer_list>
+#include <span>
 #include <type_traits>
 
 namespace seppia::nn {
+
+enum class QuantActKind : uint8_t { none = 0, mxfp8, nvfp4, fp8, int8, q8_small, q8_tc };
+
+enum class LinearPath : uint8_t {
+    bf16_row1,
+    mxfp8_lt,
+    nvfp4_lt,
+    block_gemm_120a,
+    mx_mma,
+    fp8_a16,
+    gemv,
+    native_fp8,
+    native_wide,
+    q8_tc,
+    fp8_dequant,
+    w8a8,
+    small_gemm_q8,
+    bf16_dequant,
+};
+
+struct QuantAct {
+    QuantActKind kind = QuantActKind::none;
+    const void* data = nullptr;
+    const void* scales = nullptr;
+    std::size_t ws_bytes = 0;
+    int rows = 0;
+    int cols = 0;
+    bool has_sum = false;
+    bool has_bf16_source = true;
+
+    constexpr bool valid() const noexcept { return kind != QuantActKind::none; }
+
+    static constexpr QuantAct fused(QuantActKind kind, const void* data, const void* scales,
+                                    int rows, int cols, std::size_t ws_bytes = 0,
+                                    bool has_sum = false) noexcept {
+        return QuantAct{kind, data, scales, ws_bytes, rows, cols, has_sum, false};
+    }
+};
+static_assert(std::is_trivially_copyable_v<QuantAct>);
+static_assert(!std::is_polymorphic_v<QuantAct>);
+
+LinearPath pick_linear_path(const weights::Dense& w, int step, const gpu::Facts& facts,
+                            const gpu::Paths& paths, bool x_aligned16 = true,
+                            const QuantAct* prefill_act = nullptr,
+                            bool allow_block_scaled_lt = true) noexcept;
+
+QuantActKind preferred_quant_act_kind(const weights::Dense& w, int rows, const gpu::Facts& facts,
+                                      const gpu::Paths& paths) noexcept;
+
+bool supports_fused_quant_act(const weights::Dense& w, int rows, QuantActKind kind,
+                              const gpu::Facts& facts, const gpu::Paths& paths) noexcept;
+
+QuantAct prepare_quant_act(Ctx& c, Tensor<const __nv_bfloat16> x,
+                           std::span<const weights::Dense* const> ws, const gpu::Facts& facts,
+                           const gpu::Paths& paths);
+
+inline QuantAct prepare_quant_act(Ctx& c, Tensor<const __nv_bfloat16> x,
+                                  std::initializer_list<const weights::Dense*> ws,
+                                  const gpu::Facts& facts, const gpu::Paths& paths) {
+    return prepare_quant_act(c, x, std::span<const weights::Dense* const>(ws.begin(), ws.size()),
+                             facts, paths);
+}
 
 struct Linear {
     weights::Dense w{};
@@ -26,12 +92,17 @@ struct Linear {
     constexpr int in_features() const noexcept { return w.cols; }
     constexpr bool has_bias() const noexcept { return bias != nullptr; }
 
-    Tensor<__nv_bfloat16> operator()(Ctx& c, Tensor<const __nv_bfloat16> x) const {
+    Tensor<__nv_bfloat16> operator()(Ctx& c, Tensor<const __nv_bfloat16> x,
+                                     const QuantAct* prefill_act = nullptr) const {
         auto y = c.alloc<__nv_bfloat16>(x.rows, out_features());
-        forward(c, x, y);
+        forward(c, x, y, prefill_act);
         return y;
     }
-    void forward(Ctx& c, Tensor<const __nv_bfloat16> x, Tensor<__nv_bfloat16> y) const;
+    void forward(Ctx& c, Tensor<const __nv_bfloat16> x, Tensor<__nv_bfloat16> y,
+                 const QuantAct* prefill_act = nullptr) const;
+    void forward_with_epilogue(Ctx& c, Tensor<const __nv_bfloat16> x, Tensor<__nv_bfloat16> y,
+                               kernels::dense::DenseEpilogue epi,
+                               const QuantAct* prefill_act = nullptr) const;
 
     Tensor<__nv_bfloat16> operator()(Ctx& c, const RmsNorm<__nv_bfloat16>& norm,
                                      Tensor<const __nv_bfloat16> x) const {
@@ -51,7 +122,8 @@ struct Linear {
     void forward(Ctx& c, const RmsNorm<__nv_bfloat16, float>& norm, Tensor<const __nv_bfloat16> x,
                  Tensor<__nv_bfloat16> y) const;
 
-    void add_to(Ctx& c, Tensor<const __nv_bfloat16> x, Tensor<__nv_bfloat16> h) const;
+    void add_to(Ctx& c, Tensor<const __nv_bfloat16> x, Tensor<__nv_bfloat16> h,
+                const QuantAct* prefill_act = nullptr) const;
     void add_to(Ctx& c, const RmsNorm<__nv_bfloat16>& norm, Tensor<const __nv_bfloat16> x,
                 Tensor<__nv_bfloat16> h) const;
     void add_to(Ctx& c, const RmsNorm<__nv_bfloat16, float>& norm, Tensor<const __nv_bfloat16> x,
@@ -61,4 +133,4 @@ struct Linear {
 static_assert(std::is_trivially_copyable_v<Linear>);
 static_assert(!std::is_polymorphic_v<Linear>);
 
-}
+}  // namespace seppia::nn

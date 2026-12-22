@@ -4,97 +4,22 @@
 #include "core/check.h"
 #include "core/gguf.h"
 #include "core/math.h"
-#include "models/common/weight_helpers.h"
+#include "models/common/weight_layout.h"
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstring>
-#include <exception>
-#include <mutex>
 #include <limits>
 #include <stdexcept>
 #include <string>
-#include <thread>
-#include <unordered_map>
+#include <vector>
 
 namespace seppia::models::qwen4 {
 namespace {
 
 constexpr uint64_t k_splitmix_gamma = 0x9E3779B97F4A7C15ULL;
 constexpr uint64_t k_prime_stride = 10007ULL;
-constexpr std::size_t k_direct_fallback_align_bytes = 4096;
-
-std::size_t ple_ram_headroom_bytes() noexcept {
-    const os::HostMemInfo mem = os::host_mem_info();
-    if (mem.total_bytes == 0) return 0;
-    return std::clamp(mem.total_bytes / 8, std::size_t{1} << 30, std::size_t{4} << 30);
-}
-
-struct DirectBounce {
-    std::byte* data = nullptr;
-    std::size_t capacity_bytes = 0;
-    std::size_t align_bytes = 0;
-
-    DirectBounce() noexcept = default;
-    ~DirectBounce() noexcept { os::free_aligned(data); }
-    DirectBounce(const DirectBounce&) = delete;
-    DirectBounce& operator=(const DirectBounce&) = delete;
-
-    std::byte* ensure(std::size_t need_bytes, std::size_t need_align_bytes) {
-        if (data == nullptr || capacity_bytes < need_bytes || align_bytes < need_align_bytes) {
-            std::byte* fresh =
-                static_cast<std::byte*>(os::alloc_aligned(need_bytes, need_align_bytes));
-            os::free_aligned(data);
-            data = fresh;
-            capacity_bytes = need_bytes;
-            align_bytes = need_align_bytes;
-        }
-        return data;
-    }
-};
-
-template <class Fn>
-void dispatch_range(std::size_t count, Fn&& fn) {
-    if (count < 1024) {
-        fn(0, count);
-        return;
-    }
-    const std::size_t threads = std::min<std::size_t>(
-        4, std::max<std::size_t>(1, std::thread::hardware_concurrency()));
-    if (threads <= 1) {
-        fn(0, count);
-        return;
-    }
-    const std::size_t chunk = (count + threads - 1) / threads;
-    std::mutex err_mu;
-    std::exception_ptr err_ptr;
-    std::vector<std::thread> workers;
-    workers.reserve(threads - 1);
-    try {
-        for (std::size_t t = 1; t < threads; ++t) {
-            const std::size_t b = t * chunk;
-            const std::size_t e = std::min(count, b + chunk);
-            if (b < e) {
-                workers.emplace_back([&, b, e] {
-                    try {
-                        fn(b, e);
-                    } catch (...) {
-                        std::lock_guard<std::mutex> lk(err_mu);
-                        if (!err_ptr) err_ptr = std::current_exception();
-                    }
-                });
-            }
-        }
-        fn(0, std::min(count, chunk));
-    } catch (...) {
-        std::lock_guard<std::mutex> lk(err_mu);
-        if (!err_ptr) err_ptr = std::current_exception();
-    }
-    for (auto& w : workers) {
-        if (w.joinable()) w.join();
-    }
-    if (err_ptr) std::rethrow_exception(err_ptr);
-}
 
 bool is_prime_u64(uint64_t v) noexcept {
     if (v < 2) return false;
@@ -138,10 +63,73 @@ std::vector<uint64_t> read_u64_tensor(const checkpoint::Bundle& bundle, std::str
     return out;
 }
 
-inline void touch_row(const std::byte* src, std::size_t rb) noexcept {
-    const auto* p = reinterpret_cast<const volatile std::byte*>(src);
-    (void)p[0];
-    if (rb > 1) (void)p[rb - 1];
+constexpr uint64_t k_max_ple_row_i32 = static_cast<uint64_t>(std::numeric_limits<int32_t>::max());
+
+uint64_t validate_and_apply_ple_heads(std::span<const uint64_t> offs, std::span<const uint64_t> vocs,
+                                      PleParams& p, std::optional<uint64_t> table_rows) {
+    if (offs.size() < static_cast<std::size_t>(p.n_heads) ||
+        vocs.size() < static_cast<std::size_t>(p.n_heads)) {
+        throw std::runtime_error("ple: head_offsets/head_vocab_sizes shorter than n_heads");
+    }
+    uint64_t max_end = 0;
+    for (int h = 0; h < p.n_heads; ++h) {
+        const uint64_t o = offs[static_cast<std::size_t>(h)];
+        const uint64_t v = vocs[static_cast<std::size_t>(h)];
+        if (v == 0 || v > k_max_ple_row_i32 || o > k_max_ple_row_i32 - v) {
+            throw std::runtime_error("ple: invalid head offset/vocab_size in bundle");
+        }
+        const uint64_t end = o + v;
+        if (table_rows.has_value() && end > *table_rows) {
+            throw std::runtime_error("ple: head range exceeds PLE table rows");
+        }
+        p.head_offsets[static_cast<std::size_t>(h)] = static_cast<uint32_t>(o);
+        p.head_vocab_sizes[static_cast<std::size_t>(h)] = static_cast<uint32_t>(v);
+        max_end = std::max(max_end, end);
+    }
+    return max_end;
+}
+
+std::optional<uint64_t> bundle_ple_table_rows(const checkpoint::Bundle& bundle, int layer_idx,
+                                              int head_dim) {
+    if (head_dim <= 0) return std::nullopt;
+    auto rows_of = [&](const checkpoint::TensorInfo* ti) -> std::optional<uint64_t> {
+        if (ti == nullptr) return std::nullopt;
+        const std::size_t rb = storage_row_bytes(ti->storage, head_dim);
+        return (rb > 0 && (ti->bytes % rb) == 0) ? std::optional<uint64_t>(ti->bytes / rb)
+                                                 : std::nullopt;
+    };
+    if (auto r = rows_of(bundle.find("per_layer_token_embd.weight"))) return r;
+    const std::string lyr_s = std::to_string(layer_idx >= 0 ? layer_idx : k_ple_layer);
+    for (const std::string& pfx : {"model.language_model.layers." + lyr_s + ".ple.ple_embedding.ngram_embedding.",
+                                   "model.layers." + lyr_s + ".ple.ple_embedding.ngram_embedding."}) {
+        if (auto r = rows_of(bundle.find(pfx + "weight"))) return r;
+        uint64_t total = 0;
+        for (int s = 0;; ++s) {
+            const auto r = rows_of(bundle.find(pfx + "shard_" + std::to_string(s) + ".weight"));
+            if (!r) break;
+            total += *r;
+        }
+        if (total > 0) return total;
+    }
+    return std::nullopt;
+}
+
+void validate_ple_params_against_rows(const PleParams& params, uint64_t rows) {
+    const int n = std::min(params.n_heads, k_max_ple_heads);
+    const bool any_head = std::any_of(params.head_vocab_sizes.begin(), params.head_vocab_sizes.begin() + n,
+                                      [](uint32_t v) { return v != 0; }) ||
+                          std::any_of(params.head_offsets.begin(), params.head_offsets.begin() + n,
+                                      [](uint32_t o) { return o != 0; });
+    if (!any_head) return;
+    const bool check_table_cap = (params.total_rows > 0 && params.total_rows <= rows);
+    for (int h = 0; h < n; ++h) {
+        const uint64_t v = params.head_vocab_sizes[static_cast<std::size_t>(h)];
+        const uint64_t o = params.head_offsets[static_cast<std::size_t>(h)];
+        if (v == 0 || v > k_max_ple_row_i32 || o > k_max_ple_row_i32 - v ||
+            (check_table_cap && o + v > rows)) {
+            throw std::runtime_error("ple: head offset/vocab_size out of table bounds");
+        }
+    }
 }
 
 }  // namespace
@@ -192,33 +180,31 @@ PleParams PleParams::from_config(const ModelConfig& cfg, uint64_t seed, int ple_
 
 PleParams PleParams::from_bundle(const ModelConfig& cfg, const checkpoint::Bundle& bundle) {
     PleParams p = from_config(cfg);
-    if (bundle.container() == weights::Container::gguf && bundle.gguf() != nullptr) {
-        const gguf::File& f = *bundle.gguf();
+    const std::optional<uint64_t> table_rows = bundle_ple_table_rows(bundle, p.layer_idx, p.head_dim);
+    auto read_gguf_ple = [&](const gguf::File* gf) -> bool {
+        if (gf == nullptr) return false;
+        const gguf::File& f = *gf;
         const std::string arch(f.kv_string("general.architecture").value_or("qwen4exp"));
         const std::string pfx = arch + ".";
         const auto mults = model::gguf_u64_array(f, pfx + "ple.layer_multipliers");
         const auto offs = model::gguf_u64_array(f, pfx + "ple.head_offsets");
         const auto vocs = model::gguf_u64_array(f, pfx + "ple.head_vocab_sizes");
+        if (mults.empty() && offs.empty() && vocs.empty()) return false;
         if (mults.size() >= static_cast<std::size_t>(p.ngram_size)) {
             for (int i = 0; i < p.ngram_size; ++i) {
                 p.multipliers[static_cast<std::size_t>(i)] = mults[static_cast<std::size_t>(i)];
             }
         }
-        if (offs.size() >= static_cast<std::size_t>(p.n_heads) &&
-            vocs.size() >= static_cast<std::size_t>(p.n_heads)) {
-            uint64_t max_end = 0;
-            for (int h = 0; h < p.n_heads; ++h) {
-                p.head_offsets[static_cast<std::size_t>(h)] =
-                    static_cast<uint32_t>(offs[static_cast<std::size_t>(h)]);
-                p.head_vocab_sizes[static_cast<std::size_t>(h)] =
-                    static_cast<uint32_t>(vocs[static_cast<std::size_t>(h)]);
-                max_end = std::max(max_end,
-                                   offs[static_cast<std::size_t>(h)] + vocs[static_cast<std::size_t>(h)]);
-            }
-            p.total_rows = std::max(p.total_rows, max_end);
+        if (!offs.empty() || !vocs.empty()) {
+            p.total_rows = validate_and_apply_ple_heads(offs, vocs, p, table_rows);
         }
-        return p;
-    }
+        return true;
+    };
+    const gguf::File* const gf_ple = bundle.gguf_of("per_layer_token_embd.weight");
+    const gguf::File* const gf_main = bundle.gguf();
+    if (read_gguf_ple(gf_ple)) return p;
+    if (gf_main != gf_ple && read_gguf_ple(gf_main)) return p;
+    if (gf_ple != nullptr || gf_main != nullptr) return p;
 
     const int lyr = p.layer_idx >= 0 ? p.layer_idx : k_ple_layer;
     const std::string bases[2] = {
@@ -233,32 +219,32 @@ PleParams PleParams::from_bundle(const ModelConfig& cfg, const checkpoint::Bundl
         for (int i = 0; i < p.ngram_size && i < static_cast<int>(mults.size()); ++i) {
             p.multipliers[static_cast<std::size_t>(i)] = mults[static_cast<std::size_t>(i)];
         }
-        uint64_t max_end = 0;
-        for (int h = 0; h < p.n_heads && h < static_cast<int>(offs.size()) &&
-                        h < static_cast<int>(vocs.size());
-             ++h) {
-            p.head_offsets[static_cast<std::size_t>(h)] =
-                static_cast<uint32_t>(offs[static_cast<std::size_t>(h)]);
-            p.head_vocab_sizes[static_cast<std::size_t>(h)] =
-                static_cast<uint32_t>(vocs[static_cast<std::size_t>(h)]);
-            max_end = std::max(max_end,
-                               offs[static_cast<std::size_t>(h)] + vocs[static_cast<std::size_t>(h)]);
-        }
-        if (max_end > 0) p.total_rows = std::max(p.total_rows, max_end);
+        p.total_rows = validate_and_apply_ple_heads(offs, vocs, p, table_rows);
         break;
     }
     return p;
 }
 
 void hash_tokens(const PleParams& params, std::span<const int32_t> tokens,
-                 std::span<const int32_t> prev_tokens, std::span<int32_t> out_rows) noexcept {
+                 std::span<const int32_t> prev_tokens, std::span<int32_t> out_rows,
+                 std::span<const int8_t> tree_parents) noexcept {
     const int n_tokens = static_cast<int>(tokens.size());
     const int n_gram = params.ngram_size;
     const int n_heads = params.n_heads;
     const int per_gram = params.heads_per_ngram;
+    if (n_tokens <= 0 || n_heads <= 0 || n_heads > k_max_ple_heads || per_gram <= 0 ||
+        n_gram < 2 || n_gram > k_max_ple_ngram) return;
+    const uint64_t limit = std::min<uint64_t>(params.total_rows, k_max_ple_row_i32);
+    if (limit == 0) {
+        const std::size_t fill_n =
+            std::min(out_rows.size(), static_cast<std::size_t>(n_tokens) * static_cast<std::size_t>(n_heads));
+        std::fill_n(out_rows.data(), fill_n, int32_t{0});
+        return;
+    }
     const int32_t eos = params.eos_token_id;
     const int32_t fallback_tok = params.image_token_id != 0 ? params.image_token_id : eos;
     const int n_prev = static_cast<int>(prev_tokens.size());
+    const bool use_tree = !tree_parents.empty();
 
     for (int i = 0; i < n_tokens; ++i) {
         std::array<int64_t, k_max_ple_ngram> ctx{};
@@ -266,13 +252,24 @@ void hash_tokens(const PleParams& params, std::span<const int32_t> tokens,
         ctx[0] = cur >= 0 ? static_cast<int64_t>(cur) : static_cast<int64_t>(fallback_tok);
 
         bool cut = false;
+        int node = i;
+        int prev_back = 0;
         for (int s = 1; s < n_gram; ++s) {
             int32_t t = -1;
             if (!cut) {
-                if (i >= s) {
-                    t = tokens[static_cast<std::size_t>(i - s)];
+                if (node >= 0) {
+                    if (use_tree) {
+                        const int p = static_cast<int>(tree_parents[static_cast<std::size_t>(node)]);
+                        node = (p >= 0 && p < n_tokens && p != node) ? p : -1;
+                    } else {
+                        --node;
+                    }
+                }
+                if (node >= 0) {
+                    t = tokens[static_cast<std::size_t>(node)];
                 } else {
-                    const int prev_idx = n_prev - (s - i);
+                    ++prev_back;
+                    const int prev_idx = n_prev - prev_back;
                     if (prev_idx >= 0 && prev_idx < n_prev) {
                         t = prev_tokens[static_cast<std::size_t>(prev_idx)];
                     }
@@ -293,10 +290,20 @@ void hash_tokens(const PleParams& params, std::span<const int32_t> tokens,
             const int base = (n - 2) * per_gram;
             for (int g = 0; g < per_gram; ++g) {
                 const int h = base + g;
-                const uint64_t row =
-                    (mixed % params.head_vocab_sizes[static_cast<std::size_t>(h)]) +
-                    params.head_offsets[static_cast<std::size_t>(h)];
-                out_rows[static_cast<std::size_t>(i * n_heads + h)] = static_cast<int32_t>(row);
+                if (h >= n_heads) break;
+                const uint64_t vocab = params.head_vocab_sizes[static_cast<std::size_t>(h)];
+                const uint64_t off = params.head_offsets[static_cast<std::size_t>(h)];
+                uint64_t row = 0;
+                if (vocab > 0) {
+                    const uint64_t bucket = mixed % vocab;
+                    row = (off <= limit && bucket < limit - off)
+                              ? (off + bucket)
+                              : ((off % limit + bucket % limit) % limit);
+                } else {
+                    row = mixed % limit;
+                }
+                out_rows[static_cast<std::size_t>(i) * static_cast<std::size_t>(n_heads) +
+                         static_cast<std::size_t>(h)] = static_cast<int32_t>(row);
             }
         }
     }
@@ -304,194 +311,37 @@ void hash_tokens(const PleParams& params, std::span<const int32_t> tokens,
 
 std::size_t storage_row_bytes(weights::Storage storage, int cols) {
     SEPPIA_CHECK(cols > 0, "ple: invalid row cols");
-    const auto c = static_cast<std::size_t>(cols);
-    switch (storage) {
-        case weights::Storage::f32:      return c * 4;
-        case weights::Storage::f16:
-        case weights::Storage::bf16:     return c * 2;
-        case weights::Storage::fp8_e4m3:
-        case weights::Storage::u8:
-        case weights::Storage::i8:       return c;
-        case weights::Storage::q4_0:     return (c / 32) * 18;
-        case weights::Storage::q5_0:     return (c / 32) * 22;
-        case weights::Storage::q8_0:     return (c / 32) * 34;
-        case weights::Storage::iq4_nl:   return (c / 32) * 18;
-        case weights::Storage::mxfp4:    return (c / 32) * 17;
-        case weights::Storage::q4_k:     return (c / 256) * 144;
-        case weights::Storage::q5_k:     return (c / 256) * 176;
-        case weights::Storage::q6_k:     return (c / 256) * 210;
-        case weights::Storage::iq4_xs:   return (c / 256) * 136;
-        default:
-            throw std::runtime_error("ple: unsupported PLE table storage");
-    }
+    const auto rb = weights::storage_bytes(storage, static_cast<std::size_t>(cols));
+    SEPPIA_CHECK(rb.has_value(), "ple: row cols incompatible with PLE table storage");
+    return *rb;
 }
 
 PleIoMode select_ple_host_io_mode(std::size_t table_bytes) noexcept {
-    if (table_bytes == 0) return PleIoMode::mmap;
-    const os::HostMemInfo mem = os::host_mem_info();
-    if (mem.total_bytes == 0) return PleIoMode::mmap;
-    return os::has_ram_headroom(table_bytes, ple_ram_headroom_bytes()) ? PleIoMode::mmap
-                                                                       : PleIoMode::direct;
+    return select_host_table_io_mode(table_bytes);
 }
 
-PleHostTable::~PleHostTable() noexcept { prefaulter_.stop(); }
-
-PleHostTable::PleHostTable(PleHostTable&& other) noexcept
-    : params_(other.params_),
-      storage_(other.storage_),
-      fp8_scale_(other.fp8_scale_),
-      row_bytes_(other.row_bytes_),
-      total_rows_(other.total_rows_),
-      owned_files_(std::move(other.owned_files_)),
-      shards_(std::move(other.shards_)),
-      direct_align_bytes_(std::move(other.direct_align_bytes_)),
-      max_direct_align_bytes_(other.max_direct_align_bytes_),
-      io_mode_(other.io_mode_),
-      is_unbuffered_direct_(other.is_unbuffered_direct_),
-      prefaulter_(std::move(other.prefaulter_)) {
-    other.total_rows_ = 0;
-    other.row_bytes_ = 0;
-    other.max_direct_align_bytes_ = 0;
-    other.io_mode_ = PleIoMode::mmap;
-    other.is_unbuffered_direct_ = false;
-}
-
-PleHostTable& PleHostTable::operator=(PleHostTable&& other) noexcept {
-    if (this != &other) {
-        prefaulter_.stop();
-        shards_.clear();
-        owned_files_.clear();
-        direct_align_bytes_.clear();
-        params_ = other.params_;
-        storage_ = other.storage_;
-        fp8_scale_ = other.fp8_scale_;
-        row_bytes_ = other.row_bytes_;
-        total_rows_ = other.total_rows_;
-        owned_files_ = std::move(other.owned_files_);
-        shards_ = std::move(other.shards_);
-        direct_align_bytes_ = std::move(other.direct_align_bytes_);
-        max_direct_align_bytes_ = other.max_direct_align_bytes_;
-        io_mode_ = other.io_mode_;
-        is_unbuffered_direct_ = other.is_unbuffered_direct_;
-        prefaulter_ = std::move(other.prefaulter_);
-        other.total_rows_ = 0;
-        other.row_bytes_ = 0;
-        other.max_direct_align_bytes_ = 0;
-        other.io_mode_ = PleIoMode::mmap;
-        other.is_unbuffered_direct_ = false;
-    }
-    return *this;
-}
-
-void PleHostTable::adopt_external_single_shard(const std::byte* data) noexcept {
-    prefaulter_.stop();
-    if (data == nullptr || shards_.size() != 1) return;
-    const uint64_t rows = shards_[0].row_count;
-    shards_[0] = Shard{data, 0, rows, 0, 0};
-    owned_files_.clear();
-    direct_align_bytes_.clear();
-    max_direct_align_bytes_ = 0;
-    io_mode_ = PleIoMode::ram;
-    is_unbuffered_direct_ = false;
-}
-
-bool PleHostTable::enable_direct_io() noexcept {
-    prefaulter_.stop();
-    if (shards_.empty() || owned_files_.empty()) return false;
-    try {
-        direct_align_bytes_.assign(owned_files_.size(), k_direct_fallback_align_bytes);
-    } catch (...) {
-        return false;
-    }
-    std::size_t max_align = k_direct_fallback_align_bytes;
-    bool all_unbuffered = true;
-    for (std::size_t f = 0; f < owned_files_.size(); ++f) {
-        const std::size_t a = owned_files_[f].direct_align_bytes();
-        if (a > 0 && math::is_pow2(a)) {
-            direct_align_bytes_[f] = a;
-            max_align = std::max(max_align, a);
-        } else {
-            all_unbuffered = false;
-        }
-    }
-    for (const Shard& sh : shards_) {
-        const std::size_t bytes = static_cast<std::size_t>(sh.row_count) * row_bytes_;
-        owned_files_[sh.file_index].advise_dontneed(sh.file_offset, bytes);
-    }
-    max_direct_align_bytes_ = max_align;
-    io_mode_ = PleIoMode::direct;
-    is_unbuffered_direct_ = all_unbuffered;
-    return all_unbuffered;
+std::size_t select_ple_cache_bytes(std::size_t table_bytes, std::optional<std::size_t> requested) {
+    return select_host_table_cache_bytes(table_bytes, requested, "ple_cache_clamped", "qwen4");
 }
 
 void PleHostTable::start_prefault() {
-    if (io_mode_ != PleIoMode::mmap) return;
-    if (shards_.empty() || row_bytes_ == 0 || total_rows_ == 0) return;
-    if (owned_files_.empty()) return;
-    std::size_t total_bytes = 0;
-    std::vector<os::PrefaultRange> ranges;
-    ranges.reserve(shards_.size());
-    for (const Shard& sh : shards_) {
-        const std::size_t bytes = static_cast<std::size_t>(sh.row_count) * row_bytes_;
-        ranges.push_back(os::PrefaultRange{sh.data, bytes});
-        total_bytes += bytes;
-    }
-    bool should_prefault = true;
-    const std::optional<bool> override_flag = env::flag("SEPPIA_PLE_PREFAULT");
-    if (override_flag.has_value()) {
-        should_prefault = *override_flag;
-    } else {
-        const os::HostMemInfo mem = os::host_mem_info();
-        if (mem.total_bytes > 0) {
-            should_prefault = os::has_ram_headroom(total_bytes, ple_ram_headroom_bytes());
-        }
-    }
-    if (!should_prefault) {
-        for (const Shard& sh : shards_) {
-            const std::size_t bytes = static_cast<std::size_t>(sh.row_count) * row_bytes_;
-            owned_files_[sh.file_index].advise_random(sh.file_offset, bytes);
-        }
-        return;
-    }
-    prefaulter_.start(std::move(ranges));
+    table_.start_prefault(env::flag("SEPPIA_PLE_PREFAULT"));
 }
 
 bool PleHostTable::load_from_bundle(const PleParams& params, const checkpoint::Bundle& bundle,
                                     bool auto_prefault) {
-    prefaulter_.stop();
-    shards_.clear();
-    owned_files_.clear();
-    direct_align_bytes_.clear();
-    max_direct_align_bytes_ = 0;
-    io_mode_ = PleIoMode::mmap;
-    is_unbuffered_direct_ = false;
+    table_.reset();
     params_ = params;
     fp8_scale_ = 1.0f;
-    total_rows_ = 0;
-
-    std::unordered_map<std::string, std::size_t> file_idx;
-    auto map_file = [&](const std::filesystem::path& path) -> std::size_t {
-        const std::string key = os::path_utf8(path);
-        if (auto it = file_idx.find(key); it != file_idx.end()) {
-            return it->second;
-        }
-        owned_files_.emplace_back(path);
-        const std::size_t idx = owned_files_.size() - 1;
-        file_idx.emplace(key, idx);
-        return idx;
-    };
 
     if (const checkpoint::TensorInfo* gg = bundle.find("per_layer_token_embd.weight");
         gg != nullptr) {
         storage_ = gg->storage;
-        row_bytes_ = storage_row_bytes(storage_, params.head_dim);
-        SEPPIA_CHECK(row_bytes_ > 0 && (gg->bytes % row_bytes_) == 0,
-                     "ple: GGUF table byte size mismatch");
-        total_rows_ = gg->bytes / row_bytes_;
-        const std::size_t fidx = map_file(gg->file_path);
-        const os::MappedFile& mf = owned_files_[fidx];
-        SEPPIA_CHECK(gg->file_offset + gg->bytes <= mf.size(), "ple: GGUF table out of bounds");
-        shards_.push_back(Shard{mf.data() + gg->file_offset, 0, total_rows_, fidx, gg->file_offset});
+        const std::size_t rb = storage_row_bytes(storage_, params.head_dim);
+        SEPPIA_CHECK(rb > 0 && (gg->bytes % rb) == 0, "ple: GGUF table byte size mismatch");
+        table_.set_row_bytes(rb);
+        table_.append_mapped_shard(gg->file_path, gg->file_offset, gg->bytes / rb);
+        validate_ple_params_against_rows(params_, table_.total_rows());
         if (bundle.contains("per_layer_token_embd.scale")) {
             const std::vector<float> sc = bundle.read_f32("per_layer_token_embd.scale");
             if (!sc.empty()) fp8_scale_ = sc[0];
@@ -510,136 +360,45 @@ bool PleHostTable::load_from_bundle(const PleParams& params, const checkpoint::B
     for (const std::string& pfx : prefixes) {
         if (const checkpoint::TensorInfo* single = bundle.find(pfx + "weight"); single != nullptr) {
             storage_ = single->storage;
-            row_bytes_ = storage_row_bytes(storage_, params.head_dim);
-            total_rows_ = single->bytes / row_bytes_;
-            const std::size_t fidx = map_file(single->file_path);
-            const os::MappedFile& mf = owned_files_[fidx];
-            SEPPIA_CHECK(single->file_offset + single->bytes <= mf.size(),
-                         "ple: safetensors table out of bounds");
-            shards_.push_back(
-                Shard{mf.data() + single->file_offset, 0, total_rows_, fidx, single->file_offset});
-            if (auto_prefault) start_prefault();
-            return true;
-        }
-        if (!bundle.contains(pfx + "shard_0.weight")) continue;
-
-        uint64_t row_cursor = 0;
-        for (int s = 0;; ++s) {
-            const checkpoint::TensorInfo* ti =
-                bundle.find(pfx + "shard_" + std::to_string(s) + ".weight");
-            if (ti == nullptr) break;
-            if (s == 0) {
-                storage_ = ti->storage;
-                row_bytes_ = storage_row_bytes(storage_, params.head_dim);
-            } else {
-                SEPPIA_CHECK(ti->storage == storage_, "ple: mixed shard storage");
+            const std::size_t rb = storage_row_bytes(storage_, params.head_dim);
+            SEPPIA_CHECK(rb > 0 && (single->bytes % rb) == 0,
+                         "ple: safetensors table byte size mismatch");
+            table_.set_row_bytes(rb);
+            table_.append_mapped_shard(single->file_path, single->file_offset, single->bytes / rb);
+        } else if (bundle.contains(pfx + "shard_0.weight")) {
+            std::size_t rb = 0;
+            for (int s = 0;; ++s) {
+                const checkpoint::TensorInfo* ti =
+                    bundle.find(pfx + "shard_" + std::to_string(s) + ".weight");
+                if (ti == nullptr) break;
+                if (s == 0) {
+                    storage_ = ti->storage;
+                    rb = storage_row_bytes(storage_, params.head_dim);
+                    table_.set_row_bytes(rb);
+                } else {
+                    SEPPIA_CHECK(ti->storage == storage_, "ple: mixed shard storage");
+                }
+                SEPPIA_CHECK(rb > 0 && (ti->bytes % rb) == 0, "ple: shard byte size mismatch");
+                table_.append_mapped_shard(ti->file_path, ti->file_offset, ti->bytes / rb);
             }
-            SEPPIA_CHECK(row_bytes_ > 0 && (ti->bytes % row_bytes_) == 0,
-                         "ple: shard byte size mismatch");
-            const uint64_t rows = ti->bytes / row_bytes_;
-            const std::size_t fidx = map_file(ti->file_path);
-            const os::MappedFile& mf = owned_files_[fidx];
-            SEPPIA_CHECK(ti->file_offset + ti->bytes <= mf.size(), "ple: shard out of bounds");
-            shards_.push_back(
-                Shard{mf.data() + ti->file_offset, row_cursor, rows, fidx, ti->file_offset});
-            row_cursor += rows;
+        } else {
+            continue;
         }
-        total_rows_ = row_cursor;
-        if (!shards_.empty() && auto_prefault) start_prefault();
-        return !shards_.empty();
+
+        validate_ple_params_against_rows(params_, table_.total_rows());
+        if (bundle.contains(pfx + "weight_scale")) {
+            const std::vector<float> sc = bundle.read_f32(pfx + "weight_scale");
+            SEPPIA_CHECK(!sc.empty() && std::isfinite(sc[0]) && sc[0] > 0.0f,
+                         "ple: invalid safetensors weight_scale");
+            fp8_scale_ = sc[0];
+        } else if (storage_ == weights::Storage::fp8_e4m3) {
+            SEPPIA_CHECK(false, "ple: FP8 safetensors PLE table missing weight_scale");
+        }
+        if (table_.loaded() && auto_prefault) start_prefault();
+        return table_.loaded();
     }
 
     return false;
-}
-
-void PleHostTable::gather_rows_raw(std::span<const int32_t> row_ids, std::byte* dst) const {
-    if (row_ids.empty() || shards_.empty()) return;
-    if (io_mode_ == PleIoMode::direct && dst == nullptr) return;
-    const std::size_t rb = row_bytes_;
-    const std::size_t n = row_ids.size();
-    constexpr std::size_t k_prefetch_dist = 8;
-
-    auto find_shard = [&](uint64_t r) -> const Shard* {
-        if (shards_.size() == 1) {
-            return r < shards_[0].row_count ? &shards_[0] : nullptr;
-        }
-        auto it = std::upper_bound(
-            shards_.begin(), shards_.end(), r,
-            [](uint64_t row, const Shard& sh) { return row < sh.row_begin + sh.row_count; });
-        if (it == shards_.end() || r < it->row_begin || r >= it->row_begin + it->row_count) {
-            return nullptr;
-        }
-        return &*it;
-    };
-
-    if (io_mode_ == PleIoMode::direct) {
-        const std::size_t max_align =
-            max_direct_align_bytes_ > 0 ? max_direct_align_bytes_ : k_direct_fallback_align_bytes;
-        const std::size_t bounce_bytes = math::align_up(rb, max_align) + max_align;
-
-        auto gather_direct_range = [&](std::size_t begin, std::size_t end) {
-            thread_local DirectBounce bounce;
-            std::byte* buf = bounce.ensure(bounce_bytes, max_align);
-            for (std::size_t i = begin; i < end; ++i) {
-                const uint64_t r = static_cast<uint64_t>(row_ids[i]);
-                const Shard* sh = find_shard(r);
-                SEPPIA_CHECK(sh != nullptr, "ple: row index out of range");
-                const std::size_t align = direct_align_bytes_[sh->file_index];
-                const std::size_t file_off =
-                    sh->file_offset + static_cast<std::size_t>(r - sh->row_begin) * rb;
-                const std::size_t aligned_off = file_off & ~(align - 1);
-                const std::size_t head_off = file_off - aligned_off;
-                const std::size_t read_bytes = math::align_up(head_off + rb, align);
-                owned_files_[sh->file_index].read_direct(aligned_off, buf, read_bytes);
-                std::memcpy(dst + i * rb, buf + head_off, rb);
-            }
-        };
-        dispatch_range(n, gather_direct_range);
-        return;
-    }
-
-    auto gather_range = [&](std::size_t begin, std::size_t end) {
-        if (shards_.size() == 1) {
-            const Shard& sh = shards_[0];
-            for (std::size_t i = begin; i < end; ++i) {
-                if (i + k_prefetch_dist < end) {
-                    const uint64_t pr = static_cast<uint64_t>(row_ids[i + k_prefetch_dist]);
-                    if (pr < sh.row_count) os::prefetch_read(sh.data + pr * rb);
-                }
-                const uint64_t r = static_cast<uint64_t>(row_ids[i]);
-                SEPPIA_CHECK(r < sh.row_count, "ple: row index out of range");
-                const std::byte* src = sh.data + r * rb;
-                if (dst != nullptr) {
-                    std::memcpy(dst + i * rb, src, rb);
-                } else {
-                    touch_row(src, rb);
-                }
-            }
-            return;
-        }
-        for (std::size_t i = begin; i < end; ++i) {
-            if (i + k_prefetch_dist < end) {
-                const uint64_t pr = static_cast<uint64_t>(row_ids[i + k_prefetch_dist]);
-                if (pr < total_rows_) {
-                    if (const Shard* psh = find_shard(pr); psh != nullptr) {
-                        os::prefetch_read(psh->data + (pr - psh->row_begin) * rb);
-                    }
-                }
-            }
-            const uint64_t r = static_cast<uint64_t>(row_ids[i]);
-            SEPPIA_CHECK(r < total_rows_, "ple: sharded row index out of range");
-            const Shard* sh = find_shard(r);
-            SEPPIA_CHECK(sh != nullptr, "ple: shard lookup failed");
-            const std::byte* src = sh->data + (r - sh->row_begin) * rb;
-            if (dst != nullptr) {
-                std::memcpy(dst + i * rb, src, rb);
-            } else {
-                touch_row(src, rb);
-            }
-        }
-    };
-
-    dispatch_range(n, gather_range);
 }
 
 }  // namespace seppia::models::qwen4

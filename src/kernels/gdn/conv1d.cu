@@ -1,7 +1,9 @@
 #include "kernels/gdn/gdn_device.cuh"
+#include "kernels/gdn/tree_plan.h"
 
 #include "core/cuda_check.h"
 #include "core/math.h"
+#include "kernels/common/pdl.cuh"
 
 namespace seppia::kernels::gdn {
 namespace {
@@ -15,13 +17,15 @@ template <class WeightT, int k_conv>
 __device__ __forceinline__ void load_weights(const WeightT* __restrict__ weight, int c,
                                              float (&w)[k_conv]) {
     if constexpr (k_conv == 4 && std::is_same_v<WeightT, float>) {
-        const float4 v = __ldg(reinterpret_cast<const float4*>(weight + static_cast<std::size_t>(c) * 4));
+        const float4 v =
+            ld_ro_weight_f32x4(reinterpret_cast<const float4*>(weight + static_cast<std::size_t>(c) * 4));
         w[0] = v.x;
         w[1] = v.y;
         w[2] = v.z;
         w[3] = v.w;
     } else if constexpr (k_conv == 4 && std::is_same_v<WeightT, __nv_bfloat16>) {
-        const uint2 u = __ldg(reinterpret_cast<const uint2*>(weight + static_cast<std::size_t>(c) * 4));
+        const uint2 u =
+            ld_ro_weight_u32x2(reinterpret_cast<const uint2*>(weight + static_cast<std::size_t>(c) * 4));
         w[0] = bf16_lo_to_f32(u.x);
         w[1] = bf16_hi_to_f32(u.x);
         w[2] = bf16_lo_to_f32(u.y);
@@ -46,6 +50,7 @@ conv1d_decode_m1_kernel(const __nv_bfloat16* __restrict__ x, const WeightT* __re
     float w[k_conv];
     load_weights<WeightT, k_conv>(weight, c, w);
 
+    pdl_wait();
     float hist[k_conv - 1];
 #pragma unroll
     for (int j = 0; j < k_conv - 1; ++j) {
@@ -60,6 +65,7 @@ conv1d_decode_m1_kernel(const __nv_bfloat16* __restrict__ x, const WeightT* __re
     }
     acc = fmaf(w[k_conv - 1], xt, acc);
     out[c] = __float2bfloat16_rn(silu_f32(acc));
+    pdl_trigger();
 
 #pragma unroll
     for (int j = 0; j < k_conv - 2; ++j) {
@@ -69,7 +75,7 @@ conv1d_decode_m1_kernel(const __nv_bfloat16* __restrict__ x, const WeightT* __re
 }
 
 template <class WeightT, int k_conv>
-__global__ void __launch_bounds__(k_decode_threads)
+__global__ void __launch_bounds__(k_decode_threads, 16)
 conv1d_decode_kernel(const __nv_bfloat16* __restrict__ x, int x_row_stride,
                      const WeightT* __restrict__ weight, const float* state_in, float* state_out,
                      __nv_bfloat16* __restrict__ out, float* __restrict__ state_snapshots,
@@ -80,6 +86,7 @@ conv1d_decode_kernel(const __nv_bfloat16* __restrict__ x, int x_row_stride,
     float w[k_conv];
     load_weights<WeightT, k_conv>(weight, c, w);
 
+    pdl_wait();
     float hist[k_conv - 1];
     float commit_hist[k_conv - 1];
 #pragma unroll
@@ -131,6 +138,7 @@ conv1d_decode_kernel(const __nv_bfloat16* __restrict__ x, int x_row_stride,
             state_out[static_cast<std::size_t>(j) * channels + c] = commit_hist[j];
         }
     }
+    pdl_trigger();
 }
 
 template <class WeightT, int k_conv>
@@ -213,18 +221,18 @@ void launch_conv1d_k(const __nv_bfloat16* x, int x_row_stride, const WeightT* we
     if (tokens == 1 && state_snapshots == nullptr && eff_commit == 1 && state_in != nullptr &&
         state_out != nullptr && out != nullptr) {
         const int grid_c = math::ceil_div(channels, k_decode_threads);
-        conv1d_decode_m1_kernel<WeightT, k_conv><<<grid_c, k_decode_threads, 0, stream>>>(
-            x, weight, state_in, state_out, out, channels);
-        CUDA_CHECK(cudaGetLastError());
+        CUDA_CHECK(pdl_launch(conv1d_decode_m1_kernel<WeightT, k_conv>, dim3(grid_c),
+                              dim3(k_decode_threads), 0, stream, pdl_device_enabled(), x, weight,
+                              state_in, state_out, out, channels));
         return;
     }
 
     if (tokens <= k_decode_max_tokens || state_snapshots != nullptr || out == nullptr) {
         const int grid_c = math::ceil_div(channels, k_decode_threads);
-        conv1d_decode_kernel<WeightT, k_conv><<<grid_c, k_decode_threads, 0, stream>>>(
-            x, x_row_stride, weight, state_in, state_out, out, state_snapshots, tokens, channels,
-            eff_commit, eff_snap);
-        CUDA_CHECK(cudaGetLastError());
+        CUDA_CHECK(pdl_launch(conv1d_decode_kernel<WeightT, k_conv>, dim3(grid_c),
+                              dim3(k_decode_threads), 0, stream, pdl_device_enabled(), x,
+                              x_row_stride, weight, state_in, state_out, out, state_snapshots,
+                              tokens, channels, eff_commit, eff_snap));
         return;
     }
 
@@ -243,8 +251,8 @@ void launch_conv1d_k(const __nv_bfloat16* x, int x_row_stride, const WeightT* we
 }
 
 __device__ __forceinline__ float fetch_tree_conv_anc_smem(
-    const float (&sm_x)[k_max_tree_nodes][k_decode_threads], int tx, int idx, float s0, float s1,
-    float s2) {
+    const float (&sm_x)[k_gdn_max_tree_nodes][k_decode_threads], int tx, int idx, float s0,
+    float s1, float s2) {
     if (idx >= 0) return sm_x[idx][tx];
     return idx == -3 ? s0 : (idx == -2 ? s1 : s2);
 }
@@ -255,12 +263,15 @@ conv1d_deferred_tree_k4_kernel(const __nv_bfloat16* __restrict__ x, int x_row_st
                                __nv_bfloat16* __restrict__ out,
                                __nv_bfloat16* __restrict__ conv_in_stash, int tokens, int channels,
                                const TreeSpec* __restrict__ tree_spec) {
-    __shared__ float sm_x[k_max_tree_nodes][k_decode_threads];
-    __shared__ int8_t sm_anc[k_max_tree_nodes][3];
+    __shared__ float sm_x[k_gdn_max_tree_nodes][k_decode_threads];
+    __shared__ int8_t sm_anc[k_gdn_max_tree_nodes][3];
 
     const int tx = static_cast<int>(threadIdx.x);
-    if (tx < tokens * 3) {
-        sm_anc[tx / 3][tx % 3] = tree_spec->gdn_anc[tx / 3][tx % 3];
+    pdl_wait();
+    if (tx == 0) {
+        uint64_t ld_unused = 0ULL;
+        uint64_t sv_unused = 0ULL;
+        derive_gdn_tree_plan_to(*tree_spec, tokens, ld_unused, sv_unused, sm_anc);
     }
     __syncthreads();
 
@@ -287,6 +298,7 @@ conv1d_deferred_tree_k4_kernel(const __nv_bfloat16* __restrict__ x, int x_row_st
         const float acc = fmaf(w[3], xt, fmaf(w[2], h2, fmaf(w[1], h1, w[0] * h0)));
         if (out) out[out_idx] = __float2bfloat16_rn(silu_f32(acc));
     }
+    pdl_trigger();
 }
 
 template <int k_conv>
@@ -307,6 +319,7 @@ conv1d_deferred_decode_kernel(const __nv_bfloat16* __restrict__ x, int x_row_str
         hist[j] = state_in ? state_in[static_cast<std::size_t>(j) * channels + c] : 0.0f;
     }
 
+    pdl_wait();
     for (int t = 0; t < tokens; ++t) {
         const std::size_t x_idx = static_cast<std::size_t>(t) * x_row_stride + c;
         const std::size_t out_idx = static_cast<std::size_t>(t) * channels + c;
@@ -326,6 +339,7 @@ conv1d_deferred_decode_kernel(const __nv_bfloat16* __restrict__ x, int x_row_str
         }
         hist[k_conv - 2] = xt;
     }
+    pdl_trigger();
 }
 
 template <int k_conv>
@@ -380,11 +394,17 @@ conv1d_deferred_prefill_kernel(const __nv_bfloat16* __restrict__ x, int x_row_st
 template <int k_conv>
 __global__ void __launch_bounds__(k_prefill_threads)
 commit_conv_all_layers_kernel(const CommitLayerDesc* __restrict__ layers, int channels,
-                              const TreeCommit* __restrict__ commit_dev, int linear_count) {
+                              const TreeCommit* __restrict__ commit_dev, int linear_count,
+                              const int32_t* __restrict__ linear_count_dev) {
     const int c = static_cast<int>(blockIdx.x) * k_prefill_threads + static_cast<int>(threadIdx.x);
     if (c >= channels) return;
-    const int n = commit_dev ? commit_dev->count : linear_count;
-    if (n <= 0) return;
+    pdl_wait();
+    const int n = commit_dev ? commit_dev->count
+                             : (linear_count_dev ? *linear_count_dev : linear_count);
+    if (n <= 0) {
+        pdl_trigger();
+        return;
+    }
 
     const CommitLayerDesc desc = layers[blockIdx.y];
     const std::size_t C = static_cast<std::size_t>(channels);
@@ -415,6 +435,7 @@ commit_conv_all_layers_kernel(const CommitLayerDesc* __restrict__ layers, int ch
     for (int j = 0; j < k_conv - 1; ++j) {
         desc.conv_state[static_cast<std::size_t>(j) * C + c] = next_s[j];
     }
+    pdl_trigger();
 }
 
 template <int k_conv>
@@ -423,19 +444,20 @@ void launch_conv1d_deferred_k(const __nv_bfloat16* x, int x_row_stride, const fl
                               __nv_bfloat16* conv_in_stash, int tokens, int channels,
                               const TreeSpec* tree_spec, cudaStream_t stream) {
     if (tree_spec != nullptr) {
-        SEPPIA_CHECK(k_conv == 4 && tokens <= k_max_tree_nodes,
+        SEPPIA_CHECK(k_conv == 4 && tokens <= k_gdn_max_tree_nodes,
                      "gdn::conv1d_silu_deferred: tree mode requires conv_k=4 and tokens<=8");
         const int grid_c = math::ceil_div(channels, k_decode_threads);
-        conv1d_deferred_tree_k4_kernel<<<grid_c, k_decode_threads, 0, stream>>>(
-            x, x_row_stride, weight, state_in, out, conv_in_stash, tokens, channels, tree_spec);
-        CUDA_CHECK(cudaGetLastError());
+        CUDA_CHECK(pdl_launch(conv1d_deferred_tree_k4_kernel, dim3(grid_c), dim3(k_decode_threads),
+                              0, stream, pdl_device_enabled(), x, x_row_stride, weight, state_in,
+                              out, conv_in_stash, tokens, channels, tree_spec));
         return;
     }
     if (tokens <= k_decode_max_tokens) {
         const int grid_c = math::ceil_div(channels, k_decode_threads);
-        conv1d_deferred_decode_kernel<k_conv><<<grid_c, k_decode_threads, 0, stream>>>(
-            x, x_row_stride, weight, state_in, out, conv_in_stash, tokens, channels);
-        CUDA_CHECK(cudaGetLastError());
+        CUDA_CHECK(pdl_launch(conv1d_deferred_decode_kernel<k_conv>, dim3(grid_c),
+                              dim3(k_decode_threads), 0, stream, pdl_device_enabled(), x,
+                              x_row_stride, weight, state_in, out, conv_in_stash, tokens,
+                              channels));
         return;
     }
     const int grid_c = math::ceil_div(channels, k_prefill_threads);
@@ -527,29 +549,35 @@ void conv1d_silu_deferred(const __nv_bfloat16* x, int x_row_stride, const float*
 
 void commit_conv_all_layers(const CommitLayerDesc* layers_dev, int num_layers, int channels,
                             int conv_k, const TreeCommit* commit_dev, int linear_count,
-                            cudaStream_t stream) {
+                            cudaStream_t stream, const int32_t* linear_count_dev) {
     SEPPIA_CHECK(num_layers >= 0 && channels > 0, "gdn::commit_conv_all_layers: invalid shape");
     SEPPIA_CHECK(conv_k >= 2 && conv_k <= 4,
                  "gdn::commit_conv_all_layers: conv_k must be in [2, 4]");
-    if (num_layers == 0 || (commit_dev == nullptr && linear_count <= 0)) return;
+    if (num_layers == 0 ||
+        (commit_dev == nullptr && linear_count_dev == nullptr && linear_count <= 0)) {
+        return;
+    }
     SEPPIA_CHECK(layers_dev != nullptr, "gdn::commit_conv_all_layers: null layers_dev");
     const dim3 grid(static_cast<unsigned>(math::ceil_div(channels, k_prefill_threads)),
                     static_cast<unsigned>(num_layers));
+    const bool use_pdl = pdl_device_enabled();
     switch (conv_k) {
         case 2:
-            commit_conv_all_layers_kernel<2><<<grid, k_prefill_threads, 0, stream>>>(
-                layers_dev, channels, commit_dev, linear_count);
+            CUDA_CHECK(pdl_launch(commit_conv_all_layers_kernel<2>, grid, dim3(k_prefill_threads),
+                                  0, stream, use_pdl, layers_dev, channels, commit_dev,
+                                  linear_count, linear_count_dev));
             break;
         case 3:
-            commit_conv_all_layers_kernel<3><<<grid, k_prefill_threads, 0, stream>>>(
-                layers_dev, channels, commit_dev, linear_count);
+            CUDA_CHECK(pdl_launch(commit_conv_all_layers_kernel<3>, grid, dim3(k_prefill_threads),
+                                  0, stream, use_pdl, layers_dev, channels, commit_dev,
+                                  linear_count, linear_count_dev));
             break;
         case 4:
-            commit_conv_all_layers_kernel<4><<<grid, k_prefill_threads, 0, stream>>>(
-                layers_dev, channels, commit_dev, linear_count);
+            CUDA_CHECK(pdl_launch(commit_conv_all_layers_kernel<4>, grid, dim3(k_prefill_threads),
+                                  0, stream, use_pdl, layers_dev, channels, commit_dev,
+                                  linear_count, linear_count_dev));
             break;
     }
-    CUDA_CHECK(cudaGetLastError());
 }
 
 }  // namespace seppia::kernels::gdn

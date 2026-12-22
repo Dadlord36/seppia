@@ -4,6 +4,7 @@
 #include "core/parse.h"
 
 #include <algorithm>
+#include <array>
 #include <charconv>
 #include <cstddef>
 #include <cstdint>
@@ -39,6 +40,9 @@
 #else
 #include <sys/mman.h>
 #include <unistd.h>
+#if defined(__linux__) && defined(__GLIBC__)
+#include <malloc.h>
+#endif
 #ifdef __APPLE__
 #include <mach/mach.h>
 #include <sys/sysctl.h>
@@ -54,24 +58,6 @@ constexpr std::size_t k_stream_min_bytes = std::size_t{256} << 10;
 constexpr std::size_t k_huge_page_bytes = std::size_t{2} << 20;
 
 #if defined(__x86_64__) || defined(_M_X64)
-bool detect_avx2() noexcept {
-#if defined(_MSC_VER) && !defined(__clang__)
-    int regs[4] = {};
-    __cpuid(regs, 0);
-    if (regs[0] < 7) return false;
-    __cpuid(regs, 1);
-    const bool osxsave = (regs[2] & (1 << 27)) != 0;
-    const bool avx = (regs[2] & (1 << 28)) != 0;
-    if (!osxsave || !avx) return false;
-    if ((_xgetbv(0) & 0x6ULL) != 0x6ULL) return false;
-    __cpuidex(regs, 7, 0);
-    return (regs[1] & (1 << 5)) != 0;
-#else
-    __builtin_cpu_init();
-    return __builtin_cpu_supports("avx2") != 0;
-#endif
-}
-
 #if defined(_MSC_VER) && !defined(__clang__)
 __declspec(noinline)
 #else
@@ -197,23 +183,57 @@ std::size_t read_cgroup_stat_field(const fs::path& path, std::string_view field)
     return 0;
 }
 
-std::size_t read_cgroup_v1_inactive_file(const fs::path& path) noexcept {
+std::size_t saturating_add_bytes(std::size_t a, std::size_t b) noexcept {
+    constexpr std::size_t k_max = std::numeric_limits<std::size_t>::max();
+    return a <= k_max - b ? a + b : k_max;
+}
+
+std::size_t reclaimable_file_bytes(std::size_t inactive_file, std::size_t active_file,
+                                   std::size_t dirty, std::size_t writeback) noexcept {
+    const std::size_t file_cache = saturating_add_bytes(inactive_file, active_file);
+    const std::size_t unreclaim = saturating_add_bytes(dirty, writeback);
+    return file_cache > unreclaim ? file_cache - unreclaim : std::size_t{0};
+}
+
+std::size_t read_cgroup_v1_reclaimable_file(const fs::path& path) noexcept {
     try {
         std::ifstream in(path);
-        std::size_t fallback = 0;
+        std::optional<std::size_t> total_inactive;
+        std::optional<std::size_t> total_active;
+        std::optional<std::size_t> total_dirty;
+        std::optional<std::size_t> total_wb;
+        std::size_t local_inactive = 0;
+        std::size_t local_active = 0;
+        std::size_t local_dirty = 0;
+        std::size_t local_wb = 0;
         for (std::string line; std::getline(in, line);) {
             const std::string_view sv = parse::trim_ascii(line);
             const std::size_t sp = sv.find_first_of(" \t");
             if (sp == std::string_view::npos) continue;
             const std::string_view key = sv.substr(0, sp);
+            const std::size_t val = parse_u64(sv.substr(sp + 1)).value_or(0);
             if (key == "total_inactive_file") {
-                return parse_u64(sv.substr(sp + 1)).value_or(0);
-            }
-            if (key == "inactive_file") {
-                fallback = parse_u64(sv.substr(sp + 1)).value_or(0);
+                total_inactive = val;
+            } else if (key == "total_active_file") {
+                total_active = val;
+            } else if (key == "total_dirty") {
+                total_dirty = val;
+            } else if (key == "total_writeback") {
+                total_wb = val;
+            } else if (key == "inactive_file") {
+                local_inactive = val;
+            } else if (key == "active_file") {
+                local_active = val;
+            } else if (key == "dirty") {
+                local_dirty = val;
+            } else if (key == "writeback") {
+                local_wb = val;
             }
         }
-        return fallback;
+        return reclaimable_file_bytes(total_inactive.value_or(local_inactive),
+                                      total_active.value_or(local_active),
+                                      total_dirty.value_or(local_dirty),
+                                      total_wb.value_or(local_wb));
     } catch (...) {
     }
     return 0;
@@ -231,13 +251,22 @@ bool cgroup_controllers_has_memory(std::string_view controllers) noexcept {
     return false;
 }
 
-std::size_t ram_override_bytes() noexcept {
-    const std::string raw = env_var("SEPPIA_HOST_RAM_MB");
-    if (raw.empty()) return 0;
+std::optional<std::size_t> parse_env_mib(const char* name) noexcept {
+    const std::string raw = env_var(name);
+    if (raw.empty()) return std::nullopt;
     char* end = nullptr;
     const long long mb = std::strtoll(raw.c_str(), &end, 10);
-    if (end == raw.c_str() || *end != 0 || mb <= 0) return 0;
+    if (end == raw.c_str() || *end != 0) return std::nullopt;
+    if (mb <= 0) return std::size_t{0};
+    constexpr std::size_t k_max_mb = std::numeric_limits<std::size_t>::max() >> 20;
+    if (static_cast<std::size_t>(mb) >= k_max_mb) {
+        return std::numeric_limits<std::size_t>::max();
+    }
     return static_cast<std::size_t>(mb) << 20;
+}
+
+std::size_t ram_override_bytes() noexcept {
+    return parse_env_mib("SEPPIA_HOST_RAM_MB").value_or(0);
 }
 
 #if !defined(_WIN32) && !defined(__APPLE__)
@@ -394,6 +423,88 @@ std::size_t query_reclaimable_ws_bytes() noexcept {
     return 0;
 }
 
+// NT SystemPageFileInformationEx (144) SYSTEM_PAGEFILE_INFORMATION_EX ABI layout
+// (x64 sizeof == 40); sizes in pages.
+struct PagefileInfoEx {
+    ULONG next_entry_offset;
+    ULONG total_size;
+    ULONG total_in_use;
+    ULONG peak_usage;
+    USHORT name_length;
+    USHORT name_maximum_length;
+    PWSTR name_buffer;
+    ULONG minimum_size;
+    ULONG maximum_size;
+};
+#ifdef _WIN64
+static_assert(sizeof(PagefileInfoEx) == 40 && offsetof(PagefileInfoEx, name_buffer) == 24 &&
+              offsetof(PagefileInfoEx, maximum_size) == 36);
+#endif
+
+constexpr ULONG k_system_pagefile_information_ex = 144;
+constexpr std::size_t k_pagefile_info_bytes = 4096;
+constexpr std::size_t k_max_pagefiles = 16;
+
+std::optional<detail::Pagefile> parse_pagefile(const PagefileInfoEx& e, const std::byte* buf,
+                                               std::size_t buf_bytes) noexcept {
+    const auto name_at = reinterpret_cast<std::uintptr_t>(e.name_buffer);
+    const auto buf_at = reinterpret_cast<std::uintptr_t>(buf);
+    if (name_at < buf_at || name_at - buf_at > buf_bytes ||
+        e.name_length > buf_bytes - (name_at - buf_at)) {
+        return std::nullopt;
+    }
+    const std::optional<wchar_t> drive =
+        detail::pagefile_drive(std::wstring_view(e.name_buffer, e.name_length / sizeof(wchar_t)));
+    if (!drive) return std::nullopt;
+    const wchar_t root[] = {*drive, L':', L'\\', L'\0'};
+    ULARGE_INTEGER free_bytes{};
+    if (!GetDiskFreeSpaceExW(root, nullptr, nullptr, &free_bytes)) return std::nullopt;
+    const std::size_t pg = page_size_bytes();
+    return detail::Pagefile{static_cast<std::size_t>(e.total_size) * pg,
+                            static_cast<std::size_t>(e.maximum_size) * pg,
+                            static_cast<std::size_t>(free_bytes.QuadPart), *drive};
+}
+
+bool job_limits_memory() noexcept {
+    BOOL in_job = FALSE;
+    if (!IsProcessInJob(GetCurrentProcess(), nullptr, &in_job)) return true;
+    if (!in_job) return false;
+    JOBOBJECT_EXTENDED_LIMIT_INFORMATION limits{};
+    if (!QueryInformationJobObject(nullptr, JobObjectExtendedLimitInformation, &limits,
+                                   static_cast<DWORD>(sizeof(limits)), nullptr)) {
+        return true;
+    }
+    return (limits.BasicLimitInformation.LimitFlags &
+            (JOB_OBJECT_LIMIT_PROCESS_MEMORY | JOB_OBJECT_LIMIT_JOB_MEMORY)) != 0;
+}
+
+std::size_t query_pagefile_growth_bytes() noexcept {
+    if (job_limits_memory()) return 0;
+    using NtQuerySysInfoFn = LONG(WINAPI*)(ULONG, PVOID, ULONG, PULONG);
+    static const NtQuerySysInfoFn nt_query = []() noexcept -> NtQuerySysInfoFn {
+        HMODULE ntdll = GetModuleHandleW(L"ntdll.dll");
+        return ntdll ? reinterpret_cast<NtQuerySysInfoFn>(
+                           GetProcAddress(ntdll, "NtQuerySystemInformation"))
+                     : nullptr;
+    }();
+    if (!nt_query) return 0;
+    alignas(8) std::byte buf[k_pagefile_info_bytes];
+    ULONG ret_len = 0;
+    const LONG status = nt_query(k_system_pagefile_information_ex, buf,
+                                 static_cast<ULONG>(sizeof(buf)), &ret_len);
+    if (status < 0 || ret_len > sizeof(buf)) return 0;
+    std::array<detail::Pagefile, k_max_pagefiles> files{};
+    std::size_t count = 0;
+    for (std::size_t off = 0; count < files.size() && off + sizeof(PagefileInfoEx) <= ret_len;) {
+        PagefileInfoEx e{};
+        std::memcpy(&e, buf + off, sizeof(e));
+        if (const auto file = parse_pagefile(e, buf, ret_len)) files[count++] = *file;
+        if (e.next_entry_offset == 0) break;
+        off += e.next_entry_offset;
+    }
+    return detail::pagefile_growth_bytes(std::span(files.data(), count));
+}
+
 std::string win_alloc_error(const char* fn, std::size_t bytes) {
     const DWORD err = GetLastError();
     MEMORYSTATUSEX st{};
@@ -485,11 +596,9 @@ void* alloc_host_huge(std::size_t bytes) {
         ::munmap(reinterpret_cast<void*>(start + mapped), (base + span) - (start + mapped));
     }
     void* ptr = reinterpret_cast<void*>(start);
-    // Gate MADV_HUGEPAGE on free >=2 MiB buddy blocks so THP defrag=[madvise] never stalls.
-    constexpr std::size_t k_buddy_headroom_bytes = std::size_t{512} << 20;
-    const bool use_huge =
-        mapped <= std::numeric_limits<std::size_t>::max() - k_buddy_headroom_bytes &&
-        free_huge_buddy_bytes() >= mapped + k_buddy_headroom_bytes;
+    // Enable THP only behind a translating GPU IOMMU (DMA/DMA-FQ) when free >=2 MiB buddy
+    // blocks cover the span; identity IOMMU skips THP to avoid defrag=[madvise] stalls.
+    const bool use_huge = has_translating_gpu_iommu() && free_huge_buddy_bytes() >= mapped;
 #ifdef MADV_NOHUGEPAGE
     ::madvise(ptr, mapped, use_huge ? MADV_HUGEPAGE : MADV_NOHUGEPAGE);
 #else
@@ -569,7 +678,7 @@ void copy_stream(void* dst, const void* src, std::size_t bytes) noexcept {
         return;
     }
 #if defined(__x86_64__) || defined(_M_X64)
-    static const bool has_avx2 = detect_avx2();
+    static const bool has_avx2 = probe_cpu_features().has_avx2;
     auto* d = static_cast<std::byte*>(dst);
     const auto* s = static_cast<const std::byte*>(src);
     if (has_avx2) copy_nt_avx2(d, s, bytes);
@@ -600,7 +709,8 @@ HostMemInfo host_mem_info() noexcept {
     st.dwLength = sizeof(st);
     if (GlobalMemoryStatusEx(&st)) {
         info.total_bytes = static_cast<std::size_t>(st.ullTotalPhys);
-        info.commit_available_bytes = static_cast<std::size_t>(st.ullAvailPageFile);
+        info.commit_available_bytes =
+            static_cast<std::size_t>(st.ullAvailPageFile) + query_pagefile_growth_bytes();
         const std::size_t raw_avail = static_cast<std::size_t>(st.ullAvailPhys);
         const std::size_t reclaim = query_reclaimable_ws_bytes();
         const std::size_t capped_reclaim =
@@ -696,9 +806,15 @@ CgroupMemCap read_cgroup_mem(const fs::path& proc_cgroup_path,
             if (const auto lim = read_cgroup_u64(dir / "memory.max")) {
                 cap.limit_bytes = std::min(cap.limit_bytes, *lim);
                 const std::size_t cur = read_cgroup_u64(dir / "memory.current").value_or(0);
-                const std::size_t inactive_file =
-                    read_cgroup_stat_field(dir / "memory.stat", "inactive_file");
-                const std::size_t used = cur > inactive_file ? cur - inactive_file : std::size_t{0};
+                const fs::path stat_path = dir / "memory.stat";
+                const std::size_t inactive_file = read_cgroup_stat_field(stat_path, "inactive_file");
+                const std::size_t active_file = read_cgroup_stat_field(stat_path, "active_file");
+                const std::size_t file_dirty = read_cgroup_stat_field(stat_path, "file_dirty");
+                const std::size_t file_wb = read_cgroup_stat_field(stat_path, "file_writeback");
+                const std::size_t reclaim_file =
+                    reclaimable_file_bytes(inactive_file, active_file, file_dirty, file_wb);
+                const std::size_t used =
+                    cur > reclaim_file ? cur - reclaim_file : std::size_t{0};
                 const std::size_t avail = *lim > used ? *lim - used : std::size_t{0};
                 cap.available_bytes = std::min(cap.available_bytes, avail);
             }
@@ -759,10 +875,10 @@ CgroupMemCap read_cgroup_v1_mem(const fs::path& proc_cgroup_path, const fs::path
                     cap.limit_bytes = std::min(cap.limit_bytes, *lim);
                     const std::size_t cur =
                         read_cgroup_u64(dir / "memory.usage_in_bytes").value_or(0);
-                    const std::size_t inactive_file =
-                        read_cgroup_v1_inactive_file(dir / "memory.stat");
+                    const std::size_t reclaim_file =
+                        read_cgroup_v1_reclaimable_file(dir / "memory.stat");
                     const std::size_t used =
-                        cur > inactive_file ? cur - inactive_file : std::size_t{0};
+                        cur > reclaim_file ? cur - reclaim_file : std::size_t{0};
                     const std::size_t avail = *lim > used ? *lim - used : std::size_t{0};
                     cap.available_bytes = std::min(cap.available_bytes, avail);
                 }
@@ -785,34 +901,50 @@ HostMemInfo clamp_cgroup_mem(HostMemInfo info, const CgroupMemCap& cg) noexcept 
     return info;
 }
 
+std::optional<wchar_t> pagefile_drive(std::wstring_view nt_path) noexcept {
+    const std::size_t colon = nt_path.find(L":\\");
+    if (colon == std::wstring_view::npos || colon == 0) return std::nullopt;
+    if (colon >= 2 && nt_path[colon - 2] != L'\\') return std::nullopt;
+    const wchar_t letter = nt_path[colon - 1];
+    if (letter >= L'a' && letter <= L'z') return static_cast<wchar_t>(letter - L'a' + L'A');
+    if (letter >= L'A' && letter <= L'Z') return letter;
+    return std::nullopt;
+}
+
+std::size_t pagefile_growth_bytes(std::span<const Pagefile> files) noexcept {
+    std::size_t growth = 0;
+    for (std::size_t i = 0; i < files.size(); ++i) {
+        const wchar_t drive = files[i].drive;
+        auto on_drive = [drive](const Pagefile& f) noexcept { return f.drive == drive; };
+        const std::span<const Pagefile> earlier = files.first(i);
+        if (std::any_of(earlier.begin(), earlier.end(), on_drive)) continue;
+        std::size_t room = 0;
+        for (const Pagefile& f : files.subspan(i)) {
+            if (on_drive(f) && f.max_bytes > f.size_bytes) room += f.max_bytes - f.size_bytes;
+        }
+        const std::size_t free_bytes = files[i].drive_free_bytes;
+        const std::size_t usable_bytes =
+            free_bytes > k_pagefile_reserve_bytes ? free_bytes - k_pagefile_reserve_bytes : 0;
+        growth += std::min(room, usable_bytes);
+    }
+    return growth;
+}
+
 }  // namespace detail
 
+bool has_host_pin_limit_override() noexcept {
+    return parse_env_mib("SEPPIA_HOST_PIN_LIMIT_MB").has_value();
+}
+
 std::size_t host_pin_limit_bytes() noexcept {
-    if (const std::string raw = env_var("SEPPIA_HOST_PIN_LIMIT_MB"); !raw.empty()) {
-        char* end = nullptr;
-        const long long mb = std::strtoll(raw.c_str(), &end, 10);
-        if (end != raw.c_str() && *end == 0) {
-            if (mb <= 0) return 0;
-            constexpr std::size_t k_max_mb = std::numeric_limits<std::size_t>::max() >> 20;
-            if (static_cast<std::size_t>(mb) >= k_max_mb) {
-                return std::numeric_limits<std::size_t>::max();
-            }
-            return static_cast<std::size_t>(mb) << 20;
-        }
-    }
+    if (const auto bytes = parse_env_mib("SEPPIA_HOST_PIN_LIMIT_MB")) return *bytes;
     const std::size_t total = ram_total_bytes();
     if (total == 0) return std::numeric_limits<std::size_t>::max();
-    constexpr std::size_t k_os_reserve_bytes = std::size_t{4} << 30;
-#ifdef _WIN32
-    // WDDM pins share the 50% physical RAM non-paged / GPU lock ceiling.
-    return total > k_os_reserve_bytes ? std::min(total / 2, total - k_os_reserve_bytes) : total / 2;
-#else
-    return total > k_os_reserve_bytes ? std::min((total / 4) * 3, total - k_os_reserve_bytes)
-                                      : total / 2;
-#endif
+    return seppia::default_host_pin_limit_bytes(total, k_is_windows);
 }
 
 std::size_t host_pin_headroom_bytes() noexcept {
+    if (const auto bytes = parse_env_mib("SEPPIA_HOST_PIN_HEADROOM_MB")) return *bytes;
     const std::size_t total = ram_total_bytes();
     if (total == 0) return 0;
     constexpr std::size_t k_small_host_bytes = std::size_t{4} << 30;
@@ -831,6 +963,12 @@ void trim_working_set(std::size_t min_reclaimable_bytes) noexcept {
                                      static_cast<SIZE_T>(-1));
 #else
     (void)min_reclaimable_bytes;
+#endif
+}
+
+void trim_heap() noexcept {
+#if defined(__linux__) && defined(__GLIBC__)
+    (void)::malloc_trim(0);
 #endif
 }
 
@@ -854,6 +992,14 @@ SwapInfo swap_info() noexcept {
     return SwapInfo{lm.swap_total, lm.swap_total > lm.swap_free ? lm.swap_total - lm.swap_free : 0};
 #else
     return {};
+#endif
+}
+
+bool supports_vmm_ram_parking() noexcept {
+#if defined(__linux__)
+    return true;
+#else
+    return false;
 #endif
 }
 

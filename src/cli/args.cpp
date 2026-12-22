@@ -4,10 +4,12 @@
 #include "core/parse.h"
 #include "engine/options.h"
 #include "models/common/qcache.h"
+#include "text/grammar.h"
 
 #include <algorithm>
 #include <cctype>
 #include <cmath>
+#include <cstddef>
 #include <cstdlib>
 #include <filesystem>
 #include <initializer_list>
@@ -17,6 +19,12 @@
 
 namespace seppia::cli {
 namespace {
+
+template <class Args>
+auto* find_named(Args& args, std::string_view name) noexcept {
+    const auto it = std::find_if(args.begin(), args.end(), [&](const auto& a) { return a.name == name; });
+    return it == args.end() ? nullptr : &*it;
+}
 
 std::string upper_metavar(std::string_view name) {
     if (name.starts_with("--")) name.remove_prefix(2);
@@ -76,9 +84,38 @@ bool is_option_token(std::string_view token) noexcept {
     return !std::isdigit(next) && next != '.';
 }
 
+constexpr std::array<std::pair<std::string_view, weights::DenseFormat>, 3> k_drafter_quant_names{{
+    {"int4", weights::DenseFormat::int4},
+    {"int8", weights::DenseFormat::int8},
+    {"bf16", weights::DenseFormat::bf16},
+}};
+
 bool one_of(std::string_view value, std::initializer_list<std::string_view> names) {
     const std::string lower = parse::ascii_lower(value);
     return std::find(names.begin(), names.end(), lower) != names.end();
+}
+
+bool is_tri_toggle_token(std::string_view value) {
+    return one_of(value, {"auto", "on", "off", "1", "0", "true", "false"});
+}
+
+std::optional<bool> parse_tri_toggle(std::string_view key, std::string_view value) {
+    const std::string lower = parse::ascii_lower(parse::trim_ascii(value));
+    if (lower == "auto") return std::nullopt;
+    if (lower == "on" || lower == "1" || lower == "true") return true;
+    if (lower == "off" || lower == "0" || lower == "false") return false;
+    parse::fail(key, value, "expected auto, on, off, 1, 0, true, or false");
+}
+
+void require_unit_suffix(std::string_view key, std::string_view spec, bool allow_off,
+                         bool allow_auto = false) {
+    const std::string lower = parse::ascii_lower(parse::trim_ascii(spec));
+    if (lower.empty()) parse::fail(key, spec, "empty size");
+    if (allow_auto && lower == "auto") return;
+    if (allow_off && (lower == "off" || lower == "none" || lower == "0")) return;
+    if (!std::isalpha(static_cast<unsigned char>(lower.back()))) {
+        parse::fail(key, spec, "explicit unit suffix required (e.g. 512M, 4G, 16GiB)");
+    }
 }
 
 void check_range(double v, double lo, double hi, const char* msg) {
@@ -143,10 +180,11 @@ void ArgParser::option(std::string name, std::string metavar, std::string help, 
 }
 
 void ArgParser::toggle(std::string name, std::string metavar, std::string help, std::string* out,
-                       std::string bare, Accepts accepts) {
+                       std::string bare, Accepts accepts, Accepts positional_accepts) {
     add_option(std::move(name), std::move(metavar), std::move(help), out, {}, false);
     args_.back().bare = std::move(bare);
     args_.back().accepts = std::move(accepts);
+    args_.back().positional_accepts = std::move(positional_accepts);
 }
 
 void ArgParser::alias(std::string alias, std::string name, std::optional<std::string> value) {
@@ -169,18 +207,32 @@ const ArgParser::Arg* ArgParser::lookup(std::string_view name) const noexcept {
     return nullptr;
 }
 
-ArgParser::Arg* ArgParser::find(std::string_view name) noexcept {
-    for (Arg& a : args_) {
-        if (a.name == name) return &a;
-    }
-    return nullptr;
-}
+ArgParser::Arg* ArgParser::find(std::string_view name) noexcept { return find_named(args_, name); }
+
+const ArgParser::Arg* ArgParser::find(std::string_view name) const noexcept { return find_named(args_, name); }
 
 const ArgParser::Alias* ArgParser::find_alias(std::string_view name) const noexcept {
     for (const Alias& a : aliases_) {
         if (a.name == name) return &a;
     }
     return nullptr;
+}
+
+ArgParser::ResolvedOption ArgParser::resolve_option(std::string_view token) noexcept {
+    auto lookup_exact = [&](std::string_view name) noexcept -> ResolvedOption {
+        if (Arg* arg = find(name)) return {arg, std::nullopt, false};
+        if (const Alias* al = find_alias(name)) {
+            return {find(al->canonical), al->value, true};
+        }
+        return {};
+    };
+    ResolvedOption res = lookup_exact(token);
+    if (!res.arg && token.starts_with("--") && token.find('_') != std::string_view::npos) {
+        std::string normalized(token);
+        std::replace(normalized.begin() + 2, normalized.end(), '_', '-');
+        res = lookup_exact(normalized);
+    }
+    return res;
 }
 
 std::string ArgParser::suggest(std::string_view token) const {
@@ -283,16 +335,10 @@ void ArgParser::parse_or_throw(int argc, char** argv) {
             inline_value = token.substr(eq + 1);
             token.resize(eq);
         }
-        Arg* arg = find(token);
-        std::optional<std::string> forced;
-        bool aliased = false;
-        if (!arg) {
-            if (const Alias* al = find_alias(token)) {
-                arg = find(al->canonical);
-                forced = al->value;
-                aliased = true;
-            }
-        }
+        ResolvedOption resolved = resolve_option(token);
+        Arg* arg = resolved.arg;
+        std::optional<std::string> forced = std::move(resolved.forced);
+        const bool aliased = resolved.aliased;
         if (!arg) {
             unrecognized.push_back(argv[i]);
             continue;
@@ -310,7 +356,49 @@ void ArgParser::parse_or_throw(int argc, char** argv) {
         } else if (inline_value.has_value()) {
             store(*arg, *inline_value);
         } else if (arg->bare.has_value() && !aliased) {
-            if (i + 1 < argc && arg->accepts && arg->accepts(argv[i + 1])) {
+            auto count_remaining_positionals = [&](int start_idx) -> std::size_t {
+                std::size_t rem = 0;
+                bool tail_pos = false;
+                for (int j = start_idx; j < argc; ++j) {
+                    std::string t = argv[j];
+                    if (!tail_pos && t == "--") {
+                        tail_pos = true;
+                        continue;
+                    }
+                    if (tail_pos || !is_option_token(t)) {
+                        ++rem;
+                        continue;
+                    }
+                    bool has_inline = false;
+                    if (const std::size_t eq = t.find('='); t.starts_with("--") && eq != std::string::npos) {
+                        has_inline = true;
+                        t.resize(eq);
+                    }
+                    const ResolvedOption next = resolve_option(t);
+                    if (!next.arg || next.forced.has_value() || has_inline || is_flag(*next.arg)) {
+                        continue;
+                    }
+                    if (next.arg->bare.has_value() && !next.aliased) {
+                        if (j + 1 < argc && next.arg->accepts && next.arg->accepts(argv[j + 1])) {
+                            ++j;
+                        }
+                    } else if (j + 1 < argc && !is_option_token(argv[j + 1])) {
+                        ++j;
+                    }
+                }
+                return rem;
+            };
+            bool take_next = false;
+            if (i + 1 < argc) {
+                if (arg->accepts && arg->accepts(argv[i + 1])) {
+                    take_next = true;
+                } else if (arg->positional_accepts && arg->positional_accepts(argv[i + 1])) {
+                    const std::size_t need_pos =
+                        next_pos < positionals_.size() ? (positionals_.size() - next_pos) : 0;
+                    take_next = (need_pos == 0) || (count_remaining_positionals(i + 2) >= need_pos);
+                }
+            }
+            if (take_next) {
                 store(*arg, argv[++i]);
             } else {
                 store(*arg, *arg->bare);
@@ -373,6 +461,34 @@ bool ArgParser::given(std::string_view name) const noexcept {
     return a != nullptr && a->given;
 }
 
+bool ArgParser::has_option(std::string_view name) const noexcept { return find(name) != nullptr; }
+
+std::string ArgParser::canonical_name(std::string_view name) const {
+    const Alias* al = find_alias(name);
+    return al != nullptr && !al->value ? al->canonical : std::string(name);
+}
+
+bool ArgParser::is_flag_option(std::string_view name) const noexcept {
+    const Arg* a = find(name);
+    return a != nullptr && is_flag(*a);
+}
+
+bool ArgParser::is_repeatable_option(std::string_view name) const noexcept {
+    const Arg* a = find(name);
+    return a != nullptr && std::holds_alternative<std::vector<std::string>*>(a->target);
+}
+
+std::vector<std::string> ArgParser::conflicts_with(std::string_view name) const {
+    std::vector<std::string> out;
+    for (const Group& g : groups_) {
+        if (std::find(g.names.begin(), g.names.end(), name) == g.names.end()) continue;
+        for (const std::string& other : g.names) {
+            if (other != name) out.push_back(other);
+        }
+    }
+    return out;
+}
+
 std::string ArgParser::usage() const {
     std::string out = "usage: " + prog_;
     for (const Positional& p : positionals_) {
@@ -429,13 +545,34 @@ std::string ArgParser::help(bool all) const {
                 left += al.name;
             }
         }
-        out += format_help_row(left, a.help);
+        std::string help_text = a.help;
+        const std::vector<std::string> conflicts = conflicts_with(a.name);
+        if (!conflicts.empty() && help_text.find("mutually exclusive") == std::string::npos) {
+            help_text += " (mutually exclusive with ";
+            for (std::size_t idx = 0; idx < conflicts.size(); ++idx) {
+                if (idx > 0) help_text += ", ";
+                help_text += conflicts[idx];
+            }
+            help_text += ')';
+        }
+        out += format_help_row(left, help_text);
     }
     if (hidden > 0) {
         out += "\n" + std::to_string(hidden) + " advanced options hidden; run '" + prog_ +
                " --help-all' to list them.\n";
     }
     return out;
+}
+
+bool is_toggle_token(std::string_view value) {
+    return one_of(value, {"on", "off", "1", "0", "true", "false"});
+}
+
+bool parse_toggle_bool(std::string_view key, std::string_view value) {
+    const std::string lower = parse::ascii_lower(parse::trim_ascii(value));
+    if (lower == "on" || lower == "1" || lower == "true") return true;
+    if (lower == "off" || lower == "0" || lower == "false") return false;
+    parse::fail(key, value, "expected on, off, 1, 0, true, or false");
 }
 
 std::filesystem::path default_kv_disk_dir() {
@@ -451,9 +588,9 @@ void add_engine_flags(ArgParser& ap, EngineFlags& f) {
     ap.section("engine options");
     ap.option("--quant", "COMP=FMT[,...]",
               "quantization spec (repeatable):\n"
-              "                        dense={bf16,fp8,int8,int4}\n"
-              "                        exl3_dense={" + join_names(weights::k_exl3_dense_names) + "}\n"
-              "                        draft={int4,int8,bf16}\n"
+              "                        dense={auto,native,bf16,fp8,mxfp8,int8,int4}\n"
+              "                        exl3-dense={" + join_names(weights::k_exl3_dense_names) + "}\n"
+              "                        drafter={int4,int8,bf16}\n"
               "                        kv={" + join_names(kv::k_format_names) + "}\n"
               "                        vision={" + join_names(gpu::k_vision_format_names) + "}",
               &f.quant);
@@ -469,29 +606,34 @@ void add_engine_flags(ArgParser& ap, EngineFlags& f) {
               &f.drafter_path);
     ap.option("--suffix-corpus", "PATH", "Tier-2 suffix corpus from 'seppia suffix-build' (.bin)",
               &f.suffix_corpus);
-    ap.toggle("--vision", "auto|on|off|PATH",
-              "vision tower; PATH selects an mmproj-*.gguf sidecar or Safetensors dir",
-              &f.vision, "on", [](std::string_view v) {
-                  if (one_of(v, {"auto", "on", "off"})) return true;
+    ap.toggle("--vision", "auto|on|off|resident|dynamic|PATH",
+              "vision tower mode or explicit mmproj path (or use --vision-path)",
+              &f.vision, "on",
+              [](std::string_view v) {
+                  return one_of(v, {"auto", "on", "off", "resident", "dynamic", "1", "0", "true", "false"});
+              },
+              [](std::string_view v) {
+                  if (v.empty() || v.starts_with('-')) return false;
+                  if (parse::ascii_lower(v).ends_with(".gguf")) return true;
                   std::error_code ec;
-                  const std::filesystem::path p(v);
-                  return parse::ascii_lower(v).ends_with(".gguf") ||
-                         std::filesystem::is_regular_file(p, ec) ||
-                         std::filesystem::is_directory(p, ec);
+                  return std::filesystem::exists(os::path_from_utf8(v), ec);
               });
     ap.alias("--no-vision", "--vision", "off");
-    ap.alias("--vision-path", "--vision");
-    ap.alias("--mmproj", "--vision");
+    ap.option("--vision-path", "PATH", "explicit mmproj-*.gguf or Safetensors vision encoder path",
+              &f.vision_path);
+    ap.alias("--mmproj", "--vision-path");
     ap.toggle("--embed-host", "auto|on|off", "BF16 embedding table in pinned host RAM (bare: on)",
-              &f.embed_host, "on", [](std::string_view v) { return one_of(v, {"auto", "on", "off"}); });
+              &f.embed_host, "on", is_tri_toggle_token);
     ap.alias("--no-embed-host", "--embed-host", "off");
     ap.toggle("--kv-grow", "on|off", "grow KV cache on demand via CUDA VMM (default: on, bare: on)",
-              &f.kv_grow, "on", [](std::string_view v) { return one_of(v, {"on", "off"}); });
+              &f.kv_grow, "on", is_toggle_token);
     ap.alias("--no-kv-grow", "--kv-grow", "off");
     ap.option("--kv-host-budget", "SIZE|auto|off", "pinned host-RAM KV parking budget", &f.kv_host_budget);
     ap.option("--vram-budget", "SIZE|auto",
               "VRAM cap, e.g. 8gb, 12gb, 16gb (auto: free VRAM); MoE experts spill to pinned host RAM",
               &f.vram_budget);
+    ap.flag("--gpu-plan", "print dry-run GPU/RAM memory plan and exit without loading weights",
+            &f.gpu_plan);
     ap.option("--kv-disk", "off|auto|DIR",
               "NVMe KV parking (auto: $SEPPIA_KV_DISK_DIR or ~/.cache/seppia/kv)", &f.kv_disk);
     ap.alias("--kv-disk-dir", "--kv-disk");
@@ -504,36 +646,77 @@ void add_engine_flags(ArgParser& ap, EngineFlags& f) {
                        "GPU serving profile (default: auto)", &f.profile,
                        enum_choices(gpu::k_preset_names));
     ap.advanced_option("--prefill-chunk", "N", "prompt tokens per prefill chunk", &f.prefill_chunk);
+    ap.advanced_option("--moe-host-budget", "SIZE|auto|off",
+                       "MoE expert bytes kept in pinned host RAM (unit required; auto fits --vram-budget)",
+                       &f.moe_host_budget);
     ap.advanced_option("--moe-host-mb", "MiB|SIZE|auto|off",
-                       "MoE expert bytes kept in pinned host RAM (auto: fit --vram-budget)",
+                       "legacy MiB alias for --moe-host-budget (bare integer = MiB)",
                        &f.moe_host_mb);
+    ap.exclusive({"--moe-host-budget", "--moe-host-mb"});
+    ap.advanced_option("--spill-mode", "{" + join_names(k_spill_mode_names) + "}",
+                       "spilled-MoE execution mode: auto, hybrid (CPU miss + GPU LRU), or gpu",
+                       &f.spill_mode, enum_choices(k_spill_mode_names));
+    ap.advanced_toggle("--lm-head-q6", "on|off",
+                       "quantize lm_head to Q6_K at load time to reclaim VRAM for MoE experts (default: off)",
+                       &f.lm_head_q6, "on", is_toggle_token);
+    ap.alias("--no-lm-head-q6", "--lm-head-q6", "off");
+    ap.advanced_option("--vram-reserve", "SIZE|off",
+                       "explicit VRAM safety floor override (unit required, e.g. 512M, 1G)",
+                       &f.vram_reserve);
+    ap.advanced_option("--vram-reserve-mib", "N|SIZE",
+                       "legacy MiB alias for --vram-reserve (bare integer = MiB)",
+                       &f.vram_reserve_mib);
+    ap.exclusive({"--vram-reserve", "--vram-reserve-mib"});
+    ap.advanced_option("--peer-gpus", "LIST",
+                       "comma-separated peer GPU indices for Tier-1 expert offload (e.g. 1,2)",
+                       &f.peer_gpus);
+    ap.advanced_option("--plan-reclaim", "CARD:SIZE",
+                       "expected reclaimable VRAM per GPU for dry-run planning (unit required, repeatable)",
+                       &f.plan_reclaim);
+    ap.advanced_option("--plan-reclaim-mib", "CARD:MIB",
+                       "legacy MiB alias for --plan-reclaim (repeatable)",
+                       &f.plan_reclaim_mib);
+    ap.exclusive({"--plan-reclaim", "--plan-reclaim-mib"});
     ap.advanced_option("--min-confidence", "F",
                        "minimum draft token probability threshold [0, 1] (0 disables adaptive cutoff)",
                        &f.min_confidence);
-    ap.advanced_option("--step-cost-ratio", "F",
-                       "DFlash2 adaptive width step-cost ratio [0, 2] (default: auto, 0.15)",
-                       &f.step_cost_ratio);
-    ap.advanced_flag("--adaptive-width",
-                     "DFlash2 AIMD adaptive verify width from rolling acceptance (default: off)",
-                     &f.adaptive_width);
-    ap.advanced_flag("--width-bandit",
-                     "DFlash2 bandit verify-width controller (epsilon-greedy arms, default: off)",
-                     &f.width_bandit);
+    ap.alias("--drafter-min-confidence", "--min-confidence");
     ap.advanced_option("--draft-tokens", "N",
                        "maximum speculative draft tokens per round [1, 16] "
                        "(clamped per drafter: <=7 for dspark/mtp/suffix, <=block_size-1 for dflash2)",
                        &f.draft_tokens);
-    ap.advanced_option("--draft-ring", "N",
-                       "DFlash2 token ring / sliding-window override in tokens "
-                       "(default: checkpoint value)",
-                       &f.draft_ring);
+    ap.alias("--drafter-tokens", "--draft-tokens");
     ap.advanced_option("--draft-shortlist", "PATH", "custom uint32 draft shortlist binary for DSpark",
                        &f.draft_shortlist);
+    ap.alias("--drafter-shortlist", "--draft-shortlist");
+    ap.advanced_option("--draft-experts", "N",
+                       "active expert subset for native drafter (0 keeps all)", &f.draft_experts);
+    ap.alias("--drafter-experts", "--draft-experts");
+    ap.advanced_option("--draft-profile", "PATH",
+                       "expert ID profile list for --draft-experts pruning", &f.draft_profile);
+    ap.alias("--drafter-profile", "--draft-profile");
+    ap.advanced_toggle("--prompt-skip", "on|off",
+                       "prefill tail-only prompt skip optimization (default: on)",
+                       &f.prompt_skip, "on", is_toggle_token);
+    ap.alias("--no-prompt-skip", "--prompt-skip", "off");
     ap.advanced_option("--ple-path", "PATH", "external PLE n-gram table checkpoint", &f.ple_path);
+    ap.alias("--ple", "--ple-path");
+    ap.advanced_option("--ple-io", "{" + join_names(k_ple_io_names) + "}",
+                       "PLE n-gram table I/O mode (default: auto)", &f.ple_io,
+                       enum_choices(k_ple_io_names));
+    ap.advanced_option("--ple-cache", "auto|off|SIZE",
+                       "bounded host-RAM cache for direct-streamed PLE table (e.g. 512mb, 1gb)",
+                       &f.ple_cache);
     ap.advanced_option("--lora", "PATH[:SCALE]",
                        "GGUF or Safetensors/PEFT LoRA adapter folded into dense weights at load "
                        "(repeatable, default scale 1.0)",
                        &f.lora);
+    ap.advanced_option("--extra-weights", "PATH",
+                       "additional weight overlay file/directory (GGUF, Safetensors, or Pack v3; repeatable)",
+                       &f.extra_weights);
+    ap.advanced_flag("--verify-pack",
+                     "verify SHA-256 checksums of all mounted Pack v3 archives before loading",
+                     &f.verify_pack);
     ap.advanced_option("--layer-policy", "SPEC", "per-layer dense weight policy override", &f.layer_policy);
     ap.advanced_option("--quant-override-dir", "DIR", "directory with GPTQ INT4 safetensors overrides",
                        &f.quant_override_dir);
@@ -549,9 +732,29 @@ void add_engine_flags(ArgParser& ap, EngineFlags& f) {
                        &f.control_layer_range);
     ap.advanced_option("--min-park-tokens", "N", "minimum prompt length for KV parking (default: 256)",
                        &f.min_park_tokens);
+    ap.option("--max-batch", "auto|N", "maximum concurrent batch slots (default: auto)", &f.max_batch);
+    ap.advanced_option("--checkpoint-slots", "auto|N", "recurrent checkpoints in VRAM (0 disables)",
+                       &f.checkpoint_slots);
+    ap.option("--cache-isolation", "{global,tenant,off}", "KV prefix cache isolation mode (default: global)",
+              &f.cache_isolation, {"global", "tenant", "off"});
+    ap.advanced_option("--itl-target-ms", "N",
+                       "target inter-token latency in ms for chunked prefill (0 = auto 100ms)",
+                       &f.itl_target_ms);
+    ap.advanced_toggle("--multi-slot-spec", "on|off",
+                       "multi-slot speculative decoding (default: on)", &f.multi_slot_spec, "on",
+                       is_toggle_token);
+    ap.alias("--no-multi-slot-spec", "--multi-slot-spec", "off");
     ap.advanced_option("--qcache-dir", "DIR", "on-disk quantized dense weight cache directory", &f.qcache_dir);
-    ap.advanced_flag("--no-qcache", "disable on-disk quantized dense weight cache", &f.no_qcache);
-    ap.advanced_flag("--no-cuda-graphs", "disable CUDA graph capture and replay", &f.no_cuda_graphs);
+    ap.advanced_toggle("--qcache", "on|off", "on-disk quantized dense weight cache (default: on)",
+                       &f.qcache, "on", is_toggle_token);
+    ap.alias("--no-qcache", "--qcache", "off");
+    ap.advanced_toggle("--cuda-graphs", "on|off", "CUDA graph capture and replay (default: on)",
+                       &f.cuda_graphs, "on", is_toggle_token);
+    ap.alias("--no-cuda-graphs", "--cuda-graphs", "off");
+    ap.advanced_toggle("--strict-fastpath", "on|off",
+                       "fail on any [seppia:perf:warn] fast-path drop or fallback (default: off)",
+                       &f.strict_fastpath, "on", is_toggle_token);
+    ap.alias("--no-strict-fastpath", "--strict-fastpath", "off");
 }
 
 Options build_engine_options(const ArgParser& ap, const EngineFlags& f, bool default_kv_disk) {
@@ -568,25 +771,42 @@ Options build_engine_options(const ArgParser& ap, const EngineFlags& f, bool def
             const std::size_t eq = part.find('=');
             if (eq == std::string_view::npos) {
                 parse::fail("--quant", raw,
-                            "expected component=format (dense, exl3_dense, draft, kv, vision)");
+                            "expected component=format (dense, exl3-dense, drafter, kv, vision)");
             }
-            const std::string comp = parse::ascii_lower(parse::trim_ascii(part.substr(0, eq)));
+            std::string comp = parse::ascii_lower(parse::trim_ascii(part.substr(0, eq)));
+            std::replace(comp.begin(), comp.end(), '_', '-');
             const std::string fmt = parse::ascii_lower(parse::trim_ascii(part.substr(eq + 1)));
             if (comp == "dense") {
-                opt.overrides.dense = parse::named("--quant", raw, weights::k_dense_names, fmt);
-            } else if (comp == "exl3_dense") {
+                if (fmt == "native") {
+                    opt.overrides.dense.reset();
+                    opt.overrides.dense_repack = gpu::DenseRepackMode::native;
+                } else if (fmt == "auto") {
+                    opt.overrides.dense.reset();
+                    opt.overrides.dense_repack = gpu::DenseRepackMode::auto_pick;
+                } else {
+                    const weights::DenseFormat df =
+                        parse::named("--quant", raw, weights::k_dense_names, fmt);
+                    opt.overrides.dense = df;
+                    opt.overrides.dense_repack = (df == weights::DenseFormat::fp8)
+                                                     ? gpu::DenseRepackMode::fp8
+                                                     : gpu::DenseRepackMode::native;
+                }
+            } else if (comp == "exl3-dense") {
                 opt.overrides.exl3_dense =
                     parse::named("--quant", raw, weights::k_exl3_dense_names, fmt);
-            } else if (comp == "draft") {
-                opt.overrides.draft = parse::named("--quant", raw, weights::k_dense_names, fmt);
+            } else if (comp == "drafter" || comp == "draft") {
+                opt.overrides.draft = parse::named("--quant", raw, k_drafter_quant_names, fmt);
             } else if (comp == "kv") {
-                opt.overrides.kv = parse::named("--quant", raw, kv::k_format_names, fmt);
+                const auto parsed_kv = kv::parse(fmt);
+                opt.overrides.kv = parsed_kv.has_value()
+                                       ? *parsed_kv
+                                       : parse::named("--quant", raw, kv::k_format_names, fmt);
             } else if (comp == "vision") {
                 opt.overrides.vision = parse::named("--quant", raw, gpu::k_vision_format_names, fmt);
             } else {
                 parse::fail("--quant", raw,
                             "unknown component '" + comp +
-                                "' (expected dense, exl3_dense, draft, kv, vision)");
+                                "' (expected dense, exl3-dense, drafter, kv, vision)");
             }
         }
     }
@@ -614,42 +834,43 @@ Options build_engine_options(const ArgParser& ap, const EngineFlags& f, bool def
         opt.drafter.min_confidence = static_cast<float>(f.min_confidence);
         opt.drafter.min_confidence_explicit = true;
     }
-    if (ap.given("--step-cost-ratio")) {
-        opt.drafter.step_cost_ratio = static_cast<float>(f.step_cost_ratio);
-    }
-    if (f.adaptive_width) opt.drafter.adaptive_width = true;
-    if (f.width_bandit) opt.drafter.width_bandit = true;
     if (ap.given("--draft-tokens")) {
         opt.drafter.max_tokens = f.draft_tokens;
         opt.drafter.max_tokens_explicit = true;
     }
-    if (ap.given("--draft-ring")) {
-        opt.drafter.ring_tokens = f.draft_ring;
+    if (ap.given("--draft-experts")) opt.drafter.max_active_experts = f.draft_experts;
+    if (ap.given("--draft-profile")) opt.drafter.expert_profile_path = os::path_from_utf8(f.draft_profile);
+    if (ap.given("--prompt-skip")) {
+        opt.allow_prompt_skip = parse_toggle_bool("--prompt-skip", f.prompt_skip);
     }
     if (ap.given("--embed-host")) {
-        const std::string v = parse::ascii_lower(f.embed_host);
-        if (v == "on") opt.overrides.is_embed_host = true;
-        else if (v == "off") opt.overrides.is_embed_host = false;
-        else if (v == "auto") opt.overrides.is_embed_host.reset();
-        else parse::fail("--embed-host", f.embed_host, "expected auto, on, or off");
+        opt.overrides.is_embed_host = parse_tri_toggle("--embed-host", f.embed_host);
     }
     if (ap.given("--kv-grow")) {
-        const std::string v = parse::ascii_lower(f.kv_grow);
-        if (v == "on") opt.kv_grow = true;
-        else if (v == "off") opt.kv_grow = false;
-        else parse::fail("--kv-grow", f.kv_grow, "expected on or off");
+        opt.kv_grow = parse_toggle_bool("--kv-grow", f.kv_grow);
     }
     if (ap.given("--vision")) {
-        const std::string v = parse::ascii_lower(f.vision);
-        if (v == "on") opt.overrides.has_vision = true;
-        else if (v == "off") opt.overrides.has_vision = false;
-        else if (v == "auto") opt.overrides.has_vision.reset();
-        else {
-            opt.vision_path = f.vision;
-            opt.overrides.has_vision = true;
+        parse_vision_spec("--vision", f.vision, opt.overrides.vision_mode, opt.vision_path);
+    }
+    if (ap.given("--vision-path")) {
+        if (f.vision_path.empty()) parse::fail("--vision-path", f.vision_path, "path must be non-empty");
+        if (ap.given("--vision") && opt.overrides.vision_mode == gpu::VisionMode::off) {
+            throw ArgError("--vision-path cannot be combined with --vision off");
+        }
+        opt.vision_path = os::path_from_utf8(f.vision_path);
+        if (!opt.overrides.vision_mode.has_value() ||
+            *opt.overrides.vision_mode == gpu::VisionMode::off) {
+            opt.overrides.vision_mode = gpu::VisionMode::resident;
         }
     }
     if (ap.given("--ple-path")) opt.ple_path = f.ple_path;
+    if (ap.given("--ple-io")) opt.ple_io = parse_ple_io("--ple-io", f.ple_io);
+    if (ap.given("--ple-cache")) opt.ple_cache_bytes = parse_ple_cache("--ple-cache", f.ple_cache);
+    for (const std::string& raw : f.extra_weights) {
+        if (raw.empty()) parse::fail("--extra-weights", raw, "path must be non-empty");
+        opt.extra_weights.push_back(os::path_from_utf8(raw));
+    }
+    if (f.verify_pack) opt.verify_pack = true;
     for (const std::string& raw : f.lora) {
         std::string path = raw;
         float scale = 1.0f;
@@ -665,7 +886,10 @@ Options build_engine_options(const ArgParser& ap, const EngineFlags& f, bool def
             }
         }
         if (path.empty()) parse::fail("--lora", raw, "expected PATH[:SCALE]");
-        opt.loras.emplace_back(path, scale);
+        const std::filesystem::path lp = os::path_from_utf8(path);
+        std::string id = os::path_utf8(lp.stem());
+        if (id.empty()) id = path;
+        opt.loras.push_back(LoraAdapterSpec{std::move(id), path, scale, LoraMode::folded});
     }
     if (ap.given("--layer-policy")) {
         auto saved_dir = opt.weight_overrides.quant_override_dir;
@@ -692,7 +916,40 @@ Options build_engine_options(const ArgParser& ap, const EngineFlags& f, bool def
     }
     if (ap.given("--kv-host-budget")) parse_host_budget(f.kv_host_budget, opt.tier);
     if (ap.given("--vram-budget")) opt.vram_budget_bytes = parse_vram_budget("--vram-budget", f.vram_budget);
-    if (ap.given("--moe-host-mb")) opt.moe_host_bytes = parse_moe_host("--moe-host-mb", f.moe_host_mb);
+    if (ap.given("--vram-reserve")) {
+        require_unit_suffix("--vram-reserve", f.vram_reserve, true);
+        opt.vram_reserve_bytes = parse_vram_reserve("--vram-reserve", f.vram_reserve);
+    } else if (ap.given("--vram-reserve-mib")) {
+        opt.vram_reserve_bytes = parse_vram_reserve("--vram-reserve-mib", f.vram_reserve_mib);
+    }
+    if (ap.given("--moe-host-budget")) {
+        require_unit_suffix("--moe-host-budget", f.moe_host_budget, true, true);
+        opt.moe_host_bytes = parse_moe_host("--moe-host-budget", f.moe_host_budget);
+    } else if (ap.given("--moe-host-mb")) {
+        opt.moe_host_bytes = parse_moe_host("--moe-host-mb", f.moe_host_mb);
+    }
+    if (ap.given("--spill-mode")) {
+        opt.spill_mode = parse::named("--spill-mode", f.spill_mode, k_spill_mode_names);
+    }
+    if (ap.given("--lm-head-q6")) {
+        opt.lm_head_q6 = parse_toggle_bool("--lm-head-q6", f.lm_head_q6);
+    }
+    if (ap.given("--peer-gpus")) opt.peer_gpu_ids = parse_peer_gpus("--peer-gpus", f.peer_gpus);
+    if (ap.given("--plan-reclaim")) {
+        opt.plan_reclaim_bytes.clear();
+        for (const std::string& raw : f.plan_reclaim) {
+            const std::string_view trimmed = parse::trim_ascii(raw);
+            if (const std::size_t colon = trimmed.find(':'); colon != std::string_view::npos) {
+                require_unit_suffix("--plan-reclaim", trimmed.substr(colon + 1), true);
+            }
+            opt.plan_reclaim_bytes.push_back(parse_plan_reclaim("--plan-reclaim", raw));
+        }
+    } else if (ap.given("--plan-reclaim-mib")) {
+        opt.plan_reclaim_bytes.clear();
+        for (const std::string& raw : f.plan_reclaim_mib) {
+            opt.plan_reclaim_bytes.push_back(parse_plan_reclaim("--plan-reclaim-mib", raw));
+        }
+    }
     bool kv_disk_disabled = false;
     if (ap.given("--kv-disk")) {
         const std::string v = parse::ascii_lower(f.kv_disk);
@@ -701,7 +958,7 @@ Options build_engine_options(const ArgParser& ap, const EngineFlags& f, bool def
             opt.tier.disk_dir.reset();
             opt.tier.disk_budget_bytes.reset();
         } else {
-            opt.tier.disk_dir = v == "auto" ? default_kv_disk_dir() : std::filesystem::path(f.kv_disk);
+            opt.tier.disk_dir = v == "auto" ? default_kv_disk_dir() : os::path_from_utf8(f.kv_disk);
         }
     }
     if (default_kv_disk && !kv_disk_disabled && !opt.tier.disk_dir.has_value()) {
@@ -711,98 +968,58 @@ Options build_engine_options(const ArgParser& ap, const EngineFlags& f, bool def
         if (!opt.tier.disk_dir.has_value()) {
             throw ArgError("--kv-disk-budget requires --kv-disk (or SEPPIA_KV_DISK_DIR)");
         }
+        require_unit_suffix("--kv-disk-budget", f.kv_disk_budget, false);
         opt.tier.disk_budget_bytes = parse::bytes("--kv-disk-budget", f.kv_disk_budget);
     }
     if (opt.tier.disk_dir.has_value() && !opt.tier.disk_budget_bytes.has_value()) {
         opt.tier.disk_budget_bytes = tier::k_default_disk_budget_bytes;
     }
     if (ap.given("--min-park-tokens")) opt.tier.min_park_tokens = f.min_park_tokens;
-    if (f.no_cuda_graphs) opt.use_cuda_graphs = false;
+    if (ap.given("--max-batch")) {
+        const std::string v = parse::ascii_lower(parse::trim_ascii(f.max_batch));
+        if (v == "auto") {
+            opt.max_batch_slots = 0;
+        } else {
+            opt.max_batch_slots = parse::number<int>("--max-batch", f.max_batch, v);
+            if (opt.max_batch_slots < 1 || opt.max_batch_slots > 64) {
+                parse::fail("--max-batch", f.max_batch, "expected auto or 1..64");
+            }
+        }
+    }
+    if (ap.given("--checkpoint-slots")) {
+        opt.checkpoint_slots = parse_checkpoint_slots("--checkpoint-slots", f.checkpoint_slots);
+    }
+    if (ap.given("--cache-isolation")) {
+        opt.cache_isolation =
+            parse::named("--cache-isolation", f.cache_isolation, tier::k_cache_isolation_names);
+    }
+    if (ap.given("--itl-target-ms")) {
+        if (f.itl_target_ms < 0) parse::fail("--itl-target-ms", std::to_string(f.itl_target_ms), "must be >= 0");
+        opt.itl_target_ms = f.itl_target_ms;
+    }
+    if (ap.given("--multi-slot-spec")) {
+        opt.use_multi_slot_spec = parse_toggle_bool("--multi-slot-spec", f.multi_slot_spec);
+    }
+    if (ap.given("--cuda-graphs")) {
+        opt.use_cuda_graphs = parse_toggle_bool("--cuda-graphs", f.cuda_graphs);
+    }
+    if (ap.given("--strict-fastpath")) {
+        opt.strict_fastpath = parse_toggle_bool("--strict-fastpath", f.strict_fastpath);
+    }
     if (ap.given("--device")) opt.device_index = f.device;
 
     qcache::Config qc{};
     qc.enabled = !env::flag("SEPPIA_NO_QCACHE").value_or(false);
+    if (const auto env_qc = env::flag("SEPPIA_QCACHE"); env_qc.has_value()) {
+        qc.enabled = *env_qc;
+    }
     qc.dir = qcache::default_dir();
     if (ap.given("--qcache-dir")) qc.dir = f.qcache_dir;
-    if (f.no_qcache) qc.enabled = false;
+    if (ap.given("--qcache")) qc.enabled = parse_toggle_bool("--qcache", f.qcache);
     qcache::configure(std::move(qc));
 
     validate_options(opt);
     return opt;
-}
-
-void add_flags(ArgParser& ap, ServeFlags& f) {
-    add_engine_flags(ap, f.engine);
-    ap.section("serve options");
-    ap.option("--host", "ADDR", "address to bind (default: 127.0.0.1)", &f.host);
-    ap.option("--port", "PORT", "port to listen on (default: 8003)", &f.port);
-    ap.option("--api-key", "KEY", "require this key on every /v1/* route (default: no auth)", &f.api_key);
-    ap.option("--api-key-file", "PATH", "read the key from a file, keeping it out of the process list",
-              &f.api_key_file);
-    ap.advanced_option("--max-queue", "N", "waiting requests allowed behind active job (default: 4)",
-                       &f.max_queue);
-    ap.advanced_option("--max-model-len", "N", "override API context limit", &f.max_model_len);
-    ap.option("--model-id", "NAME", "model name reported by API", &f.model_id);
-    ap.option("--log-level", "LEVEL", "TRACE, DEBUG, INFO, WARN, ERROR, OFF (default: INFO)", &f.log_level);
-    ap.advanced_flag("--no-banner", "suppress startup banner", &f.no_banner);
-    ap.flag("--hud", "live console panel instead of per-request log lines", &f.hud);
-    ap.option("--cors-origin", "ORIGIN", "CORS Access-Control-Allow-Origin (default: *, 'off' to disable)",
-              &f.cors_origin);
-    ap.option("--temperature", "F", "default sampling temperature [0, 2]", &f.temperature);
-    ap.option("--top-p", "F", "default nucleus sampling top_p (0, 1]", &f.top_p);
-    ap.option("--top-k", "N", "default top_k (0 = off)", &f.top_k);
-    ap.option("--min-p", "F", "default min_p [0, 1] (0 = off)", &f.min_p);
-    ap.option("--presence-penalty", "F", "default presence_penalty [-2, 2]", &f.presence_penalty);
-    ap.option("--frequency-penalty", "F", "default frequency_penalty [-2, 2]", &f.frequency_penalty);
-    ap.option("--repeat-penalty", "F", "default repeat_penalty (> 0, 1 = off)", &f.repeat_penalty);
-    ap.option("--repeat-last-n", "N", "default repeat_last_n (-1 = prompt+gen, 0 = all gen, >0 = window)",
-              &f.repeat_last_n);
-    ap.toggle("--structured-outputs", "on|off",
-              "enforce response_format JSON schemas via XGrammar (default: on)",
-              &f.structured_outputs_opt, "on", [](std::string_view v) { return one_of(v, {"on", "off"}); });
-    ap.alias("--no-structured-outputs", "--structured-outputs", "off");
-    ap.advanced_option("--image-max-tokens", "N", "max tokens (40x40 tiles) per single image (default: 4096)",
-                       &f.image_max_tokens);
-    ap.advanced_option("--max-images", "N", "max images per request; extras omitted with a note (default: 16)",
-                       &f.max_images);
-    ap.advanced_option("--max-image-tokens", "N",
-                       "max total image tokens across all images in a request (default: 32768)",
-                       &f.max_image_tokens);
-}
-
-void check_flags(const ArgParser& ap, const ServeFlags& f, int max_single_image_tokens) {
-    if (f.image_max_tokens < 1 || f.image_max_tokens > max_single_image_tokens || f.max_images < 0 ||
-        f.max_image_tokens < 0) {
-        throw std::invalid_argument("invalid image limits");
-    }
-    if (f.max_model_len < 0) throw std::invalid_argument("--max-model-len must be >= 0");
-    if (f.cors_origin.find_first_of(std::string_view("\r\n\0", 3)) != std::string::npos) {
-        throw std::invalid_argument("--cors-origin must not contain CR, LF, or NUL");
-    }
-    if (ap.given("--temperature")) check_range(f.temperature, 0.0, 2.0, "--temperature must be in [0, 2]");
-    if (ap.given("--top-p") && !(f.top_p > 0.0 && f.top_p <= 1.0)) {
-        throw std::invalid_argument("--top-p must be in (0, 1]");
-    }
-    if (ap.given("--top-k") && f.top_k < 0) throw std::invalid_argument("--top-k must be >= 0 (0 = off)");
-    if (ap.given("--min-p")) check_range(f.min_p, 0.0, 1.0, "--min-p must be in [0, 1]");
-    if (ap.given("--presence-penalty")) {
-        check_range(f.presence_penalty, -2.0, 2.0, "--presence-penalty must be in [-2, 2]");
-    }
-    if (ap.given("--frequency-penalty")) {
-        check_range(f.frequency_penalty, -2.0, 2.0, "--frequency-penalty must be in [-2, 2]");
-    }
-    if (ap.given("--repeat-penalty") && !(f.repeat_penalty > 0.0 && std::isfinite(f.repeat_penalty))) {
-        throw std::invalid_argument("--repeat-penalty must be > 0");
-    }
-    if (ap.given("--repeat-last-n") && f.repeat_last_n < -1) {
-        throw std::invalid_argument("--repeat-last-n must be >= -1");
-    }
-    if (f.max_queue < 0 || f.port < 0 || f.port > 65535) {
-        throw std::invalid_argument("invalid --port or --max-queue");
-    }
-    if (!one_of(parse::trim_ascii(f.structured_outputs_opt), {"on", "off"})) {
-        throw std::invalid_argument("--structured-outputs must be 'on' or 'off'");
-    }
 }
 
 void add_flags(ArgParser& ap, BenchFlags& f) {
@@ -820,6 +1037,10 @@ void add_flags(ArgParser& ap, BenchFlags& f) {
     ap.option("--runs", "N", "repetitions per prompt / window <= 32K (default: 3)", &f.runs);
     ap.option("--effort", "LEVEL", "reasoning effort (default: model default)", &f.effort);
     ap.option("--temperature", "F", "sampling temperature (default: 0.0)", &f.temperature);
+    ap.option("--concurrency", "LIST", "comma-separated concurrency levels (e.g. 1,4,8,16)", &f.concurrency);
+    ap.option("--requests", "N", "total requests per concurrency level (default: C)", &f.requests);
+    ap.flag("--mixed-prefill", "mix staggered long prefills during concurrent decode", &f.mixed_prefill);
+    ap.flag("--par-test", "verify concurrent greedy parity against C=1 reference", &f.par_test);
 }
 
 void check_flags(const BenchFlags& f) {
@@ -827,6 +1048,7 @@ void check_flags(const BenchFlags& f) {
     if (f.runs <= 0) throw std::invalid_argument("--runs must be > 0");
     if (f.repeat_long <= 0) throw std::invalid_argument("--repeat-long must be > 0");
     if (f.limit < 0) throw std::invalid_argument("--limit must be >= 0");
+    if (f.requests < 0) throw std::invalid_argument("--requests must be >= 0");
     check_range(f.temperature, 0.0, 2.0, "--temperature must be in [0, 2]");
 }
 
@@ -848,7 +1070,6 @@ void add_flags(ArgParser& ap, ValidateFlags& f) {
     ap.option("--temperature", "F", "sampling temperature for --gen-tokens (default: 0.0)", &f.temperature);
     ap.option("--json", "PATH", "write JSON report to PATH", &f.json_out);
     ap.flag("--generate", "compare full Engine::generate() greedy tokens", &f.generate_mode);
-    ap.flag("--capture-golden", "capture golden cases into --golden DIR from --prompts", &f.capture_golden);
     ap.option("--path", "N", "validate N-token greedy path against width-1 logits", &f.path_tokens);
     ap.option("--tie-margin", "X", "allowed logit gap on --path / --verify-path (default: 0.5)", &f.tie_margin);
     ap.option("--max-gap-rate", "R", "allowed gaps per 10,000 tokens above --tie-margin", &f.max_gap_rate);
@@ -856,7 +1077,7 @@ void add_flags(ArgParser& ap, ValidateFlags& f) {
     ap.option("--max-mean-kl", "X", "mean KL limit (default: 0.01)", &f.max_mean_kl);
     ap.option("--min-top1", "F", "minimum top-1 agreement (default: 0.95)", &f.min_top1);
     ap.exclusive({"--record-logits", "--compare-logits", "--verify-path", "--gen-tokens", "--generate",
-                  "--path", "--capture-golden"});
+                  "--path"});
 }
 
 void check_flags(const ArgParser& ap, const ValidateFlags& f) {
