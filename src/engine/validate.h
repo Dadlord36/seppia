@@ -13,6 +13,16 @@ class ModelRuntime;
 
 namespace seppia::validate {
 
+struct StageMetrics {
+    double kl = 0.0;
+    double max_diff = 0.0;
+    double rmse = 0.0;
+    double cosine = 0.0;
+    bool top1 = false;
+};
+
+StageMetrics compare_full_logits(std::span<const float> ref, std::span<const float> cand);
+
 struct BatchVerifyRow {
     int slot = 0;
     int round = 0;

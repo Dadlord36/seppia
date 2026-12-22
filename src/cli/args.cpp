@@ -1070,6 +1070,7 @@ void add_flags(ArgParser& ap, ValidateFlags& f) {
     ap.option("--temperature", "F", "sampling temperature for --gen-tokens (default: 0.0)", &f.temperature);
     ap.option("--json", "PATH", "write JSON report to PATH", &f.json_out);
     ap.flag("--generate", "compare full Engine::generate() greedy tokens", &f.generate_mode);
+    ap.flag("--capture-golden", "capture golden cases into --golden DIR from --prompts", &f.capture_golden);
     ap.option("--path", "N", "validate N-token greedy path against width-1 logits", &f.path_tokens);
     ap.option("--tie-margin", "X", "allowed logit gap on --path / --verify-path (default: 0.5)", &f.tie_margin);
     ap.option("--max-gap-rate", "R", "allowed gaps per 10,000 tokens above --tie-margin", &f.max_gap_rate);
