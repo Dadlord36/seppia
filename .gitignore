@@ -20,6 +20,8 @@ results/*/*.log
 /nemochonk_gpu.status.txt
 /nemochonk_logits.bin
 /nemochonk_smoke.json
+/nemochonk_profile_*.json
+/nemochonk_nsys*
 /serve_*
 /nsys*
 /routes_*.bin

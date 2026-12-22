@@ -1,0 +1,24 @@
+{
+  "chat": {
+    "decode_tok_s": 10.237661460718313,
+    "runs": [
+      10.237661460718313
+    ],
+    "spec": {
+      "rounds": 8,
+      "accepted_tokens": 0,
+      "tokens_per_verify": 1.0
+    }
+  },
+  "code": {
+    "decode_tok_s": 16.578131549842155,
+    "runs": [
+      16.578131549842155
+    ],
+    "spec": {
+      "rounds": 8,
+      "accepted_tokens": 0,
+      "tokens_per_verify": 1.0
+    }
+  }
+}

@@ -19,21 +19,32 @@ if not exist "%SEPPIA%" goto :missing_seppia
 if not exist "%MODEL%" goto :missing_model
 if not exist "%PROMPTS%" goto :missing_prompts
 
+set "KERNEL_TEST=%~dp0build\sm89-msvc\Debug\test_kernels_nemochonk.exe"
+if not exist "%KERNEL_TEST%" set "KERNEL_TEST=%~dp0build\sm89\Debug\test_kernels_nemochonk.exe"
+if not exist "%KERNEL_TEST%" set "KERNEL_TEST=%~dp0build\sm89\test_kernels_nemochonk.exe"
+if not exist "%KERNEL_TEST%" goto :missing_kernel_test
+
+set "STEP=kernel_oracle"
+>>"%LOG%" echo [1/4] Packed-codec kernel oracle
+"%KERNEL_TEST%" >>"%LOG%" 2>&1
+set "RC=%ERRORLEVEL%"
+if not "%RC%"=="0" goto :error
+
 set "STEP=generation"
->>"%LOG%" echo [1/3] Native greedy generation
-"%SEPPIA%" nemo-chonk "%MODEL%" --prompt "Hello" --tokens %TOKENS% --ctx %CTX% >>"%LOG%" 2>&1
+>>"%LOG%" echo [2/4] Native greedy generation
+"%SEPPIA%" nemo-chonk "%MODEL%" --prompt "Hello" --tokens %TOKENS% --ctx %CTX% --profile-json "%~dp0nemochonk_profile_cli.json" >>"%LOG%" 2>&1
 set "RC=%ERRORLEVEL%"
 if not "%RC%"=="0" goto :error
 
 set "STEP=logits"
->>"%LOG%" echo [2/3] Recording full-vocabulary native logits
-"%SEPPIA%" validate "%MODEL%" --record-logits "%~dp0nemochonk_logits.bin" --prompts "%PROMPTS%" --decode-steps 2 --ctx %CTX% >>"%LOG%" 2>&1
+>>"%LOG%" echo [3/4] Recording full-vocabulary native logits
+"%SEPPIA%" validate "%MODEL%" --record-logits "%~dp0nemochonk_logits.bin" --prompts "%PROMPTS%" --decode-steps 2 --ctx %CTX% --profile-json "%~dp0nemochonk_profile_validate.json" >>"%LOG%" 2>&1
 set "RC=%ERRORLEVEL%"
 if not "%RC%"=="0" goto :error
 
 set "STEP=benchmark"
->>"%LOG%" echo [3/3] Native smoke throughput benchmark
-"%SEPPIA%" bench "%MODEL%" --suite smoke --tokens %TOKENS% --runs 1 --ctx %CTX% --drafter none --no-vision --temperature 0 --json "%~dp0nemochonk_smoke.json" >>"%LOG%" 2>&1
+>>"%LOG%" echo [4/4] Native smoke throughput benchmark
+"%SEPPIA%" bench "%MODEL%" --suite smoke --tokens %TOKENS% --runs 1 --ctx %CTX% --drafter none --no-vision --temperature 0 --json "%~dp0nemochonk_smoke.json" --profile-json "%~dp0nemochonk_profile_bench.json" >>"%LOG%" 2>&1
 set "RC=%ERRORLEVEL%"
 if not "%RC%"=="0" goto :error
 
@@ -42,7 +53,14 @@ set "RC=0"
 >>"%LOG%" echo Native GPU validation completed.
 >>"%LOG%" echo Logits: %~dp0nemochonk_logits.bin
 >>"%LOG%" echo Benchmark: %~dp0nemochonk_smoke.json
+>>"%LOG%" echo Profiles: %~dp0nemochonk_profile_cli.json %~dp0nemochonk_profile_validate.json %~dp0nemochonk_profile_bench.json
 >>"%LOG%" echo Log: "%LOG%"
+goto :finish
+
+:missing_kernel_test
+set "STEP=setup"
+set "RC=1"
+>>"%LOG%" echo kernel oracle executable not found: "%KERNEL_TEST%"
 goto :finish
 
 :missing_seppia

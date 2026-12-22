@@ -4,6 +4,7 @@
 #include "models/common/registry.h"
 
 #include <algorithm>
+#include <chrono>
 #include <stdexcept>
 #include <string>
 #include <utility>
@@ -38,13 +39,17 @@ NemoChonkRuntime::NemoChonkRuntime(const RuntimeConfig& cfg, edit::Plan edit_pla
       model_(cfg.model.hidden > 0 ? cfg.model : ModelConfig::nemochonk_nano_95b_a7b()),
       edit_plan_(std::move(edit_plan)),
       policy_(cfg.policy),
-      engine_(cfg.model_path, initial_context(cfg, edit_plan_)) {}
+      engine_(cfg.model_path, initial_context(cfg, edit_plan_), cfg.profile_json) {}
 
 void NemoChonkRuntime::bind_drafter(draft::Drafter* drafter) {
     if (drafter != nullptr) throw std::invalid_argument("nemochonk: drafters are not supported");
 }
 
 void NemoChonkRuntime::finalize_ctx_and_graphs(int fitted_ctx_tokens) {
+    const int cap_tokens = cfg_.cap_ctx_tokens > 0 ? cfg_.cap_ctx_tokens : engine_.max_ctx_tokens();
+    if (fitted_ctx_tokens <= 0 || fitted_ctx_tokens > cap_tokens) {
+        throw std::invalid_argument("nemochonk: fitted context exceeds the configured cap");
+    }
     engine_.reset_context(fitted_ctx_tokens);
     pending_tokens_.clear();
     pending_position_ = 0;
@@ -80,7 +85,9 @@ const float* NemoChonkRuntime::decode_logits(int32_t token, int position) {
     if (position != engine_.position()) {
         throw std::invalid_argument("nemochonk: decode position does not match runtime state");
     }
+    const auto profile_start = std::chrono::steady_clock::now();
     engine_.forward_token(token);
+    engine_.record_request(0, 1, 0.0, std::chrono::duration<double>(std::chrono::steady_clock::now() - profile_start).count());
     return engine_.logits_dev();
 }
 
@@ -96,6 +103,7 @@ PrefillResult NemoChonkRuntime::prefill(const PrefillRequest& req, draft::Drafte
         throw std::invalid_argument("nemochonk: prefill exceeds max_ctx_tokens");
     }
 
+    const auto profile_start = std::chrono::steady_clock::now();
     int done = 0;
     while (done < total) {
         if (req.cancel.is_requested()) return PrefillResult{nullptr, done, true};
@@ -103,6 +111,9 @@ PrefillResult NemoChonkRuntime::prefill(const PrefillRequest& req, draft::Drafte
         ++done;
         if (req.on_progress) req.on_progress(done);
     }
+    engine_.record_request(req.tokens.size(), 0,
+                           std::chrono::duration<double>(std::chrono::steady_clock::now() - profile_start).count(),
+                           0.0);
     return PrefillResult{engine_.logits_dev(), done, false};
 }
 
@@ -132,6 +143,7 @@ SpecStats NemoChonkRuntime::run_plain_decode(
         return stats;
     }
 
+    const auto profile_start = std::chrono::steady_clock::now();
     seppia::kernels::head::SamplingParams params;
     params.temperature = sampling.temperature;
     params.top_k = sampling.top_k.value_or(0);
@@ -180,6 +192,9 @@ SpecStats NemoChonkRuntime::run_plain_decode(
         engine_.forward_token(token);
         ++pos;
     }
+    const std::uint64_t decode_tokens = stats.generated_tokens > 0 ? stats.generated_tokens - 1 : 0;
+    engine_.record_request(0, decode_tokens, 0.0,
+                           std::chrono::duration<double>(std::chrono::steady_clock::now() - profile_start).count());
     return stats;
 }
 
@@ -200,6 +215,7 @@ void NemoChonkRuntime::copy_logits_to_host(const float* logits_dev, std::span<fl
     CUDA_CHECK(cudaMemcpyAsync(out_host.data(), logits_dev,
                                static_cast<std::size_t>(vocab_size()) * sizeof(float),
                                cudaMemcpyDeviceToHost, engine_.stream()));
+    engine_.record_transfer(TransferKind::d2h, static_cast<std::size_t>(vocab_size()) * sizeof(float));
     cuda::sync_download(engine_.stream());
 }
 

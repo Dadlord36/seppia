@@ -97,14 +97,23 @@ struct State {
 State& state();
 
 struct Range {
+    explicit Range(const char* name, bool active = true) noexcept : active_(active) {
 #ifdef SEPPIA_HAS_NVTX
-    explicit Range(const char* name) noexcept { nvtxRangePushA(name); }
-    ~Range() noexcept { nvtxRangePop(); }
+        if (active_) nvtxRangePushA(name);
 #else
-    explicit Range(const char*) noexcept {}
+        (void)name;
 #endif
+    }
+    ~Range() noexcept {
+#ifdef SEPPIA_HAS_NVTX
+        if (active_) nvtxRangePop();
+#endif
+    }
     Range(const Range&) = delete;
     Range& operator=(const Range&) = delete;
+
+  private:
+    bool active_ = true;
 };
 
 }  // namespace seppia::perf

@@ -449,6 +449,8 @@ std::filesystem::path default_kv_disk_dir() {
 void add_engine_flags(ArgParser& ap, EngineFlags& f) {
     ap.positional("MODEL", "model checkpoint directory (Safetensors) or .gguf file", &f.model, false);
     ap.section("engine options");
+    ap.option("--profile-json", "PATH", "write detailed NemoChonk profiling JSON (NemoChonk only)",
+              &f.profile_json);
     ap.option("--quant", "COMP=FMT[,...]",
               "quantization spec (repeatable):\n"
               "                        dense={bf16,fp8,int8,int4}\n"
@@ -558,6 +560,7 @@ Options build_engine_options(const ArgParser& ap, const EngineFlags& f, bool def
     Options opt = options_from_env();
 
     if (!f.model.empty()) opt.model_path = f.model;
+    if (ap.given("--profile-json")) opt.profile_json = f.profile_json;
     if (ap.given("--profile")) {
         opt.preset = parse::named("--profile", f.profile, gpu::k_preset_names);
     }

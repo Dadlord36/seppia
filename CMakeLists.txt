@@ -242,6 +242,7 @@ seppia_static_library(seppia_model_nemochonk_host
   src/models/nemochonk/codec.cpp
   src/models/nemochonk/loader.cpp
   src/models/nemochonk/probe.cpp
+  src/models/nemochonk/profiler.cpp
   src/models/nemochonk/prompt_format.cpp
   src/models/nemochonk/topology.cpp
 )
@@ -682,6 +683,7 @@ if(SEPPIA_BUILD_TESTS)
   seppia_add_test(cpu models_lora tests/cpu/models_lora.cpp seppia_lora_host)
   seppia_add_test(cpu models_qwen4 tests/cpu/models_qwen4.cpp seppia_model_qwen4_host seppia_models_common_host seppia_gpu_host)
   seppia_add_test(cpu model_nemochonk tests/cpu/model_nemochonk.cpp seppia_model_nemochonk_host seppia_strata_host)
+  seppia_add_test(cpu nemochonk_profiler tests/cpu/nemochonk_profiler.cpp seppia_model_nemochonk_host nlohmann_json::nlohmann_json)
   seppia_add_test(cpu qwen4_mtp_window tests/cpu/qwen4_mtp_window.cpp seppia_core_host)
   if(SEPPIA_ENABLE_CUDA)
     seppia_add_test(cpu models_dflash2 tests/cpu/models_dflash2.cpp seppia_models_common)
@@ -725,6 +727,7 @@ if(SEPPIA_BUILD_TESTS)
     seppia_add_test(l0 kernels_moe_experts tests/l0/kernels_moe_experts.cpp seppia_kernels_moe seppia_gpu_cuda seppia_models_common_host)
     seppia_add_test(l0 kernels_moe_lora tests/l0/kernels_moe_lora.cpp seppia_nn seppia_kernels_moe seppia_gpu_cuda)
     seppia_add_test(l0 kernels_moe_cache tests/l0/kernels_moe_cache.cpp seppia_kernels_moe seppia_gpu_cuda)
+    seppia_add_test(l0 kernels_nemochonk tests/l0/kernels_nemochonk.cpp seppia_model_nemochonk seppia_gpu_cuda)
     seppia_add_test(l0 kernels_attn_decode tests/l0/kernels_attn_decode.cpp seppia_kernels_attn seppia_gpu_cuda)
     seppia_add_test(l0 kernels_attn_lb tests/l0/kernels_attn_lb.cpp seppia_kernels_attn seppia_gpu_cuda)
     seppia_add_test(l0 kernels_attn_seal tests/l0/kernels_attn_seal.cpp seppia_kernels_attn seppia_gpu_cuda)

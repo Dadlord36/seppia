@@ -4,6 +4,7 @@
 #include "models/nemochonk/codec.h"
 
 #include <cstdint>
+#include <optional>
 #include <span>
 #include <vector>
 
@@ -28,5 +29,6 @@ TensorView load_tensor(const strata::TensorInfo& descriptor);
 std::vector<TensorView> load_trunk(const strata::File& file);
 ExpertView load_expert(const strata::ExpertInfo& descriptor);
 std::vector<ExpertView> load_experts(const strata::File& file);
+std::optional<std::vector<float>> load_routing_prior(const strata::File& file);
 
 }  // namespace seppia::models::nemochonk

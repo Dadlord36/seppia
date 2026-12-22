@@ -33,7 +33,8 @@ class NemoChonkRuntime final : public ModelRuntime {
     draft::SharedWeights shared_drafter_weights() const noexcept override { return {}; }
     void bind_drafter(draft::Drafter* drafter) override;
     std::size_t finalize_reserve_bytes() const noexcept override {
-        return engine_.weight_reserve_bytes();
+        const int cap_tokens = cfg_.cap_ctx_tokens > 0 ? cfg_.cap_ctx_tokens : engine_.max_ctx_tokens();
+        return engine_.context_growth_reserve_bytes(cap_tokens);
     }
     void finalize_ctx_and_graphs(int fitted_ctx_tokens) override;
     void reset_state() override;

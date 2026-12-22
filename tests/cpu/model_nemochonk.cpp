@@ -196,6 +196,7 @@ void test_loader() {
     const auto experts = load_experts(file);
     SEPPIA_TEST_EQ(experts.size(), std::size_t{2});
     SEPPIA_TEST_CHECK(experts[0].w1 == Codec::f32 && experts[0].w2 == Codec::f32);
+    SEPPIA_TEST_CHECK(!load_routing_prior(file).has_value());
 }
 
 void test_real_golden(const char* path) {
@@ -204,6 +205,9 @@ void test_real_golden(const char* path) {
     SEPPIA_TEST_EQ(load_trunk(file).size(), std::size_t{805});
     const auto experts = load_experts(file);
     SEPPIA_TEST_EQ(experts.size(), std::size_t{14336});
+    const auto prior = load_routing_prior(file);
+    SEPPIA_TEST_CHECK(prior.has_value());
+    SEPPIA_TEST_EQ(prior->size(), experts.size());
     for (const ExpertView& view : experts) {
         const strata::ExpertInfo& descriptor = *view.descriptor;
         const auto w1_bytes = encoded_bytes(4096, 768, view.w1);

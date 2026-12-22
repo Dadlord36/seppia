@@ -37,6 +37,7 @@ models::RuntimeConfig make_runtime_config(const ResolvedOptions& resolved, const
                                          bool allow_pruned_unembed, bool enable_spec) {
     models::RuntimeConfig cfg{};
     cfg.model_path = resolved.options.model_path;
+    cfg.profile_json = resolved.options.profile_json;
     cfg.vision_path = resolved.options.vision_path;
     cfg.ple_path = resolved.options.ple_path;
     cfg.loras = resolved.options.loras;

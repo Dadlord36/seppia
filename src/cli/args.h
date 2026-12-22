@@ -116,6 +116,7 @@ class ArgParser {
 
 struct EngineFlags {
     std::string model;
+    std::string profile_json;
     std::string profile = "auto";
     std::vector<std::string> quant;
     std::string ctx;
