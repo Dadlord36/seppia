@@ -1020,6 +1020,20 @@ std::unique_ptr<LoadedWeights> load_weights(const RuntimeConfig& cfg, const Sche
         lora::verify_all_applied(stack, lora::Apply::fold, applied, "deepseek::load_weights");
     }
 
+    out->resolved_policy = model::resolve_loaded_policy(
+        cfg.policy, out->layers.size(), out->embed.format, out->lm_head.format, false,
+        [&](std::size_t i) {
+            const LayerWeights& lw = out->layers[i];
+            model::ResolvedLayerFormats f{};
+            if (lw.wq_a.data != nullptr) f.wproj = lw.wq_a.format;
+            if (lw.wo_b.data != nullptr) f.wo = lw.wo_b.format;
+            if (lw.experts.w13 != nullptr || lw.experts_offloaded) {
+                f.w13 = lw.experts.w13_format;
+                f.w2 = lw.experts.w2_format;
+            }
+            return f;
+        });
+
     cuda::sync_setup(stream);
     return out;
 }
