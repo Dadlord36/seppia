@@ -66,6 +66,9 @@ inline void fill_gqa_kv_footprints(const ModelConfig& cfg, gpu::ModelFootprint& 
     if (cfg.max_position_embeddings > 0 && fp.max_position_embeddings == 0) {
         fp.max_position_embeddings = cfg.max_position_embeddings;
     }
+    if (cfg.context_length > 0 && fp.max_position_embeddings == 0) {
+        fp.max_position_embeddings = cfg.context_length;
+    }
     for (std::size_t i = 0; i < kv::k_format_count; ++i) {
         const auto fmt = static_cast<kv::Format>(i);
         fp.kv_fallback[i] = default_fmt;
@@ -100,6 +103,9 @@ inline void fill_mla_kv_footprints(const ModelConfig& cfg, gpu::ModelFootprint& 
     fp.default_kv_format = default_fmt;
     if (cfg.max_position_embeddings > 0 && fp.max_position_embeddings == 0) {
         fp.max_position_embeddings = cfg.max_position_embeddings;
+    }
+    if (cfg.context_length > 0 && fp.max_position_embeddings == 0) {
+        fp.max_position_embeddings = cfg.context_length;
     }
     for (std::size_t i = 0; i < kv::k_format_count; ++i) {
         const auto fmt = static_cast<kv::Format>(i);

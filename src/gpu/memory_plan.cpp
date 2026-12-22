@@ -872,8 +872,8 @@ MemoryPlan plan_memory(std::span<const DeviceSnapshot> devices, const HostSnapsh
                        const ModelFootprint& fp, const PlanRequest& raw_req) {
     PlanRequest req = raw_req;
     if (!fp.supports_kv_grow) req.kv_grow = false;
-    if (req.ctx.mode == CtxMode::auto_fit && !req.kv_pool_tokens.has_value() &&
-        fp.max_position_embeddings > 0 && req.ctx.tokens > fp.max_position_embeddings) {
+    if (!req.kv_pool_tokens.has_value() && fp.max_position_embeddings > 0 &&
+        req.ctx.tokens > fp.max_position_embeddings) {
         req.ctx.tokens = fp.max_position_embeddings;
     }
 

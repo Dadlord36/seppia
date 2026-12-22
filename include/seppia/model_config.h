@@ -89,6 +89,7 @@ struct ModelConfig {
     RouterScore router_score = RouterScore::softmax;
     bool has_vision = false;
     bool has_mtp = false;
+    int context_length = 0;
     int kv_lora_rank = 0;
     int qk_rope_head_dim = 0;
     int mla_page_tokens = 0;
@@ -196,6 +197,7 @@ struct ModelConfig {
             .rope_kind = RopeKind::neox,
             .has_vision = true,
             .has_mtp = true,
+            .context_length = 1048576,
             .max_mtp_depth = 3,
         };
     }
