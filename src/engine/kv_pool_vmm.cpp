@@ -44,7 +44,7 @@ int KvPool::highest_live_page_id() const {
     return highest_live_page_id_locked();
 }
 
-bool KvPool::needs_eviction_park(int extra_pages) const {
+bool KvPool::needs_eviction_park(int extra_pages, bool allow_active_pinned) const {
     std::lock_guard lock(mu_);
     if (extra_pages <= free_page_count_ || cached_unpinned_page_count_ <= 0) return false;
     if (cfg_.branch_mode != models::BranchMode::checkpointed) return true;
@@ -57,13 +57,22 @@ bool KvPool::needs_eviction_park(int extra_pages) const {
         }
     };
     int ckpt_unpinned = 0;
+    bool has_evictable_ckpt = true;
     if (kv::is_sealed(cfg_.kv_format)) {
+        bool has_unpinned_ckpt = false;
+        bool has_pinned_ckpt = false;
         for (int32_t c = 0; c < cfg_.checkpoint_slots; ++c) {
             const SealCheckpoint& ckpt = seal_checkpoints_[static_cast<std::size_t>(c)];
             if (!ckpt.is_alive) continue;
+            if (is_checkpoint_pinned_by_active_slot_locked(c)) {
+                has_pinned_ckpt = true;
+            } else {
+                has_unpinned_ckpt = true;
+            }
             ckpt_unpinned += static_cast<int>(ckpt.tail_pages.size());
             mark_ancestors(ckpt.sealed_node_id);
         }
+        has_evictable_ckpt = has_unpinned_ckpt || (allow_active_pinned && has_pinned_ckpt);
     } else {
         for (int32_t c = 0; c < cfg_.checkpoint_slots; ++c) {
             const int32_t owner_id = checkpoint_owner_node_[static_cast<std::size_t>(c)];
@@ -82,7 +91,7 @@ bool KvPool::needs_eviction_park(int extra_pages) const {
         }
     }
     const int non_ckpt_evictable = std::max(0, cached_unpinned_page_count_ - ckpt_unpinned);
-    return (free_page_count_ + non_ckpt_evictable) < extra_pages;
+    return has_evictable_ckpt && (free_page_count_ + non_ckpt_evictable) < extra_pages;
 }
 
 int KvPool::evict_cached_above(int page_limit) {
@@ -156,6 +165,15 @@ int KvPool::shrink_mapped(int desired_mapped_pages) {
 
 KvPoolStats KvPool::stats() const {
     std::lock_guard lock(mu_);
+    int active_pinned_ckpt_pages = 0;
+    if (kv::is_sealed(cfg_.kv_format)) {
+        for (int32_t c = 0; c < cfg_.checkpoint_slots; ++c) {
+            const SealCheckpoint& ckpt = seal_checkpoints_[static_cast<std::size_t>(c)];
+            if (ckpt.is_alive && is_checkpoint_pinned_by_active_slot_locked(c)) {
+                active_pinned_ckpt_pages += static_cast<int>(ckpt.tail_pages.size());
+            }
+        }
+    }
     return KvPoolStats{
         cfg_.reserved_max_pages,
         mapped_pages_,
@@ -172,6 +190,7 @@ KvPoolStats KvPool::stats() const {
         prefix_query_tokens_,
         evictions_,
         preemptions_,
+        active_pinned_ckpt_pages,
     };
 }
 

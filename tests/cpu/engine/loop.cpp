@@ -12,6 +12,7 @@
 #include <chrono>
 #include <cstdint>
 #include <cstring>
+#include <future>
 #include <memory>
 #include <mutex>
 #include <stdexcept>
@@ -4921,6 +4922,297 @@ void test_plan_pool_kv_grow_batch_slots_and_solo_checkpoints() {
     }
 }
 
+void test_loop_seal_elastic_vmm_no_prompt_end_ckpt_self_evict_or_park() {
+    std::vector<int32_t> prompt1(9225);
+    for (std::size_t i = 0; i < prompt1.size(); ++i) {
+        prompt1[i] = 1000 + static_cast<int32_t>(i % 7000);
+    }
+
+    auto make_solo_spec_hook_handler = [](int max_verify_cap) {
+        return [max_verify_cap](const float*, int start_pos, int max_new_tokens, const Sampling&,
+                                std::span<const int32_t>, draft::Drafter&,
+                                const std::function<bool(std::span<const int32_t>)>& on_tokens,
+                                CancelToken, std::span<const int32_t>,
+                                const models::SpecRoundHook* hook) -> models::SpecStats {
+            SEPPIA_TEST_CHECK(hook != nullptr);
+            models::SpecStats st{};
+            int pos = start_pos;
+            const int32_t first_tok = 500;
+            if (!on_tokens(std::span<const int32_t>(&first_tok, 1))) {
+                st.finish = FinishReason::cancelled;
+                return st;
+            }
+            st.generated_tokens = 1;
+            ++pos;
+            while (st.generated_tokens < max_new_tokens) {
+                const int rem = max_new_tokens - st.generated_tokens;
+                const int max_verify = std::min(max_verify_cap, rem);
+                if (hook->before_round && !hook->before_round(pos, max_verify)) {
+                    st.finish = FinishReason::ctx_limit;
+                    return st;
+                }
+                const int32_t tok = 500 + (st.generated_tokens % 100);
+                const auto span = std::span<const int32_t>(&tok, 1);
+                if (!on_tokens(span)) {
+                    st.finish = FinishReason::cancelled;
+                    return st;
+                }
+                ++pos;
+                ++st.generated_tokens;
+                if (hook->after_round && !hook->after_round(pos, span)) break;
+            }
+            st.finish = FinishReason::length;
+            return st;
+        };
+    };
+
+    {
+        const models::BatchSpec spec{.branch_mode = models::BranchMode::checkpointed,
+                                     .page_tokens = 16,
+                                     .min_prefix_align_tokens = 16,
+                                     .max_slots = 1,
+                                     .recommended_max_slots = 1,
+                                     .max_kv_pages = 2048,
+                                     .mapped_kv_pages = 64,
+                                     .checkpoint_slots = 1,
+                                     .max_neural_spec_slots = 1,
+                                     .max_spec_verify_rows = 9};
+        FakeBatchRuntime runtime(spec, 16384);
+        runtime.kv_format_override = kv::Format::seal2;
+        runtime.supports_paged_solo_spec_override = true;
+        runtime.init_batch_pool({1, 2048, 64, 1, 9});
+        runtime.on_run_spec_decode = make_solo_spec_hook_handler(9);
+
+        PolicyTestDrafter drafter(8);
+        drafter.init_slots(1, 0, nullptr);
+        runtime.bind_drafter(&drafter);
+
+        FakeHostRamStore store;
+        int park_calls = 0;
+        engine::LoopHostOps ops{};
+        ops.park_pages = [&](const tier::Entry& entry, std::span<const int32_t> pids,
+                             std::optional<models::SlotRef>, uint64_t prot, uint64_t& out_id) {
+            ++park_calls;
+            std::vector<std::byte> blob(pids.size() * 16u, std::byte{0x5A});
+            const auto id = store.park_bytes(entry, blob, prot);
+            if (!id.has_value()) return false;
+            out_id = *id;
+            return true;
+        };
+
+        const engine::LoopConfig cfg{.prefill_chunk_tokens = 4096, .min_park_tokens = 256};
+        engine::Loop loop(runtime, &drafter, &store, cfg, std::move(ops));
+
+        const GenerateStats st1 = loop.generate(
+            Prompt{.ids = prompt1}, 320, Sampling{.temperature = 0.0f}, {},
+            [](std::span<const int32_t>) { return true; });
+        SEPPIA_TEST_EQ(runtime.solo_spec_calls, 1);
+        SEPPIA_TEST_EQ(st1.generated_tokens, 320);
+        SEPPIA_TEST_EQ(st1.finish, FinishReason::length);
+        SEPPIA_TEST_EQ(park_calls, 0);
+        SEPPIA_TEST_EQ(loop.kv_pool().stats().checkpoint_slots_used, 1);
+        SEPPIA_TEST_EQ(loop.kv_pool().find_checkpoint_slot(
+                           std::span<const int32_t>(prompt1.data(), 9216), {}, 0),
+                       0);
+        loop.kv_pool().verify_invariants();
+
+        std::vector<int32_t> prompt2(prompt1.begin(), prompt1.begin() + 9216);
+        for (int i = 0; i < 24; ++i) prompt2.push_back(9000 + i);
+        const GenerateStats st2 = loop.generate(
+            Prompt{.ids = prompt2}, 16, Sampling{.temperature = 0.0f}, {},
+            [](std::span<const int32_t>) { return true; });
+        SEPPIA_TEST_EQ(st2.reuse, ReuseMode::checkpoint);
+        SEPPIA_TEST_EQ(st2.reused_tokens, 9216);
+        loop.kv_pool().verify_invariants();
+    }
+
+    {
+        const models::BatchSpec spec{.branch_mode = models::BranchMode::checkpointed,
+                                     .page_tokens = 16,
+                                     .min_prefix_align_tokens = 16,
+                                     .max_slots = 1,
+                                     .recommended_max_slots = 1,
+                                     .max_kv_pages = 600,
+                                     .mapped_kv_pages = 600,
+                                     .checkpoint_slots = 1,
+                                     .max_neural_spec_slots = 1,
+                                     .max_spec_verify_rows = 9};
+        FakeBatchRuntime runtime(spec, 16384);
+        runtime.kv_format_override = kv::Format::seal2;
+        runtime.supports_paged_solo_spec_override = true;
+        runtime.init_batch_pool({1, 600, 600, 1, 9});
+        runtime.on_run_spec_decode = make_solo_spec_hook_handler(9);
+
+        PolicyTestDrafter drafter(8);
+        drafter.init_slots(1, 0, nullptr);
+        runtime.bind_drafter(&drafter);
+
+        FakeHostRamStore store;
+        int park_calls = 0;
+        engine::LoopHostOps ops{};
+        ops.park_pages = [&](const tier::Entry& entry, std::span<const int32_t> pids,
+                             std::optional<models::SlotRef>, uint64_t prot, uint64_t& out_id) {
+            ++park_calls;
+            std::vector<std::byte> blob(pids.size() * 16u, std::byte{0x5A});
+            const auto id = store.park_bytes(entry, blob, prot);
+            if (!id.has_value()) return false;
+            out_id = *id;
+            return true;
+        };
+
+        const engine::LoopConfig cfg{.prefill_chunk_tokens = 4096, .min_park_tokens = 256};
+        engine::Loop loop(runtime, &drafter, &store, cfg, std::move(ops));
+
+        const GenerateStats st = loop.generate(
+            Prompt{.ids = prompt1}, 360, Sampling{.temperature = 0.0f}, {},
+            [](std::span<const int32_t>) { return true; });
+        SEPPIA_TEST_EQ(st.generated_tokens, 360);
+        SEPPIA_TEST_EQ(st.finish, FinishReason::length);
+        SEPPIA_TEST_CHECK(park_calls >= 1);
+        loop.kv_pool().verify_invariants();
+    }
+
+    {
+        const models::BatchSpec spec{.branch_mode = models::BranchMode::checkpointed,
+                                     .page_tokens = 16,
+                                     .min_prefix_align_tokens = 16,
+                                     .max_slots = 1,
+                                     .recommended_max_slots = 1,
+                                     .max_kv_pages = 2048,
+                                     .mapped_kv_pages = 600,
+                                     .checkpoint_slots = 1,
+                                     .max_neural_spec_slots = 1,
+                                     .max_spec_verify_rows = 9};
+        FakeBatchRuntime runtime(spec, 16384);
+        runtime.kv_format_override = kv::Format::seal2;
+        runtime.supports_paged_solo_spec_override = true;
+        runtime.init_batch_pool({1, 2048, 600, 1, 9});
+        runtime.grow_kv_pages_cap = 600;
+        runtime.on_run_spec_decode = make_solo_spec_hook_handler(9);
+
+        PolicyTestDrafter drafter(8);
+        drafter.init_slots(1, 0, nullptr);
+        runtime.bind_drafter(&drafter);
+
+        FakeHostRamStore store;
+        int park_calls = 0;
+        engine::LoopHostOps ops{};
+        ops.park_pages = [&](const tier::Entry& entry, std::span<const int32_t> pids,
+                             std::optional<models::SlotRef>, uint64_t prot, uint64_t& out_id) {
+            ++park_calls;
+            std::vector<std::byte> blob(pids.size() * 16u, std::byte{0x5A});
+            const auto id = store.park_bytes(entry, blob, prot);
+            if (!id.has_value()) return false;
+            out_id = *id;
+            return true;
+        };
+
+        const engine::LoopConfig cfg{.prefill_chunk_tokens = 4096, .min_park_tokens = 256};
+        engine::Loop loop(runtime, &drafter, &store, cfg, std::move(ops));
+
+        const GenerateStats st = loop.generate(
+            Prompt{.ids = prompt1}, 360, Sampling{.temperature = 0.0f}, {},
+            [](std::span<const int32_t>) { return true; });
+        SEPPIA_TEST_CHECK(loop.kv_pool().stats().mapped_pages <
+                          loop.kv_pool().stats().reserved_max_pages);
+        SEPPIA_TEST_EQ(st.generated_tokens, 360);
+        SEPPIA_TEST_EQ(st.finish, FinishReason::length);
+        SEPPIA_TEST_CHECK(park_calls >= 1);
+        loop.kv_pool().verify_invariants();
+    }
+
+    {
+        std::vector<int32_t> slot0_prompt(9225);
+        for (std::size_t i = 0; i < slot0_prompt.size(); ++i) {
+            slot0_prompt[i] = 2000 + static_cast<int32_t>(i % 7000);
+        }
+        const models::BatchSpec spec{.branch_mode = models::BranchMode::checkpointed,
+                                     .page_tokens = 16,
+                                     .min_prefix_align_tokens = 16,
+                                     .max_slots = 2,
+                                     .recommended_max_slots = 2,
+                                     .max_kv_pages = 2048,
+                                     .mapped_kv_pages = 604,
+                                     .checkpoint_slots = 2,
+                                     .max_neural_spec_slots = 0,
+                                     .max_spec_verify_rows = 0};
+        FakeBatchRuntime runtime(spec, 16384);
+        runtime.kv_format_override = kv::Format::seal2;
+        runtime.init_batch_pool({2, 2048, 604, 2, 0});
+
+        std::atomic<bool> slot0_in_decode{false};
+        std::atomic<bool> req2_submitted{false};
+        std::atomic<int> seen_max_active{0};
+        std::atomic<int> mapped_before_req2{0};
+        runtime.on_step_batch = [&](const models::BatchRequest& req) {
+            const int n = static_cast<int>(req.slots.size());
+            int prev = seen_max_active.load(std::memory_order_relaxed);
+            while (n > prev && !seen_max_active.compare_exchange_weak(prev, n)) {
+            }
+            if (!slot0_in_decode.exchange(true, std::memory_order_release)) {
+                const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+                while (!req2_submitted.load(std::memory_order_acquire) &&
+                       std::chrono::steady_clock::now() < deadline) {
+                    std::this_thread::yield();
+                }
+                std::this_thread::sleep_for(std::chrono::milliseconds(25));
+            } else if (n < 2) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            }
+        };
+
+        const engine::LoopConfig cfg{.prefill_chunk_tokens = 4096, .min_park_tokens = 256};
+        engine::Loop loop(runtime, nullptr, nullptr, cfg);
+
+        std::future<GenerateStats> f1 = std::async(std::launch::async, [&] {
+            return loop.generate(Prompt{.ids = slot0_prompt}, 96, Sampling{.temperature = 0.0f},
+                                 {}, [](std::span<const int32_t>) { return true; });
+        });
+        const auto wait_deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+        while (!slot0_in_decode.load(std::memory_order_acquire) &&
+               std::chrono::steady_clock::now() < wait_deadline) {
+            std::this_thread::yield();
+        }
+        const KvPoolStats ks_mid = loop.kv_pool().stats();
+        SEPPIA_TEST_CHECK(ks_mid.active_pinned_checkpoint_pages >= 1);
+        const int admit_headroom = 256 + kv::k_seal_eff_tail_tokens;
+        const int target_need_pages = ks_mid.free_pages + 1;
+        const int slot1_tokens =
+            std::max(16, target_need_pages * 16 - admit_headroom);
+        std::vector<int32_t> slot1_prompt(static_cast<std::size_t>(slot1_tokens));
+        for (std::size_t i = 0; i < slot1_prompt.size(); ++i) {
+            slot1_prompt[i] = 80000 + static_cast<int32_t>(i);
+        }
+        mapped_before_req2.store(ks_mid.mapped_pages, std::memory_order_release);
+        const int need_pages = math::ceil_div(slot1_tokens + admit_headroom, 16);
+        SEPPIA_TEST_CHECK(ks_mid.free_pages < need_pages);
+        SEPPIA_TEST_CHECK(ks_mid.free_pages + ks_mid.active_pinned_checkpoint_pages >= need_pages);
+        SEPPIA_TEST_CHECK(!plan::can_admit(ks_mid, 16, slot1_tokens, admit_headroom));
+        KvPoolStats old_behavior_stats = ks_mid;
+        old_behavior_stats.active_pinned_checkpoint_pages = 0;
+        SEPPIA_TEST_CHECK(plan::can_admit(old_behavior_stats, 16, slot1_tokens, admit_headroom));
+
+        std::future<GenerateStats> f2 = std::async(std::launch::async, [&] {
+            req2_submitted.store(true, std::memory_order_release);
+            return loop.generate(Prompt{.ids = slot1_prompt}, 16, Sampling{.temperature = 0.0f},
+                                 {}, [](std::span<const int32_t>) { return true; });
+        });
+
+        const GenerateStats s1 = f1.get();
+        const GenerateStats s2 = f2.get();
+        SEPPIA_TEST_EQ(s1.finish, FinishReason::length);
+        SEPPIA_TEST_EQ(s2.finish, FinishReason::length);
+        SEPPIA_TEST_EQ(s1.generated_tokens, 96);
+        SEPPIA_TEST_EQ(s2.generated_tokens, 16);
+        SEPPIA_TEST_CHECK(loop.kv_pool().stats().mapped_pages >
+                          mapped_before_req2.load(std::memory_order_acquire));
+        SEPPIA_TEST_CHECK(seen_max_active.load(std::memory_order_acquire) >= 2);
+        SEPPIA_TEST_CHECK(loop.kv_pool().find_checkpoint_slot(
+                              std::span<const int32_t>(slot0_prompt.data(), 9216), {}, 0) >= 0);
+        loop.kv_pool().verify_invariants();
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -4964,5 +5256,6 @@ int main() {
         test_loop_tier_restore_kv_grow_budget();
         test_loop_split_classification_dedup_mod16_and_mid_ladder();
         test_loop_host_and_disk_async_bg_park_and_fast_stop();
+        test_loop_seal_elastic_vmm_no_prompt_end_ckpt_self_evict_or_park();
     });
 }

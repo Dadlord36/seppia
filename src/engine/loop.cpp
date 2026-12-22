@@ -429,7 +429,9 @@ struct GrowPageTargets {
 
 GrowPageTargets grow_target_pages(const KvPoolStats& ks, int need_pages, int grow_step_pages,
                                   int min_floor_target = 0) noexcept {
-    const int avail = std::max(0, ks.free_pages + ks.cached_unpinned_pages);
+    const int evictable_cached =
+        std::max(0, ks.cached_unpinned_pages - ks.active_pinned_checkpoint_pages);
+    const int avail = std::max(0, ks.free_pages + evictable_cached);
     const int deficit = std::max(0, need_pages - avail);
     const int min_add = (min_floor_target > 0) ? deficit : std::max(1, deficit);
     const int min_target =
@@ -443,23 +445,22 @@ GrowPageTargets grow_target_pages(const KvPoolStats& ks, int need_pages, int gro
 
 bool Loop::ensure_pages_for_step(std::span<const KvStepReserveRequest> reqs,
                                  std::vector<KvStepAllocation>& out_allocs) {
-    if (store_ != nullptr) {
-        int need = 0;
-        for (const auto& r : reqs) need += std::max(0, r.extra_pages);
-        if (need > 0 && kv_pool_.needs_eviction_park(need)) {
-            (void)park_cached_branches_above(0);
-        }
+    int need = 0;
+    for (const auto& r : reqs) need += std::max(0, r.extra_pages);
+    if (store_ != nullptr && need > 0 && kv_pool_.needs_eviction_park(need, false)) {
+        (void)park_cached_branches_above(0);
     }
-    if (kv_pool_.try_reserve_step(reqs, out_allocs)) return true;
+    if (kv_pool_.try_reserve_step(reqs, out_allocs, false)) return true;
     const KvPoolStats ks = kv_pool_.stats();
     if (ks.mapped_pages < ks.reserved_max_pages) {
-        int need = 0;
-        for (const auto& r : reqs) need += std::max(0, r.extra_pages);
         const GrowPageTargets gt = grow_target_pages(ks, need, kv_pool_.config().grow_step_pages);
         (void)try_grow_kv_pages(gt.min_target, gt.pref_target);
-        if (kv_pool_.try_reserve_step(reqs, out_allocs)) return true;
+        if (kv_pool_.try_reserve_step(reqs, out_allocs, false)) return true;
     }
-    return false;
+    if (store_ != nullptr && need > 0 && kv_pool_.needs_eviction_park(need, true)) {
+        (void)park_cached_branches_above(0);
+    }
+    return kv_pool_.try_reserve_step(reqs, out_allocs, true);
 }
 
 void Loop::worker_main() noexcept {
@@ -738,9 +739,15 @@ bool Loop::admit_one(std::shared_ptr<Request> req) {
     const int unmatched = static_cast<int>(full_tokens.size()) - target_reused;
     const int admit_need_tokens = unmatched + tail_copy_tokens + restore_tokens;
 
+    const int admit_headroom_tokens =
+        256 + ((kv::is_sealed(runtime_.kv_format()) && batch_spec_.checkpoint_slots > 0)
+                   ? kv::k_seal_eff_tail_tokens
+                   : 0);
+
     if (l1_reused == 0 && active_.empty() && kv_pool_.stats().mapped_pages > init_mapped_pages_ &&
         runtime_.elastic_cache_state().is_degraded()) {
-        const int req_need_pages = math::ceil_div(admit_need_tokens + 256, page_tokens);
+        const int req_need_pages =
+            math::ceil_div(admit_need_tokens + admit_headroom_tokens, page_tokens);
         if (req_need_pages <= init_mapped_pages_) {
             (void)sync_shrink_kv_pages(init_mapped_pages_, /*park_before_evict=*/true,
                                        tier_hit ? tier_hit->id : 0);
@@ -748,9 +755,10 @@ bool Loop::admit_one(std::shared_ptr<Request> req) {
     }
 
     KvPoolStats ks = kv_pool_.stats();
-    if (!plan::can_admit(ks, page_tokens, admit_need_tokens)) {
+    if (!plan::can_admit(ks, page_tokens, admit_need_tokens, admit_headroom_tokens)) {
         if (ks.active_slots < ks.max_slots && ks.mapped_pages < ks.reserved_max_pages) {
-            const int need_pages = math::ceil_div(admit_need_tokens + 256, page_tokens);
+            const int need_pages =
+                math::ceil_div(admit_need_tokens + admit_headroom_tokens, page_tokens);
             int ratio_floor = 0;
             if (ks.active_slots > 0) {
                 const int active_after =
@@ -763,7 +771,7 @@ bool Loop::admit_one(std::shared_ptr<Request> req) {
             (void)try_grow_kv_pages(gt.min_target, gt.pref_target);
             ks = kv_pool_.stats();
         }
-        if (!plan::can_admit(ks, page_tokens, admit_need_tokens)) {
+        if (!plan::can_admit(ks, page_tokens, admit_need_tokens, admit_headroom_tokens)) {
             if (!active_.empty() || ks.active_slots > 0) {
                 return false;
             }
@@ -1122,7 +1130,9 @@ void Loop::finish_prefill_slot(ActiveReq& active_req, const SplitPlan& split,
             const int tail_pages_max =
                 math::ceil_div(kv::k_seal_eff_tail_tokens, kv_pool_.config().page_tokens);
             const KvPoolStats ks = kv_pool_.stats();
-            if (ks.free_pages + ks.cached_unpinned_pages < tail_pages_max &&
+            const int evictable_cached =
+                std::max(0, ks.cached_unpinned_pages - ks.active_pinned_checkpoint_pages);
+            if (ks.free_pages + evictable_cached < tail_pages_max &&
                 ks.mapped_pages < ks.reserved_max_pages) {
                 const GrowPageTargets gt =
                     grow_target_pages(ks, tail_pages_max, kv_pool_.config().grow_step_pages);

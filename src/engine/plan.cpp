@@ -455,7 +455,9 @@ bool can_admit(const KvPoolStats& stats, int page_tokens, int unmatched_tokens, 
     if (stats.active_slots >= stats.max_slots || page_tokens <= 0) return false;
     const int need_tokens = std::max(0, unmatched_tokens) + std::max(0, headroom_tokens);
     const int need_pages = math::ceil_div(need_tokens, page_tokens);
-    const int avail_pages = stats.free_pages + stats.cached_unpinned_pages;
+    const int evictable_cached =
+        std::max(0, stats.cached_unpinned_pages - stats.active_pinned_checkpoint_pages);
+    const int avail_pages = stats.free_pages + evictable_cached;
     if (avail_pages < need_pages) return false;
     if (stats.active_slots > 0 && stats.mapped_pages > 0) {
         const double ratio =

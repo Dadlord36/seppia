@@ -441,23 +441,31 @@ int KvPool::evict_one_checkpoint_leaf_locked(int need_pages) {
     return free_page_count_ - free_before;
 }
 
-int KvPool::evict_one_seal_checkpoint_locked(int32_t protected_ckpt) {
+int KvPool::evict_one_seal_checkpoint_locked(int32_t protected_ckpt, bool allow_active_pinned) {
     if (!kv::is_sealed(cfg_.kv_format)) return 0;
-    int32_t victim = -1;
-    bool victim_intermediate = false;
-    uint64_t victim_tick = std::numeric_limits<uint64_t>::max();
-    for (int32_t c = 0; c < cfg_.checkpoint_slots; ++c) {
-        if (c == protected_ckpt) continue;
-        const SealCheckpoint& ckpt = seal_checkpoints_[static_cast<std::size_t>(c)];
-        if (!ckpt.is_alive) continue;
-        const bool better = (victim < 0) || (ckpt.is_intermediate && !victim_intermediate) ||
-                            (ckpt.is_intermediate == victim_intermediate &&
-                             ckpt.last_used_tick < victim_tick);
-        if (better) {
-            victim = c;
-            victim_intermediate = ckpt.is_intermediate;
-            victim_tick = ckpt.last_used_tick;
+    auto pick_victim = [&](bool include_active_pinned) noexcept -> int32_t {
+        int32_t best = -1;
+        bool best_intermediate = false;
+        uint64_t best_tick = std::numeric_limits<uint64_t>::max();
+        for (int32_t c = 0; c < cfg_.checkpoint_slots; ++c) {
+            if (c == protected_ckpt) continue;
+            const SealCheckpoint& ckpt = seal_checkpoints_[static_cast<std::size_t>(c)];
+            if (!ckpt.is_alive) continue;
+            if (!include_active_pinned && is_checkpoint_pinned_by_active_slot_locked(c)) continue;
+            const bool better = (best < 0) || (ckpt.is_intermediate && !best_intermediate) ||
+                                (ckpt.is_intermediate == best_intermediate &&
+                                 ckpt.last_used_tick < best_tick);
+            if (better) {
+                best = c;
+                best_intermediate = ckpt.is_intermediate;
+                best_tick = ckpt.last_used_tick;
+            }
         }
+        return best;
+    };
+    int32_t victim = pick_victim(false);
+    if (victim < 0 && allow_active_pinned) {
+        victim = pick_victim(true);
     }
     if (victim < 0) return 0;
     const int reclaimed =
@@ -642,7 +650,7 @@ void KvPool::trim_leaf_tail_locked(int32_t node_id, int32_t trim_pages) {
     schedule_evict_if_eligible_locked(node_id);
 }
 
-int KvPool::evict_pages_locked(int need_pages, int32_t protected_ckpt) {
+int KvPool::evict_pages_locked(int need_pages, int32_t protected_ckpt, bool allow_active_pinned) {
     int reclaimed = 0;
     const int32_t protected_node =
         (kv::is_sealed(cfg_.kv_format) && protected_ckpt >= 0 &&
@@ -682,7 +690,8 @@ int KvPool::evict_pages_locked(int need_pages, int32_t protected_ckpt) {
         }
         if (reclaimed >= need_pages) break;
         const int freed = kv::is_sealed(cfg_.kv_format)
-                              ? evict_one_seal_checkpoint_locked(protected_ckpt)
+                              ? evict_one_seal_checkpoint_locked(protected_ckpt,
+                                                                 allow_active_pinned)
                               : evict_one_checkpoint_leaf_locked(need_pages - reclaimed);
         if (freed <= 0) break;
         reclaimed += freed;
@@ -854,7 +863,8 @@ void KvPool::check_slot_active_locked(int32_t slot_id, const char* caller) const
 }
 
 int32_t KvPool::admit_slot(uint64_t request_id, const KvMatchResult& match, int initial_extra_pages,
-                           uint64_t tenant_ns, int32_t preferred_slot_id) {
+                           uint64_t tenant_ns, int32_t preferred_slot_id,
+                           bool allow_active_pinned) {
     require_arg(initial_extra_pages >= 0, "KvPool::admit_slot: initial_extra_pages must be >= 0");
     std::lock_guard lock(mu_);
     if (!has_free_slot_locked()) return -1;
@@ -880,7 +890,8 @@ int32_t KvPool::admit_slot(uint64_t request_id, const KvMatchResult& match, int 
     for (int32_t pid : match.page_ids) pin_page_locked(pid);
     if (free_page_count_ < total_extra_pages) {
         evict_pages_locked(total_extra_pages - free_page_count_,
-                           tail_copy_pages > 0 ? match.checkpoint_slot : -1);
+                           tail_copy_pages > 0 ? match.checkpoint_slot : -1,
+                           allow_active_pinned);
     }
     if (free_page_count_ < total_extra_pages) {
         for (int32_t pid : match.page_ids) unpin_page_locked(pid);
@@ -911,7 +922,8 @@ void KvPool::rebind_slot_request(int32_t slot_id, uint64_t request_id) {
 }
 
 bool KvPool::try_reserve_step(std::span<const KvStepReserveRequest> requests,
-                              std::vector<KvStepAllocation>& out_allocs) {
+                              std::vector<KvStepAllocation>& out_allocs,
+                              bool allow_active_pinned) {
     std::lock_guard lock(mu_);
     int total_needed = 0;
     for (const KvStepReserveRequest& r : requests) {
@@ -925,7 +937,9 @@ bool KvPool::try_reserve_step(std::span<const KvStepReserveRequest> requests,
         out_allocs.clear();
         return true;
     }
-    if (free_page_count_ < total_needed) evict_pages_locked(total_needed - free_page_count_);
+    if (free_page_count_ < total_needed) {
+        evict_pages_locked(total_needed - free_page_count_, -1, allow_active_pinned);
+    }
     if (free_page_count_ < total_needed) return false;
 
     out_allocs.clear();
@@ -944,10 +958,14 @@ bool KvPool::try_reserve_step(std::span<const KvStepReserveRequest> requests,
 }
 
 bool KvPool::reserve_slot_pages(int32_t slot_id, int32_t extra_pages,
-                                std::vector<int32_t>& out_new_pages) {
+                                std::vector<int32_t>& out_new_pages,
+                                bool allow_active_pinned) {
     const KvStepReserveRequest req{slot_id, extra_pages};
     std::vector<KvStepAllocation> allocs;
-    if (!try_reserve_step(std::span<const KvStepReserveRequest>(&req, 1), allocs)) return false;
+    if (!try_reserve_step(std::span<const KvStepReserveRequest>(&req, 1), allocs,
+                          allow_active_pinned)) {
+        return false;
+    }
     out_new_pages.clear();
     out_new_pages.reserve(allocs.size());
     for (const KvStepAllocation& a : allocs) out_new_pages.push_back(a.page_id);
